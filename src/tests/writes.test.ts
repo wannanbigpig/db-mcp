@@ -17,10 +17,10 @@ import { RedisReadAdapter, validateMongoURI } from '../runtime/adapters.js';
 import { catalog, definitions } from '../runtime/tool-catalog.js';
 import { versionOf } from '../runtime/adapters/shared.js';
 
-const configuration = (directory: string, environment = 'test') => ({
+const configuration = (directory: string, environment = 'test', approvalMode?: 'full_access') => ({
   version: 4, instance: { name: 'writer', environment, journal: { directory } }, sources: [{ id: 'mysql', engine: 'mysql', host: 'localhost', database: 'test',
     username: 'writer', passwordRef: 'env:TEST_PASSWORD', tls: { mode: 'disabled' },
-    access: { tables: ['items'], columns: { items: ['tenant', 'id', 'version', 'name'] } }, writes: { actions: ['insert', 'update'] } }],
+    access: { tables: ['items'], columns: { items: ['tenant', 'id', 'version', 'name'] } }, writes: { actions: ['insert', 'update'], approvalMode } }],
 });
 
 test('durable write previews are additive, non-idempotent tools for all three engines', () => {
@@ -45,6 +45,7 @@ test('durable write previews are additive, non-idempotent tools for all three en
 
 test('write profile is non-production, explicit, precise and never grants delete implicitly', () => {
   const config = parseV2Config(configuration('/tmp/db-mcp-journal-test'));
+  assert.equal(config.sources[0].writes?.approvalMode, 'require_approval');
   assert.throws(() => parseV2Config(configuration('/tmp/db-mcp-journal-test', 'production')));
   const missingJournal = configuration('/tmp/db-mcp-journal-test');
   Reflect.deleteProperty(missingJournal.instance, 'journal'); assert.throws(() => parseV2Config(missingJournal));
@@ -120,7 +121,6 @@ test('a writable instance denies writes through another source that omits writes
       writer: { preview: async () => { previews++; return { fingerprint: 'fixed', condition: 'match' }; },
         write: async (_plan, _fingerprint, _signal, hooks) => { hooks.sent(); writes++; return { state: 'success', directAffected: 1 }; } },
     }));
-    await registry.initialize();
     const journal = await OperationJournal.open(config.instance.journal!, config.instance.name);
     operations = new Operations(registry, journal);
     const dispatcher = new Dispatcher(registry, () => {}, operations);
@@ -215,14 +215,15 @@ test('journal is exclusive, bounded, redacted and recovers pending as unknown wi
   } finally { await rm(dir, { recursive: true, force: true }); }
 });
 
-async function fixture(writer: WriteAdapter, timeout = 1000, journalLimits?: { maxPrepared: number; maxOperations: number; previewTtlMs?: number }) {
+async function fixture(writer: WriteAdapter, timeout = 1000, journalLimits?: { maxPrepared: number; maxOperations: number; previewTtlMs?: number },
+  requireApproval = false) {
   const dir = await mkdtemp(path.join(tmpdir(), 'db-mcp-operations-'));
-  const input = configuration(dir); Object.assign(input.sources[0], { budgets: { queryTimeoutMs: timeout, maxConcurrent: 1 } });
+  const input = configuration(dir, 'test', requireApproval ? undefined : 'full_access');
+  Object.assign(input.sources[0], { budgets: { queryTimeoutMs: timeout, maxConcurrent: 1 } });
   Object.assign(input.instance, { budgets: { maxConcurrent: 1 } });
   Object.assign(input.instance.journal, journalLimits);
   const config = parseV2Config(input);
   const registry = new SourceRegistry(config, async () => ({ connect: async () => {}, close: async () => {}, read: async function* () {}, writer }));
-  await registry.initialize();
   const journal = await OperationJournal.open(config.instance.journal!, config.instance.name);
   const operations = new Operations(registry, journal);
   const dispatcher = new Dispatcher(registry, () => {}, operations);
@@ -232,6 +233,67 @@ async function fixture(writer: WriteAdapter, timeout = 1000, journalLimits?: { m
   };
   return { dir, registry, operations, dispatcher, prepare, cleanup: async () => { await operations.stop(); await rm(dir, { recursive: true, force: true }); } };
 }
+
+test('one approval precedes the first write and concurrent commits share the result', { timeout: 5000 }, async () => {
+  let writes = 0, prompts = 0;
+  const statement = { sql: 'UPDATE `items` SET `name` = ? WHERE `tenant` = ? AND `id` = ?', params: ['secret-test-value', 1, 2] };
+  const f = await fixture({
+    preview: async () => ({ fingerprint: 'checked', condition: 'match', mysqlStatement: statement }),
+    write: async (_plan, _fingerprint, _signal, hooks) => {
+      hooks.sent(); writes++; return { state: 'success', directAffected: 1 };
+    },
+  }, 100, undefined, true);
+  let answer!: (decision: 'accept') => void, prompted!: () => void;
+  const decision = new Promise<'accept'>(resolve => { answer = resolve; });
+  const ready = new Promise<void>(resolve => { prompted = resolve; });
+  try {
+    const operationId = await f.prepare();
+    const args = { sourceId: 'mysql', operationId };
+    const first = f.dispatcher.call('commit_write', args, undefined, async message => {
+      prompts++;
+      assert.deepEqual(JSON.parse(message.slice(message.indexOf('\n') + 1)), {
+        operationId, sourceId: 'mysql', engine: 'mysql', database: 'test', table: 'items', action: 'update', ...statement,
+      });
+      prompted(); return decision;
+    });
+    const duplicate = f.dispatcher.call('commit_write', args, undefined, async () => { prompts++; return 'decline'; });
+    await ready;
+    await new Promise(resolve => setTimeout(resolve, 120));
+    assert.equal(f.operations.status('mysql', operationId).state, 'prepared');
+    assert.equal(writes, 0);
+    answer('accept');
+    for (const result of await Promise.all([first, duplicate])) assert.equal(JSON.parse(result.content[0].text).state, 'success');
+    assert.equal(prompts, 1);
+    assert.equal(writes, 1);
+    assert.doesNotMatch(await readFile(path.join(f.dir, 'operations.json'), 'utf8'), /secret-test-value/);
+  } finally { answer('accept'); await f.cleanup(); }
+});
+
+test('default approval rejects absent, denied, cancelled, and expired confirmation before DML', { timeout: 5000 }, async () => {
+  const f = await fixture({
+    preview: async () => ({ fingerprint: 'checked', condition: 'match', mysqlStatement: { sql: 'UPDATE ...', params: [] } }),
+    write: async () => assert.fail('write reached the adapter without approval'),
+  }, 1000, { maxPrepared: 10, maxOperations: 100, previewTtlMs: 1000 }, true);
+  try {
+    for (const [decision, expected] of [
+      [undefined, 'APPROVAL_UNAVAILABLE'], ['decline', 'APPROVAL_DENIED'], ['cancel', 'REQUEST_CANCELLED'],
+    ] as const) {
+      const operationId = await f.prepare();
+      const args = { sourceId: 'mysql', operationId };
+      const result = await f.dispatcher.call('commit_write', args, undefined, decision ? async () => decision : undefined);
+      assert.equal(JSON.parse(result.content[0].text).code, expected);
+      assert.equal(f.operations.status('mysql', operationId).state, 'not_started');
+      assert.deepEqual(await f.dispatcher.call('commit_write', args, undefined, async () => 'accept'), result);
+    }
+    const operationId = await f.prepare();
+    const late = await f.dispatcher.call('commit_write', { sourceId: 'mysql', operationId }, undefined, async () => {
+      await new Promise(resolve => setTimeout(resolve, 1100));
+      return 'accept';
+    });
+    assert.equal(JSON.parse(late.content[0].text).code, 'PREVIEW_EXPIRED');
+    assert.equal(f.operations.status('mysql', operationId).state, 'not_started');
+  } finally { await f.cleanup(); }
+});
 
 function pauseSnapshot(journal: OperationJournal, skip = 0, fail = false) {
   const storage = journal as unknown as { persist(...args: unknown[]): Promise<void> };
@@ -405,7 +467,7 @@ test('journal failure before submission prevents writes; after confirmed success
 for (const beforeSend of [false, true]) test('journal degradation prevents a pending source from sending a write ' +
   (beforeSend ? 'after driver setup' : 'after waiting in the queue'), { timeout: 10000 }, async () => {
   const dir = await mkdtemp(path.join(tmpdir(), 'db-mcp-queued-journal-'));
-  const input = configuration(dir);
+  const input = configuration(dir, 'test', 'full_access');
   Object.assign(input.instance, { budgets: { maxConcurrent: 4 } });
   Object.assign(input.sources[0], { budgets: { queryTimeoutMs: 5000, queueTimeoutMs: 5000, maxConcurrent: 1 } });
   input.sources.push({ ...structuredClone(input.sources[0]), id: 'other' });
@@ -426,7 +488,6 @@ for (const beforeSend of [false, true]) test('journal degradation prevents a pen
         return { state: 'success', directAffected: 1 };
       } },
   }));
-  await registry.initialize();
   const journal = await OperationJournal.open(config.instance.journal!, config.instance.name);
   const operations = new Operations(registry, journal), dispatcher = new Dispatcher(registry, () => {}, operations);
   let unblock: () => void = () => {}, blocking: Promise<void> | undefined, moved = false;

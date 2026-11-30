@@ -33,7 +33,7 @@ args = ["--yes", "@wannanbigpig/db-mcp@3.0.0", "--config", "/absolute/path/db-mc
 
 每个连接在 `sources` 里写一项。省略 `writes` 时只读，`database` 指定默认库，Redis 省略时使用 DB 0。`tls.mode` 按数据源填写。macOS/Linux 上，可以把 MySQL/Redis 的 `password` 和 MongoDB 的 `connectionString` 填在同一份私有配置中，用 `chmod 600 /absolute/path/db-mcp/config.json` 设置权限。引用方式、SSH 和切库见[配置项说明](docs/CONFIGURATION.md)。
 
-启动前可运行下面的命令做离线检查。返回 `CONFIG_VALID` 后，重载 MCP 客户端，调用 `list_sources` 确认源为 `ready`，再用该源执行一次只读查询。
+启动前可运行下面的命令做离线检查。返回 `CONFIG_VALID` 后，重载 MCP 客户端，调用 `list_sources` 选源，再执行一次只读查询验证连通性。
 
 ```bash
 npx --yes @wannanbigpig/db-mcp@3.0.0 --config /absolute/path/db-mcp/config.json --check
@@ -64,7 +64,7 @@ npm run setup
 
 ### 2. 接入现有 MCP 客户端
 
-按向导显示的路径打开生成的 `client.json`，**只把 `mcpServers` 内的 `db-mcp` 一项合并到客户端现有配置**；若已有旧版 `db-mcp`，只替换这一项并停用旧入口，保留其他服务，不用整个文件覆盖客户端配置。不同客户端的格式可能不同；不采用 `mcpServers` JSON 的客户端需将该项的 `command` / `args` 转为其对应格式。向导不会替你修改客户端。保存后重载/重启客户端，首次启动 MCP 时才会连接数据库。
+按向导显示的路径打开生成的 `client.json`，**只把 `mcpServers` 内的 `db-mcp` 一项合并到客户端现有配置**；若已有旧版 `db-mcp`，只替换这一项并停用旧入口，保留其他服务，不用整个文件覆盖客户端配置。不同客户端的格式可能不同；不采用 `mcpServers` JSON 的客户端需将该项的 `command` / `args` 转为其对应格式。向导不会替你修改客户端。保存后重载/重启客户端，首次执行数据库工具时建立连接。
 
 向导只检查配置，不连接数据库，也不验证真实 TLS 握手、数据库授权或能否读取指定范围；配置生成成功不等于连接成功。仍建议使用原生只读账号。秘密文件不是加密保险箱，同一 OS 用户的 shell/文件权限仍可读取它。非 TTY/管道输入会被拒绝；Windows 请使用后面的手工 env 配置方式。
 
@@ -72,11 +72,11 @@ npm run setup
 
 ### 3. 验证第一次读取
 
-在 MCP 客户端调用 `list_sources`，记录显示为 `ready` 的数据源 ID。接着在默认库调用 `mysql_list_tables`、`mongodb_list_collections` 或针对已知 key 的 `redis_type`，确认读请求走通。
+在 MCP 客户端调用 `list_sources` 查看数据源。配置多个源时，可用 `select_source` 在表单里选一个，再在默认库调用 `mysql_list_tables`、`mongodb_list_collections` 或针对已知 key 的 `redis_type` 验证连通性。
 
 ## 安全模型
 
-- 数据源由管理员在启动前配置。工具用 `sourceId` 选连接，多库数据源可额外传 `database` 选库。地址、凭据和 TLS 在配置文件中管理。
+- 数据源由管理员在配置文件中登记，可在运行期间追加只读源。工具用 `sourceId` 选连接，多库数据源可额外传 `database` 选库。地址、凭据和 TLS 在配置文件中管理。
 - 启动时显式指定配置路径。数据库凭据可以填在私有配置文件里，也可以用 `env:NAME` 或 `file:/absolute/path` 引用。
 - 实例、数据源、工具、表/集合/字段/key 范围逐层取交集；隐藏工具直调仍会被拒绝。
 - 没有设置任何读取名单时，`access.readScope` 默认是 `database`，允许读取所选库内账号可见的范围。默认开放账号可读且未被排除的库。
@@ -92,11 +92,13 @@ npm run setup
 
 省略 `writes` 时数据源只读。需要写入时，在该数据源的 `writes.actions` 里列出 `insert`（新增）、`update`（更新）、`delete`（删除）。例如 `"actions": ["insert", "update"]` 开放受控新增和更新。三种引擎使用同一配置方式，Redis 的工具动作仍用 `create` 和 `replace`。
 
+已启用写入的源默认使用 `writes.approvalMode: "require_approval"`，每笔写入都要求用户在 MCP 客户端确认。显式设置 `"approvalMode": "full_access"` 可免除人工批准。
+
 每个连接只配置一次。写入范围由账号原生权限、已配置的读取范围、库表黑名单和各引擎的安全检查共同决定。源级 `excludeDatabases` 禁止读写，`writes.excludeDatabases` 只禁止写入，`writes.excludeTables` 按库排除表或 MongoDB 集合。Redis 用 `writes.excludeKeyPrefixes` 排除 key。[只开新增和更新的完整配置](examples/config.write.example.json)
 
 ## 安装与配置
 
-手工配置适合已有账号或多个数据源。默认值、适用引擎和带注释的三库示例见[配置项说明](docs/CONFIGURATION.md)。
+手工配置适合已有账号或多个数据源。可直接复制[标准 JSON 入门模板](config.example.json)。需要查阅所有配置项时，打开[完整带注释示例](docs/config.full.example.jsonc)和[配置项说明](docs/CONFIGURATION.md)。完整示例包含开发或测试写入配置，复制所需段落到 `config.json` 时请去掉注释。
 
 要求 Node.js >= 22、npm；Docker 和 OpenSSL 仅用于隔离集成测试。
 
@@ -122,7 +124,7 @@ chmod 600 config.json
 node dist/index.js --config "$PWD/config.json" --check
 ```
 
-`--config` 必须是绝对路径，也可使用 `DB_MCP_CONFIG`；两者同时指定不同路径时拒绝启动。`--check` 检查 schema、引用和 URI，成功时在 stderr 输出 `CONFIG_VALID`，但**不连接数据库、不验证真实权限、TLS 握手或 journal 可用性**。普通启动才初始化 journal（若配置）并连接数据库；服务成功启动后等待 MCP 输入，不打印 stdout 启动文本。
+`--config` 必须是绝对路径，也可使用 `DB_MCP_CONFIG`；两者同时指定不同路径时拒绝启动。`--check` 检查 schema、引用和 URI，成功时在 stderr 输出 `CONFIG_VALID`，但**不连接数据库、不验证真实权限、TLS 握手或 journal 可用性**。普通启动只加载配置和可选的 journal。数据库和 SSH 在首次授权请求时连接，stdout 保留给 MCP 协议。
 
 macOS/Linux 上，MySQL 和 Redis 可直接填写 `password`，MongoDB 可填写包含认证信息的 `connectionString`。每个数据源在直接填值和引用中选一种。包含凭据的 `config.json` 须由当前用户拥有、权限为 `0600` 或更严，使用普通文件并避免末级符号链接。权限过宽时会报 `CONFIG_SECRET_FILE_UNSAFE`，可用 `chmod 600 config.json` 修正。请勿将含凭据的配置提交到 Git。
 
@@ -209,13 +211,20 @@ Redis 只读 source 的 `username` 省略时为 `default`，也可填写已有�
 
 MongoDB 秘密 URI 必须包含非空用户名/密码及匹配 `database` 的路径。首版仅支持单主机固定连接，不支持 SRV、自动拓扑发现/故障转移；URI 只允许 `authSource`、`replicaSet`、`directConnection=true`，不允许 URI 改写 TLS/重试/池配置。TLS 开关由配置决定。名单模式下每个集合必须显式声明字段；允许父对象字段意味着也允许其子字段。需要更强字段边界时使用脱敏视图。
 
-所有 source 默认 `required: true`，首次初始化失败会拒绝启动。SSH source 设置 `required: false` 后，在必需源及可选直连源完成启动探测后从后台连接，不延迟 MCP 握手。`list_sources` 在后台首连和临时断线恢复期间显示 `reconnecting`，数据库探测通过后显示 `ready`。凭证、CA 或固定目标变更仍需重启加载。
+首次使用时，数据源由 `disconnected` 进入 `connecting`，探测成功后显示 `ready`。SSH 临时断线显示 `reconnecting`，后续请求在退避时间后触发重连。首次建连失败只影响该源。旧配置的 `required` 仍可读取，启动行为统一为按需连接。
+
+在同一个 `config.json` 中追加只读数据源并保存后，下一次 `list_sources` 或数据库工具调用会加载它。原有源、实例预算、凭据或写入配置的变更通过重新接入生效。文件结构校验失败或包含需要重新接入的变更时，现有会话继续使用上一份有效配置，可通过 `configReloadError` 查看原因。凭据和连通性在首次使用时核对。
+
+## 本机多会话共享
+
+同一用户的多个 Codex 会话可连接一个本机只读 Streamable HTTP 服务，共用按需连接、空闲回收和配置热加载。每个服务进程默认合计最多 8 条数据库连接。见 [共享服务接入](docs/CONFIGURATION.md#多会话共享本机只读服务)。
 
 ## 工具契约
 
 | 工具 | 范围 |
 | --- | --- |
 | `list_sources` / `server_runtime_status` | 数据源的可用状态、启用工具、读取范围和行数上限 / 实例级并发队列 |
+| `select_source` | 展示所有配置的数据源，等待用户选择当前会话要用的源 |
 | `list_databases` | 分页列出已启用多库读取的源可选择的数据库 |
 | `mysql_list_tables` | 分页列出所选库的表和视图名称，名单模式限于允许范围 |
 | `mysql_select` | 读取所选库的授权表和字段，支持参数化等值或 NULL 过滤以及字段排序。JSON 列返回数据库 JSON 文本以保留精度 |
@@ -232,7 +241,9 @@ MongoDB 秘密 URI 必须包含非空用户名/密码及匹配 `database` 的路
 
 每个 source 可配置 `access.allowedTools` 进一步收窄 engine 工具/写流程，不能将只读 source 升为可写；同一工具对不同 source 的权限不同。允许 `*_prepare_write` 表示在完整写授权下允许该受控写流程及其 commit/status，不是「只预览禁止提交」；全局 `commit_write`/`operation_status` 不作为 source 白名单项。Redis ACL 的 key pattern **不隔离 SCAN 返回的 key 名称**，应用过滤是补充，不是数据库侧租户隔离。`SCAN COUNT` 不是严格回复大小上限，共享生产数据库默认关闭扫描。
 
-调用前可用 `list_sources` 根据 `purpose`、`status` 和 `enabledTools` 选择数据源。`readScope` 与 `maxRows` 分别描述读取范围和单次行数上限。可写数据源还会返回 `writeActions`。`tools/list` 中的 `sourceId` 候选值来自配置权限，`status` 反映当前连接状态。仅启用了 `redis_keys` 的 source 返回 `scanPrefixes`。白名单扫描须传其中一个前缀，全库扫描可省略 `prefix` 或传空字符串。
+目标不明确时调用 `select_source`，表单会显示所有配置的源及其 `purpose`、默认库和状态。多源会话首次访问数据库或切换源时，服务端要求确认。用户选了另一个源时，原请求停止，从 `list_sources.selectedSourceId` 取得用户的选择后重新组装请求。选源状态仅属于当前 MCP 会话。多源选源需要支持 MCP 表单的客户端，单源可直接传入 `sourceId`。
+
+`list_sources` 的 `enabledTools`、`readScope` 和 `maxRows` 分别描述工具、读取范围和行数上限。可写数据源还会返回 `writeActions` 和 `approvalMode`。只读工具接受字符串 `sourceId`，调用时校验数据源及其权限。`status` 反映当前连接状态。若列表返回 `nextCursor`，传回 `cursor` 获取下一页。仅启用了 `redis_keys` 的 source 返回 `scanPrefixes`。白名单扫描须传其中一个前缀，全库扫描可省略 `prefix` 或传空字符串。
 
 `mysql_select` 参数：
 
@@ -281,17 +292,17 @@ MySQL 和 MongoDB 的等值过滤及写入键和值会拒绝超出 JavaScript �
 - MySQL：InnoDB 完整 PRIMARY KEY、整数版本、管理员审查的固定 metadata guard；MongoDB：固定副本集主节点、`_id`、版本和事务；Redis 7+：精确字符串 key、预期值/TTL 条件及固定原子脚本。无任意 SQL/脚本、DDL、批量或 upsert。
 - 调用对应 `*_prepare_write` 获取默认 60 秒有效的服务端 `operationId`；预览不修改业务数据，不是人工审批或备份。
 - 每次预览会持久登记一个新操作，相同参数也产生新 ID 并占用 journal 容量；因此预览标注为非只读、非幂等、非破坏性工具。
-- `commit_write` 只接收绑定的 `sourceId` 和 `operationId`，不能修改预览参数；重复提交同 ID 不重放。检查返回 `state` / `effect` / `journalDegraded`，不能只看 `isError`。
+- `commit_write` 接收绑定的 `sourceId` 和 `operationId`。要求批准时，客户端先展示具体变更并等待确认。重复提交同一 ID 共用确认和执行结果。检查返回 `state` / `effect` / `journalDegraded`。
 - 超时/确认丢失可能是 `unknown_outcome`，不代表没执行。先查 `operation_status`，不要换 ID 重试、自动补偿或删除记录；存在未知结果的 source 会阻断新写入。
 - journal 不健康时关闭尚未发送的写入；已确认成功而最终记录失败时仍报告真实成功并标记降级。journal 容量、私有目录权限、崩溃锁、凭证轮换和管理员恢复步骤见写入指南。
 
-不承诺通用自动回滚、跨库事务、跨实例去重或 exactly once。生产写入、可信人工审批、Keychain、短期云凭证和热轮换不在当前支持范围。
+不承诺通用自动回滚、跨库事务、跨实例去重或 exactly once。生产写入、独立于 MCP 客户端的审批、Keychain、短期云凭证和热轮换不在当前支持范围。
 
 ## 预算与运行边界
 
 source 的 `budgets` 默认：maxRows 200、maxResponseBytes 65536、maxItemBytes 16384、maxRequestBytes 32768、maxConcurrent 2、maxQueued 20、maxConnections 2、connectTimeoutMs 10000、queueTimeoutMs 2000、queryTimeoutMs 5000、maxScanPages 50。
 
-实例默认 maxSources 4、maxConcurrent 4、maxQueued 40、maxRequestBytes 65536。maxConnections 默认为 9 条。MySQL 按连接数计，MongoDB 按 pool 数加每固定主机 2 条监控连接计。Redis 保留一条默认库连接。开启多库或写入后，再按实际并发额度预留按需会话。
+每个进程的 `instance.budgets.maxConnections` 默认 8，可配置。数据源的数量受配置文件大小约束，旧字段 `maxSources` 无需再设置。建连时按数据源预留上限，MySQL 按连接数计，MongoDB 加上单主机的 2 条监控连接，Redis 单库只读预留 1 条，多库或写入另计专用会话。额度不足时优先回收最久未使用的空闲源，等关闭完成后再建连。全部忙碌时，在 `queueTimeoutMs` 内等待。查询并发由 `maxConcurrent` 独立控制，实例默认 4。
 
 队列等待也计入查询总期限；取消等待任务不会随后执行，运行任务清理完成前仍占应用额度。驱动取消不保证服务器立即停算。读取路径中，MySQL 使用 read-only transaction、流式 prepared execute 和服务器 MAX_EXECUTION_TIME；MongoDB batchSize 1/maxTimeMS/cursor cleanup/禁用 retryReads/retryWrites；Redis 禁用离线队列和自动重连，并限制内部队列。受控写入使用前述独立事务/原子操作，不在只读事务内执行 DML。
 

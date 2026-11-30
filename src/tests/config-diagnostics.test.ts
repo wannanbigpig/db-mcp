@@ -65,7 +65,7 @@ test('new configs reserve bounded Redis discovery connections and keep explicit 
   const cache = { ...input().sources[0], id: 'cache', engine: 'redis', database: 0, excludeDatabases: [2] };
   const modern = { ...input(), sources: [cache] };
   const discovered = parseV2Config(modern);
-  assert.equal(discovered.instance.budgets.maxConnections, 9);
+  assert.equal(discovered.instance.budgets.maxConnections, 8);
   assert.equal(sourceConnectionLimit(discovered.sources[0]), 3);
   const instance = { ...modern.instance, budgets: { maxConnections: 1 } };
   assert.deepEqual(diagnostics({ ...modern, instance }), [

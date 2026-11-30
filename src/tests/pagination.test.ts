@@ -29,7 +29,6 @@ function fixture(values: string[]) {
 
 test('list cursor is scoped to the server, source, tool and target, and can be replayed', async () => {
   const registry = fixture(['one', 'two', 'three']);
-  await registry.initialize();
   try {
     const dispatcher = new Dispatcher(registry);
     const args = { sourceId: 'a', table: 'first', limit: 1 };
@@ -60,7 +59,6 @@ test('list cursor is scoped to the server, source, tool and target, and can be r
 test('response byte truncation resumes at the next unsent list row', async () => {
   const values = ['a', 'b', 'c'].map(value => value.repeat(455));
   const registry = fixture(values);
-  await registry.initialize();
   try {
     const dispatcher = new Dispatcher(registry);
     const args = { sourceId: 'a', limit: 3 };
@@ -95,7 +93,6 @@ test('single-result tools only mark actual response truncation', async () => {
       yield plan.target === 'large' ? { value: 'x'.repeat(300) } : { id: 'one' };
     },
   }));
-  await registry.initialize();
   try {
     const dispatcher = new Dispatcher(registry);
     const call = async (name: string, args: Record<string, unknown>) => {

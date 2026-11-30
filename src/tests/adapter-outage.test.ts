@@ -66,7 +66,6 @@ test('a silent Redis read retires the connection and releases its held request b
   const registry = new SourceRegistry(config, async () => adapter);
   const dispatcher = new Dispatcher(registry);
   try {
-    await registry.initialize();
     const result = await dispatcher.call('redis_type', typeArgs);
     assert.equal(JSON.parse(result.content[0].text).error.code, 'REQUEST_CANCELLED');
     for (let i = 0; i < 20 && registry.globalLimiter.snapshot().active !== 0; i++) await delay(10);
@@ -91,7 +90,6 @@ test('early caller cancellation lets a Redis command finish without closing the 
   const registry = new SourceRegistry(config, async () => adapter);
   const dispatcher = new Dispatcher(registry);
   try {
-    await registry.initialize();
     const controller = new AbortController();
     const pending = dispatcher.call('redis_type', typeArgs, controller.signal);
     const peer = await Promise.race([received, pending.then(() => { throw new Error('Redis command did not reach the fixture'); })]);

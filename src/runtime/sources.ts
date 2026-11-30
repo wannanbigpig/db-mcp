@@ -1,4 +1,4 @@
-import type { SourceConfig, V2Config } from '../config/v2.js';
+import { sourceConnectionLimit, type SourceConfig, type V2Config } from '../config/v2.js';
 import type { ReadPlan } from './policy.js';
 import { SafeError, connectionError, type ErrorCode } from './errors.js';
 import { ConcurrencyLimiter } from '../utils/concurrency.js';
@@ -17,136 +17,74 @@ export type SourceConnection = Readonly<{ adapter: ReadAdapter; signal: AbortSig
 export type RegisteredSource = Readonly<{
   config: SourceConfig;
   connection?: SourceConnection;
-  status: 'ready' | 'unavailable' | 'reconnecting';
+  status: 'disconnected' | 'connecting' | 'ready' | 'unavailable' | 'reconnecting';
   errorCode?: ErrorCode;
   limiter: ConcurrencyLimiter;
 }>;
-type ManagedConnection = SourceConnection & { abort(reason: SafeError): void };
+
+type ManagedConnection = SourceConnection & {
+  abort(reason: SafeError): void;
+  releaseCapacity(): void;
+  connecting?: Promise<void>;
+  previews: Set<NodeJS.Timeout>;
+};
 type SourceEntry = {
   config: SourceConfig;
   connection?: ManagedConnection;
   status: RegisteredSource['status'];
   errorCode?: ErrorCode;
   limiter: ConcurrencyLimiter;
+  weight: number;
+  leases: number;
+  coldRequests: number;
+  lastUsed: number;
   retryCount: number;
-  retryTimer?: NodeJS.Timeout;
-  attempt?: Promise<void>;
+  retryAt: number;
+  attempt?: { controller: AbortController; promise: Promise<void> };
   retiring?: Promise<void>;
+};
+type CapacityWaiter = {
+  weight: number;
+  grant(): void;
+  reject(error: unknown): void;
 };
 
 const transient = new Set<ErrorCode>(['SSH_UNAVAILABLE', 'SOURCE_UNAVAILABLE', 'REQUEST_CANCELLED']);
+const capacityError = () => new SafeError('BUDGET_EXCEEDED', { reason: 'connection_capacity' });
 
 export class SourceRegistry {
   private readonly sources = new Map<string, SourceEntry>();
-  private closed = false;
-  private initialized = false;
+  private readonly waiting = new Set<CapacityWaiter>();
+  private reserved = 0;
+  private retiringWeight = 0;
+  private coldRequests = 0;
+  private lastUsed = 0;
   private closing?: Promise<void>;
+  private closed = false;
   readonly globalLimiter: ConcurrencyLimiter;
 
   constructor(readonly config: V2Config, private readonly factory: AdapterFactory) {
     this.globalLimiter = new ConcurrencyLimiter(config.instance.budgets.maxConcurrent, config.instance.budgets.maxQueued);
-    for (const source of config.sources) {
-      this.sources.set(source.id, { config: source, status: 'unavailable', retryCount: 0,
+    this.register(config.sources);
+  }
+
+  private register(sources: readonly SourceConfig[]): void {
+    for (const source of sources) {
+      this.sources.set(source.id, { config: source, status: 'disconnected', retryCount: 0, retryAt: 0,
+        weight: sourceConnectionLimit(source), leases: 0, coldRequests: 0, lastUsed: 0,
         limiter: new ConcurrencyLimiter(Math.min(source.budgets.maxConcurrent, source.budgets.maxConnections), source.budgets.maxQueued) });
     }
   }
 
-  async initialize(): Promise<void> {
-    if (this.initialized || this.closed) throw new SafeError('SERVER_CLOSED');
-    this.initialized = true;
-    const background: SourceEntry[] = [];
-    for (const source of this.sources.values()) {
-      if (this.closed) throw new SafeError('SERVER_CLOSED');
-      if (source.config.ssh && !source.config.required) { background.push(source); continue; }
-      try { await this.start(source); }
-      catch (error) {
-        if (this.closed) throw new SafeError('SERVER_CLOSED');
-        const code = connectionError(error, source.config.engine).code;
-        if (source.config.required) { await this.close(); throw new SafeError(code); }
-        this.unavailable(source, code);
-      }
-    }
+  addReadOnlySources(sources: readonly SourceConfig[]): void {
     if (this.closed) throw new SafeError('SERVER_CLOSED');
-    for (const source of background) {
-      source.status = 'reconnecting';
-      this.startInBackground(source);
-    }
+    if (sources.some(source => source.writes || this.sources.has(source.id))) throw new SafeError('INVALID_CONFIG');
+    this.register(sources);
   }
 
-  private start(source: SourceEntry): Promise<void> {
-    const attempt = this.open(source).finally(() => { source.attempt = undefined; });
-    source.attempt = attempt;
-    return attempt;
-  }
+  get(id: string): RegisteredSource { return this.entry(id); }
 
-  private startInBackground(source: SourceEntry): void {
-    if (this.closed) return;
-    void this.start(source).catch(error => {
-      if (!this.closed) this.unavailable(source, connectionError(error, source.config.engine).code);
-    });
-  }
-
-  private async open(source: SourceEntry): Promise<void> {
-    // The old session must finish closing before a replacement consumes its connection budget.
-    if (source.retiring) await source.retiring;
-    if (this.closed) throw new SafeError('SERVER_CLOSED');
-    const adapter = await this.factory(source.config, this.config);
-    if (this.closed) { await adapter.close().catch(() => {}); throw new SafeError('SERVER_CLOSED'); }
-
-    const lifetime = new AbortController();
-    const connection: ManagedConnection = { adapter, signal: lifetime.signal, abort: reason => lifetime.abort(reason) };
-    source.connection = connection;
-    let failedWhileConnecting: ErrorCode | undefined;
-    let timer: NodeJS.Timeout | undefined;
-    try {
-      adapter.onUnavailable?.(code => {
-        if (this.closed || source.connection !== connection) return;
-        if (source.status === 'ready') this.unavailable(source, code);
-        else failedWhileConnecting = code;
-      });
-      timer = setTimeout(() => connection.abort(new SafeError('REQUEST_CANCELLED')), source.config.budgets.connectTimeoutMs);
-      await raceWithAbort(adapter.connect(), lifetime.signal);
-      lifetime.signal.throwIfAborted();
-      if (this.closed) throw new SafeError('SERVER_CLOSED');
-      if (failedWhileConnecting) throw new SafeError(failedWhileConnecting);
-      source.status = 'ready';
-      source.errorCode = undefined;
-      source.retryCount = 0;
-    } catch (error) {
-      const reason = connectionError(error, source.config.engine);
-      if (source.connection === connection) await this.retire(source, reason);
-      throw reason;
-    } finally {
-      if (timer) clearTimeout(timer);
-    }
-  }
-
-  private retire(source: SourceEntry, reason: SafeError): Promise<void> | undefined {
-    const connection = source.connection;
-    if (!connection) return source.retiring;
-    source.connection = undefined;
-    connection.abort(reason);
-    const retiring = Promise.resolve().then(() => connection.adapter.close()).catch(() => {});
-    source.retiring = retiring;
-    void retiring.then(() => { if (source.retiring === retiring) source.retiring = undefined; });
-    return retiring;
-  }
-
-  private unavailable(source: SourceEntry, code: ErrorCode): void {
-    source.errorCode = code;
-    source.status = source.config.ssh && transient.has(code) ? 'reconnecting' : 'unavailable';
-    this.retire(source, new SafeError(code));
-    if (this.closed || source.status !== 'reconnecting' || source.retryTimer) return;
-    const backoff = Math.min(30000, 500 * 2 ** Math.min(source.retryCount++, 6));
-    const delay = Math.round(backoff * (0.8 + Math.random() * 0.2));
-    source.retryTimer = setTimeout(() => {
-      source.retryTimer = undefined;
-      this.startInBackground(source);
-    }, delay);
-    source.retryTimer.unref();
-  }
-
-  get(id: string): RegisteredSource {
+  private entry(id: string): SourceEntry {
     if (this.closed) throw new SafeError('SERVER_CLOSED');
     const source = this.sources.get(id);
     if (!source) throw new SafeError('SCOPE_DENIED');
@@ -158,14 +96,231 @@ export class SourceRegistry {
       status: s.status, ...(s.errorCode ? { errorCode: s.errorCode } : {}) }));
   }
 
+  get sourceCount(): number { return this.sources.size; }
+
+  connectionStatus() {
+    return { reserved: this.reserved, queued: this.waiting.size, maxConnections: this.config.instance.budgets.maxConnections };
+  }
+
+  pin(id: string): () => void {
+    const source = this.entry(id);
+    source.leases++;
+    return () => {
+      source.lastUsed = ++this.lastUsed;
+      source.leases--;
+      this.drain();
+    };
+  }
+
+  keepPreview(id: string, connection: SourceConnection, expiresAt: number): () => void {
+    const current = this.entry(id).connection;
+    if (!current || current !== connection) throw new SafeError('SOURCE_UNAVAILABLE');
+    const release = () => {
+      clearTimeout(timer);
+      if (current.previews.delete(timer)) this.drain();
+    };
+    const timer = setTimeout(release, Math.max(0, expiresAt - Date.now()));
+    timer.unref();
+    current.previews.add(timer);
+    return release;
+  }
+
+  async acquire(id: string, signal: AbortSignal): Promise<{ connection: SourceConnection; release: () => void }> {
+    signal.throwIfAborted();
+    const source = this.entry(id);
+    const cold = source.status !== 'ready';
+    const budgets = this.config.instance.budgets;
+    if (cold && (this.coldRequests >= budgets.maxConnections + budgets.maxQueued ||
+        source.coldRequests >= source.config.budgets.maxConcurrent + source.config.budgets.maxQueued)) {
+      throw new SafeError('BUDGET_EXCEEDED', { reason: 'queue_full' });
+    }
+    const release = this.pin(id);
+    if (cold) { this.coldRequests++; source.coldRequests++; }
+    try {
+      if (cold) {
+        const previous = source.attempt;
+        if (previous?.controller.signal.aborted) await raceWithAbort(previous.promise.catch(() => {}), signal);
+        if (source.retryAt > Date.now()) throw this.unavailableError(source);
+        signal.throwIfAborted();
+        if (!source.connection || source.status !== 'ready') {
+          await raceWithAbort(source.attempt?.promise ?? this.start(source), signal);
+        }
+      }
+      signal.throwIfAborted();
+      if (!source.connection || source.status !== 'ready') throw this.unavailableError(source);
+      return { connection: source.connection, release };
+    } catch (error) {
+      release();
+      throw error;
+    } finally {
+      if (cold) {
+        this.coldRequests--;
+        if (--source.coldRequests === 0 && source.status !== 'ready') {
+          source.attempt?.controller.abort(new SafeError('REQUEST_CANCELLED'));
+        }
+      }
+    }
+  }
+
+  private unavailableError(source: SourceEntry): SafeError {
+    const code = source.errorCode ?? 'SOURCE_UNAVAILABLE';
+    return new SafeError(code, code === 'SOURCE_UNAVAILABLE' ?
+      { reason: source.status === 'reconnecting' ? 'source_reconnecting' : 'source_unavailable' } : undefined);
+  }
+
+  private start(source: SourceEntry): Promise<void> {
+    const controller = new AbortController();
+    const previousStatus = source.status;
+    source.status = source.status === 'reconnecting' ? 'reconnecting' : 'connecting';
+    const promise = this.open(source, controller.signal).catch(error => {
+      if (this.closed || controller.signal.aborted || error instanceof SafeError && error.code === 'BUDGET_EXCEEDED') {
+        source.status = this.closed ? 'unavailable' : previousStatus;
+        throw error;
+      }
+      this.markUnavailable(source, connectionError(error, source.config.engine).code);
+      throw this.unavailableError(source);
+    }).finally(() => { source.attempt = undefined; });
+    source.attempt = { controller, promise };
+    return promise;
+  }
+
+  private async open(source: SourceEntry, signal: AbortSignal): Promise<void> {
+    // A replacement must wait for the old driver's actual teardown.
+    if (source.retiring) {
+      const deadline = new AbortController();
+      const timer = setTimeout(() => deadline.abort(capacityError()), source.config.budgets.queueTimeoutMs);
+      try { await raceWithAbort(source.retiring, AbortSignal.any([signal, deadline.signal])); }
+      finally { clearTimeout(timer); }
+    }
+    const releaseCapacity = await this.reserve(source, signal);
+    let connection: ManagedConnection | undefined;
+    let timer: NodeJS.Timeout | undefined;
+    try {
+      signal.throwIfAborted();
+      const adapter = await this.factory(source.config, this.config);
+      const lifetime = new AbortController();
+      const current = { adapter, signal: lifetime.signal, abort: (reason: SafeError) => lifetime.abort(reason),
+        releaseCapacity, previews: new Set<NodeJS.Timeout>(), connecting: undefined as Promise<void> | undefined };
+      connection = current;
+      source.connection = current;
+      signal.throwIfAborted();
+      let failedWhileConnecting: ErrorCode | undefined;
+      adapter.onUnavailable?.(code => {
+        if (this.closed || source.connection !== current) return;
+        if (source.status === 'ready') {
+          this.markUnavailable(source, code);
+          void this.retire(source, new SafeError(code));
+        } else {
+          failedWhileConnecting = code;
+        }
+      });
+      const connecting = Promise.resolve().then(() => adapter.connect());
+      current.connecting = connecting;
+      timer = setTimeout(() => current.abort(new SafeError('SOURCE_UNAVAILABLE')), source.config.budgets.connectTimeoutMs);
+      await raceWithAbort(connecting, AbortSignal.any([signal, current.signal]));
+      signal.throwIfAborted();
+      current.signal.throwIfAborted();
+      if (failedWhileConnecting) throw new SafeError(failedWhileConnecting);
+      current.connecting = undefined;
+      source.status = 'ready';
+      source.errorCode = undefined;
+      source.retryCount = 0;
+      source.retryAt = 0;
+    } catch (error) {
+      if (!connection) releaseCapacity();
+      else void this.retire(source, connectionError(error, source.config.engine));
+      throw error;
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
+  private markUnavailable(source: SourceEntry, code: ErrorCode): void {
+    const retry = transient.has(code);
+    source.status = source.config.ssh && retry ? 'reconnecting' : 'unavailable';
+    source.errorCode = code;
+    source.retryAt = retry ? Date.now() + Math.min(30000, 500 * 2 ** Math.min(source.retryCount++, 6)) : Infinity;
+  }
+
+  private reserve(source: SourceEntry, signal: AbortSignal): Promise<() => void> {
+    signal.throwIfAborted();
+    if (this.waiting.size >= this.config.instance.budgets.maxQueued) throw capacityError();
+    return new Promise((resolve, reject) => {
+      const finish = () => {
+        this.waiting.delete(waiter);
+        clearTimeout(timer);
+        signal.removeEventListener('abort', cancel);
+      };
+      const waiter: CapacityWaiter = {
+        weight: source.weight,
+        grant: () => {
+          finish();
+          this.reserved += source.weight;
+          resolve(() => { this.reserved -= source.weight; this.drain(); });
+        },
+        reject: error => { finish(); reject(error); this.drain(); },
+      };
+      const cancel = () => waiter.reject(signal.reason);
+      const timer = setTimeout(() => waiter.reject(capacityError()), source.config.budgets.queueTimeoutMs);
+      signal.addEventListener('abort', cancel, { once: true });
+      this.waiting.add(waiter);
+      this.drain();
+    });
+  }
+
+  private drain(): void {
+    if (this.closed) return;
+    const limit = this.config.instance.budgets.maxConnections;
+    for (const waiter of this.waiting) {
+      if (this.reserved + waiter.weight <= limit) {
+        waiter.grant();
+        continue;
+      }
+      let needed = this.reserved + waiter.weight - limit - this.retiringWeight;
+      if (needed > 0) {
+        const idle = [...this.sources.values()].filter(s =>
+          s.status === 'ready' && !s.leases && s.connection?.previews.size === 0).sort((a, b) => a.lastUsed - b.lastUsed);
+        for (const source of idle) {
+          source.status = 'disconnected';
+          void this.retire(source, new SafeError('SOURCE_UNAVAILABLE'));
+          needed -= source.weight;
+          if (needed <= 0) break;
+        }
+      }
+      break;
+    }
+  }
+
+  private retire(source: SourceEntry, reason: SafeError): Promise<void> | undefined {
+    const connection = source.connection;
+    if (!connection) return source.retiring;
+    source.connection = undefined;
+    connection.abort(reason);
+    for (const timer of connection.previews) clearTimeout(timer);
+    connection.previews.clear();
+    this.retiringWeight += source.weight;
+    const closing = Promise.resolve().then(() => connection.adapter.close());
+    const retiring = Promise.allSettled([closing, connection.connecting]).then(([closed]) => {
+      source.retiring = undefined;
+      this.retiringWeight -= source.weight;
+      // A failed teardown cannot certify that its sockets have been released.
+      if (closed.status === 'fulfilled') connection.releaseCapacity();
+      else this.drain();
+    });
+    source.retiring = retiring;
+    return retiring;
+  }
+
   close(): Promise<void> {
     if (this.closing) return this.closing;
     this.closed = true;
+    const reason = new SafeError('SERVER_CLOSED');
+    for (const waiter of this.waiting) waiter.reject(reason);
     this.closing = Promise.all([...this.sources.values()].map(async source => {
-      if (source.retryTimer) clearTimeout(source.retryTimer);
+      source.attempt?.controller.abort(reason);
       source.status = 'unavailable';
-      const retiring = this.retire(source, new SafeError('SERVER_CLOSED'));
-      await Promise.allSettled([retiring, source.attempt]);
+      const retiring = this.retire(source, reason);
+      await Promise.allSettled([retiring, source.attempt?.promise]);
     })).then(() => {});
     return this.closing;
   }

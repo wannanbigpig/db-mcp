@@ -19,6 +19,7 @@ import { definitions } from '../runtime/tool-catalog.js';
 import { sshFixture } from './helpers/ssh.js';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js';
+import { fixtureSourceSelection, sourceSelectionCapabilities } from './helpers/source-selection.js';
 
 const exec = promisify(execFile);
 const pause = (ms: number) => new Promise(resolve => setTimeout(resolve, ms));
@@ -165,15 +166,17 @@ test('isolated real databases: TLS, native read-only grants, scopes, bounded dat
             env: Object.fromEntries(envNames.slice(0, 3).map(name => [name, process.env[name]!])), stderr: 'pipe',
           });
           transport.stderr?.on('data', () => {});
-          const client = new Client({ name: 'db-mcp-multi-database-test', version: '1.0.0' });
+          const client = new Client({ name: 'db-mcp-multi-database-test', version: '1.0.0' }, { capabilities: sourceSelectionCapabilities });
+          const choose = fixtureSourceSelection(client);
           try {
             await client.connect(transport);
             const { tools } = await client.listTools();
             const databasesTool = tools.find(tool => tool.name === 'list_databases');
             const sourceSchema = databasesTool?.inputSchema.properties?.sourceId as { enum?: string[] } | undefined;
-            assert.deepEqual(sourceSchema?.enum, ['mysql', 'redis', 'mongo']);
+            assert.equal(sourceSchema?.enum, undefined);
             assert.ok(tools.every(tool => tool.annotations?.readOnlyHint));
             const call = async (name: string, args: Record<string, unknown>, denied?: 'SCOPE_DENIED' | 'INVALID_ARGUMENT') => {
+              if (typeof args.sourceId === 'string') choose(args.sourceId);
               const result = await client.callTool({ name, arguments: args });
               assert.equal(result.isError, denied ? true : undefined);
               const serialized = (result.content as Array<{ text: string }>)[0].text;
@@ -248,7 +251,6 @@ test('isolated real databases: TLS, native read-only grants, scopes, bounded dat
           const filename = path.join(privateDir, 'config.json');
           await writeFile(filename, JSON.stringify({ ...config, sources }), { mode: 0o600 });
           local = new SourceRegistry(await loadV2Config(filename), createAdapterFactory());
-          await local.initialize();
           const dispatcher = new Dispatcher(local);
           for (const [name, args] of [
             ['mysql_select', { sourceId: 'mysql', table: 'reports', where: { id: 1 } }],
@@ -272,7 +274,7 @@ test('isolated real databases: TLS, native read-only grants, scopes, bounded dat
         catch (error) { throw new Error('Isolated driver initialization failed: ' + source.engine + ' ' + String(error).replaceAll(secret, '[REDACTED_SECRET]')); }
         finally { await adapter.close(); }
       }
-      registry = new SourceRegistry(config, createAdapterFactory()); await registry.initialize();
+      registry = new SourceRegistry(config, createAdapterFactory());
       const dispatcher = new Dispatcher(registry);
       const call = async (name: string, args: Record<string, unknown>) => {
         const result = await dispatcher.call(name, args);
@@ -333,7 +335,6 @@ test('isolated real databases: TLS, native read-only grants, scopes, bounded dat
         ] });
         const target = new SourceRegistry(scoped, createAdapterFactory());
         try {
-          await target.initialize();
           const application = new Dispatcher(target);
           const run = async (name: string, args: Record<string, unknown>, error?: string) => {
             const result = await application.call(name, { sourceId: 'diagnostics', table: 'diagnostic_table', ...args });
@@ -430,7 +431,6 @@ test('isolated real databases: TLS, native read-only grants, scopes, bounded dat
             const tunneled = parseV2Config({ ...config, sources: [{ ...source, ssh: fixture.config }] });
             const target = new SourceRegistry(tunneled, createAdapterFactory());
             try {
-              await target.initialize();
               const through = new Dispatcher(target);
               const [name, args] = source.engine === 'mysql' ? ['mysql_select', { sourceId: source.id, table: 'reports', where: { id: 1 } }] :
                 source.engine === 'redis' ? ['redis_get', { sourceId: source.id, key: 'tenant1:one' }] :
@@ -461,7 +461,7 @@ test('isolated real databases: TLS, native read-only grants, scopes, bounded dat
                   const optional = parseV2Config({ ...mismatch, sources: [{ ...mismatch.sources[0], required: false }] });
                   const invalid = new SourceRegistry(optional, createAdapterFactory());
                   try {
-                    await invalid.initialize();
+                    await assert.rejects(invalid.acquire(source.id, new AbortController().signal), { code: 'DATABASE_TLS_INVALID' });
                     await until(async () => { assert.equal(invalid.list()[0].status, 'unavailable'); }, 8);
                     assert.equal(invalid.list()[0].errorCode, 'DATABASE_TLS_INVALID');
                   } finally { await invalid.close(); }
@@ -472,6 +472,7 @@ test('isolated real databases: TLS, native read-only grants, scopes, bounded dat
               fixture.disconnect();
               await until(async () => { assert.equal(old.signal.aborted, true); });
               await until(async () => {
+                assert.equal((await through.call(name as string, args)).isError, undefined);
                 assert.equal(target.list()[0].status, 'ready');
                 assert.notEqual(target.get(source.id).connection, old);
               });
@@ -495,9 +496,8 @@ test('isolated real databases: TLS, native read-only grants, scopes, bounded dat
               ? through.call('mysql_select', { sourceId: source.id, table: 'reports', where: { id: 1 } })
               : through.call('mongodb_find', { sourceId: source.id, collection: 'reports', filter: { id: 1 } });
             try {
-              await target.initialize();
-              const old = target.get(source.id).connection!;
               assert.equal((await read()).isError, undefined);
+              const old = target.get(source.id).connection!;
               if (source.engine === 'mysql') {
                 const badQuery = await through.call('mysql_select', { sourceId: source.id, table: 'missing_table' });
                 assert.equal(badQuery.isError, true);
@@ -511,6 +511,7 @@ test('isolated real databases: TLS, native read-only grants, scopes, bounded dat
               }, 28);
               fixture.setBackendOnline(true);
               await until(async () => {
+                assert.equal((await read()).isError, undefined);
                 assert.equal(target.list()[0].status, 'ready');
                 assert.notEqual(target.get(source.id).connection, old);
               }, 12);
@@ -588,7 +589,6 @@ test('isolated real databases: TLS, native read-only grants, scopes, bounded dat
             assert.equal(scoped.instance.journal, undefined); assert.ok(scoped.sources.every(source => !source.writes));
             const target = new SourceRegistry(scoped, createAdapterFactory());
             try {
-              await target.initialize();
               const application = new Dispatcher(target);
               assert.ok(application.tools().every(tool => !definitions.find(definition => definition.name === tool.name)?.requiresWrite));
               for (const source of scoped.sources) assert.equal(target.get(source.id).connection?.adapter.writer, undefined);
@@ -646,7 +646,6 @@ test('isolated real databases: TLS, native read-only grants, scopes, bounded dat
           const scoped = wideConfig(writableIdentity);
           const target = new SourceRegistry(scoped, createAdapterFactory());
           try {
-            await target.initialize();
             const application = new Dispatcher(target);
             const read = async (name: string, args: Record<string, unknown>) => {
               const response = await application.call(name, args); assert.equal(response.isError, undefined, JSON.stringify(response));
@@ -703,7 +702,6 @@ test('isolated real databases: TLS, native read-only grants, scopes, bounded dat
         }
         const scanning = new SourceRegistry(parseV2Config({ ...wideConfig(false, true), sources: [wideConfig(false, true).sources.find(source => source.engine === 'redis')!] }), createReadAdapter);
         try {
-          await scanning.initialize();
           const response = await new Dispatcher(scanning).call('redis_keys', { sourceId: 'redis', limit: 1 });
           assert.equal(response.isError, undefined, JSON.stringify(response));
           const result = JSON.parse(response.content[0].text); assert.equal(result.rows.length, 1); assert.equal(result.truncated, true);
@@ -722,7 +720,6 @@ test('isolated real databases: TLS, native read-only grants, scopes, bounded dat
           access: { tables: ['json_reports'], columns: { json_reports: ['id', 'payload'] } } }] });
         const target = new SourceRegistry(selected, createAdapterFactory());
         try {
-          await target.initialize();
           const response = await new Dispatcher(target).call('mysql_select', { sourceId: source.id, table: 'json_reports', orderBy: [{ field: 'id', direction: 'asc' }] });
           assert.equal(response.isError, undefined, JSON.stringify(response));
           const data = JSON.parse(response.content[0].text);
@@ -743,7 +740,6 @@ test('isolated real databases: TLS, native read-only grants, scopes, bounded dat
           const selected = parseV2Config({ ...config, sources: [{ ...source, access }] });
           const target = new SourceRegistry(selected, createAdapterFactory());
           try {
-            await target.initialize();
             const response = await new Dispatcher(target).call('mysql_select', { sourceId: source.id, table: 'named_columns' });
             assert.equal(response.isError, undefined, JSON.stringify(response));
             const expected = 'tables' in access ? { __lookupGetter__: 'specified' } :
@@ -768,7 +764,6 @@ test('isolated real databases: TLS, native read-only grants, scopes, bounded dat
           access: { allowKeyspaceScan: true }, budgets: { ...source.budgets, maxRows: 100 } }] });
         const target = new SourceRegistry(selected, createAdapterFactory());
         try {
-          await target.initialize();
           const application = new Dispatcher(target);
           const scan = await application.call('redis_keys', { sourceId: source.id });
           assert.equal(scan.isError, undefined, JSON.stringify(scan));
@@ -821,7 +816,6 @@ test('isolated real databases: TLS, native read-only grants, scopes, bounded dat
             access: scope === 'database' ? { readScope: scope } : { readScope: scope, tables: ['reports'] } }] });
           const target = new SourceRegistry(scoped, createAdapterFactory());
           try {
-            await target.initialize();
             const application = new Dispatcher(target);
             const listed = await application.call('mysql_list_tables', { sourceId: original.id });
             assert.equal(listed.isError, undefined, JSON.stringify(listed));
@@ -845,7 +839,6 @@ test('isolated real databases: TLS, native read-only grants, scopes, bounded dat
         } }] });
         const target = new SourceRegistry(selected, createAdapterFactory());
         try {
-          await target.initialize();
           const application = new Dispatcher(target);
           for (const { tool, args, field, expected } of [
             { tool: 'mysql_list_tables', args: {}, field: 'TABLE_NAME', expected: ['metadata_page_a', 'metadata_page_b'] },
@@ -879,7 +872,6 @@ test('isolated real databases: TLS, native read-only grants, scopes, bounded dat
         }] });
         const target = new SourceRegistry(selected, createAdapterFactory());
         try {
-          await target.initialize();
           const application = new Dispatcher(target);
           const input = { sourceId: source.id, limit: 1 };
           const first = await application.call('mongodb_list_collections', input);
@@ -905,7 +897,6 @@ test('isolated real databases: TLS, native read-only grants, scopes, bounded dat
         const indexedConfig = parseV2Config({ ...config, sources: [{ ...config.sources.find(source => source.engine === 'mongodb')!, requireIndexedReads: true }] });
         const indexed = new SourceRegistry(indexedConfig, createAdapterFactory());
         try {
-          await indexed.initialize();
           const application = new Dispatcher(indexed);
           const rejected = await application.call('mongodb_find', { sourceId: 'mongo', collection: 'reports', filter: { id: 1 } });
           assert.equal(rejected.isError, true);
@@ -924,7 +915,7 @@ test('isolated real databases: TLS, native read-only grants, scopes, bounded dat
         ] as const) {
           const scoped = parseV2Config({ ...config, sources: [{ ...base, id: 'mongo_nested', engine: 'mongodb', database: 'test', connectionStringRef: 'env:' + envNames[3],
             access: { collections: ['nested_reports'], fields: { nested_reports: [...fields] } } }] });
-          const target = new SourceRegistry(scoped, createAdapterFactory()); await target.initialize();
+          const target = new SourceRegistry(scoped, createAdapterFactory());
           try {
             const nested = new Dispatcher(target);
             const result = await nested.call('mongodb_find', { sourceId: 'mongo_nested', collection: 'nested_reports' });
@@ -949,7 +940,7 @@ test('isolated real databases: TLS, native read-only grants, scopes, bounded dat
         await mysqlAdmin!.query("GRANT SELECT ON test.v_slow TO 'reader'@'%'");
         const source = config.sources.find(s => s.engine === 'mysql')!;
         const scoped = parseV2Config({ ...config, sources: [{ ...source, access: { tables: ['v_slow'], columns: { v_slow: ['waiting'] } } }] });
-        const target = new SourceRegistry(scoped, createAdapterFactory()); await target.initialize();
+        const target = new SourceRegistry(scoped, createAdapterFactory());
         try {
           const controller = new AbortController();
           const pending = new Dispatcher(target).call('mysql_select', { sourceId: 'mysql', table: 'v_slow' }, controller.signal);
@@ -964,7 +955,7 @@ test('isolated real databases: TLS, native read-only grants, scopes, bounded dat
         await redisAdmin!.select(1); await redisAdmin!.set('tenant1:one', 'db-one'); await redisAdmin!.select(0);
         const source = config.sources.find(s => s.engine === 'redis')!;
         const scoped = parseV2Config({ ...config, sources: [{ ...source, database: 1, budgets: { ...source.budgets, maxConcurrent: 1 } }] });
-        const target = new SourceRegistry(scoped, createAdapterFactory()); await target.initialize();
+        const target = new SourceRegistry(scoped, createAdapterFactory());
         try {
           const result = await new Dispatcher(target).call('redis_get', { sourceId: 'redis', key: 'tenant1:one' });
           assert.equal(result.isError, undefined);
@@ -974,7 +965,6 @@ test('isolated real databases: TLS, native read-only grants, scopes, bounded dat
         for (let i = 0; i < 1000; i++) multi.set('tenant2:scan-test-' + i, 'x');
         await multi.exec();
         const scan = new SourceRegistry(parseV2Config({ ...config, sources: [{ ...source, budgets: { ...source.budgets, maxScanPages: 1 }, access: { ...source.access, keyPrefixes: ['tenant1:no-match:', 'tenant1:'] } }] }), createReadAdapter);
-        await scan.initialize();
         try {
           const application = new Dispatcher(scan);
           const args = { sourceId: 'redis', prefix: 'tenant1:no-match:' };
@@ -1021,7 +1011,7 @@ test('isolated real databases: TLS, native read-only grants, scopes, bounded dat
           return adapter;
         });
         try {
-          await assert.rejects(target.initialize(), (error: { code?: string }) => {
+          await assert.rejects(target.acquire(source.id, new AbortController().signal), (error: { code?: string }) => {
             // Refused TCP/startup failure must not be counted as a passed certificate assertion.
             const describe = (item: unknown): string => {
               if (item instanceof AggregateError) return item.errors.map(describe).join(' ');

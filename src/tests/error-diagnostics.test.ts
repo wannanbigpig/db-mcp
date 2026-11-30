@@ -13,7 +13,6 @@ async function fixture(read: ReadAdapter['read'], budgets: Record<string, number
   }] });
   const registry = new SourceRegistry(config, async () => ({ async connect() {}, async close() {}, read }));
   const dispatcher = new Dispatcher(registry);
-  await registry.initialize();
   const call = async (tool: string, args: Record<string, unknown>, signal?: AbortSignal) => {
     const result = await dispatcher.call(tool, { sourceId: 'mysql', ...args }, signal);
     assert.equal(result.isError, true);
@@ -73,6 +72,7 @@ test('read callers can distinguish a full queue, wait timeout, query timeout and
   const held = limiter.run(() => new Promise<void>(resolve => { release = resolve; }));
   try {
     const pending = f.call('mysql_select', args);
+    await new Promise<void>(resolve => setImmediate(resolve));
     assert.equal(limiter.snapshot().queued, 1);
     const full = await f.call('mysql_select', args);
     assert.equal(full.code, 'BUDGET_EXCEEDED');

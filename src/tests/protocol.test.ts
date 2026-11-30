@@ -9,6 +9,7 @@ import { once } from 'node:events';
 import { createInterface } from 'node:readline';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js';
+import { fixtureSourceSelection, sourceSelectionCapabilities } from './helpers/source-selection.js';
 
 for (const scenario of ['explicit', 'omitted-access', 'database-scope'] as const) test('real stdio entry exposes only fixed read tools and redacts startup/call errors: ' +
   scenario, { timeout: 15000 }, async () => {
@@ -32,8 +33,10 @@ for (const scenario of ['explicit', 'omitted-access', 'database-scope'] as const
   try {
     await client.connect(transport);
     const tools = await client.listTools();
-    assert.deepEqual(tools.tools.map(t => t.name), ['list_sources', 'server_runtime_status',
-      'mysql_list_tables', 'mysql_select', 'mysql_describe_table', 'mysql_list_indexes', 'mysql_explain']);
+    for (const name of ['list_sources', 'server_runtime_status', 'mysql_select', 'mongodb_find', 'redis_type']) {
+      assert.ok(tools.tools.some(tool => tool.name === name));
+    }
+    assert.ok(tools.tools.every(tool => tool.annotations?.readOnlyHint));
     for (const name of ['mysql_list_indexes', 'mysql_explain']) {
       assert.deepEqual(tools.tools.find(tool => tool.name === name)?.annotations,
         { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false });
@@ -45,7 +48,7 @@ for (const scenario of ['explicit', 'omitted-access', 'database-scope'] as const
       assert.equal(JSON.parse((denied.content as Array<{ text: string }>)[0].text).error.code, 'SCOPE_DENIED');
     }
     const status = await client.callTool({ name: 'list_sources', arguments: {} });
-    assert.ok(JSON.stringify(status).includes('unavailable'));
+    assert.ok(JSON.stringify(status).includes('disconnected'));
     assert.ok(!JSON.stringify(status).includes('127.0.0.1'));
     assert.ok(JSON.stringify(status).includes('mysql_explain'));
     for (const [name, extra, code] of [
@@ -94,19 +97,22 @@ test('real stdio exposes source-specific tool arguments and actionable errors in
     command: process.execPath, args: [path.resolve('dist/index.js'), '--config', filename],
     env: { TEST_PASSWORD: fixtureSecret, TEST_MONGO: 'mongodb://reader:' + fixtureSecret + '@127.0.0.1:1/test' }, stderr: 'pipe',
   });
-  const client = new Client({ name: 'db-mcp-discovery-test', version: '1.0.0' });
+  const client = new Client({ name: 'db-mcp-discovery-test', version: '1.0.0' }, { capabilities: sourceSelectionCapabilities });
+  const choose = fixtureSourceSelection(client);
   try {
     await client.connect(transport);
     assert.match(client.getInstructions() ?? '', /nextCursor.*nextOffset/);
     const { tools } = await client.listTools();
     const schemaFor = (name: string) => tools.find(tool => tool.name === name)?.inputSchema.properties;
-    assert.deepEqual((schemaFor('redis_keys')?.sourceId as { enum: string[] }).enum, ['scanner']);
-    assert.deepEqual((schemaFor('redis_type')?.sourceId as { enum: string[] }).enum, ['types']);
-    assert.deepEqual((schemaFor('list_databases')?.sourceId as { enum: string[] }).enum,
-      ['documents', 'multi-cache']);
+    for (const name of ['redis_keys', 'redis_type', 'list_databases']) {
+      const source = schemaFor(name)?.sourceId as { type: string; enum?: string[] };
+      assert.equal(source.type, 'string');
+      assert.equal(source.enum, undefined);
+    }
     assert.equal((schemaFor('redis_keys')?.prefix as { default?: string }).default, undefined);
 
     const call = async (name: string, args: Record<string, unknown>, isError?: boolean) => {
+      if (typeof args.sourceId === 'string') choose(args.sourceId);
       const result = await client.callTool({ name, arguments: args });
       assert.equal(result.isError, isError);
       assert.equal(result.structuredContent, undefined);
@@ -120,7 +126,7 @@ test('real stdio exposes source-specific tool arguments and actionable errors in
     assert.equal(scanner.id, 'scanner');
     assert.equal(scanner.engine, 'redis');
     assert.equal(scanner.purpose, 'Paginated report keys');
-    assert.equal(scanner.status, 'unavailable');
+    assert.equal(scanner.status, 'disconnected');
     assert.equal(scanner.readScope, 'allowlist');
     assert.equal(scanner.maxRows, 12);
     assert.equal(scanner.defaultDatabase, 0);
@@ -194,7 +200,7 @@ test('real stdio reports write actions and rejects unlisted actions or blacklist
     const { sources } = await call('list_sources');
     assert.deepEqual(sources[0].writeActions, ['insert', 'update']);
     assert.equal(sources[0].defaultDatabase, 'test');
-    assert.equal(sources[0].status, 'unavailable');
+    assert.equal(sources[0].status, 'disconnected');
     const args = { sourceId: 'offline', table: 'items', key: { id: 1 }, expectedVersion: 0 };
     const update = { ...args, action: 'update', values: { name: 'new' } };
     assert.equal((await call('mysql_prepare_write', { ...args, action: 'delete' })).error.code, 'SCOPE_DENIED');
@@ -252,7 +258,7 @@ test('real stdio stays available after only the stderr receiver closes', { timeo
     for (let i = 0; i < 3; i++) {
       const response = await request('tools/call', { name: 'list_sources', arguments: {} });
       assert.equal(response.result.isError, undefined);
-      assert.ok(JSON.stringify(response.result).includes('unavailable'));
+      assert.ok(JSON.stringify(response.result).includes('disconnected'));
     }
     assert.equal(child.exitCode, null);
     assert.equal(child.signalCode, null);

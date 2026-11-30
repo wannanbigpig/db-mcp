@@ -191,7 +191,6 @@ test('Redis WRONGTYPE keeps the source ready, while a terminal socket error mark
   const dispatcher = new Dispatcher(registry);
   const args = { sourceId: 'cache', key: 'reports:hash' };
   try {
-    await registry.initialize();
     for (const tool of ['redis_get', 'redis_get_range']) {
       const result = await dispatcher.call(tool, args);
       assert.equal(result.isError, true);
@@ -277,7 +276,6 @@ test('MongoDB rejects a BSON Date the driver cannot represent and closes the cur
   }) }) });
   const registry = new SourceRegistry(config, async () => ({ connect: async () => {}, close: () => adapter.close(), read: adapter.read.bind(adapter) }));
   try {
-    await registry.initialize();
     const result = await new Dispatcher(registry).call('mongodb_find', { sourceId: 'mongodb', collection: 'reports', limit: 1 });
     assert.equal(result.isError, true);
     assert.equal(JSON.parse(result.content[0].text).error.code, 'BSON_DATE_OUT_OF_RANGE');
@@ -300,7 +298,6 @@ test('MongoDB item budgets include Extended JSON type wrappers before returning 
   }) }) });
   const registry = new SourceRegistry(config, async () => ({ connect: async () => {}, close: () => adapter.close(), read: adapter.read.bind(adapter) }));
   try {
-    await registry.initialize();
     const result = await new Dispatcher(registry).call('mongodb_find', { sourceId: 'mongodb', collection: 'reports', limit: 1 });
     assert.equal(result.isError, undefined);
     assert.deepEqual(JSON.parse(result.content[0].text), { rows: [], truncated: true, reason: 'item_bytes' });

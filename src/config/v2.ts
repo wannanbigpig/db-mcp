@@ -68,14 +68,16 @@ function normalizeReadScopes(input: unknown): unknown {
 }
 const writeActions = z.array(z.enum(['insert', 'update', 'delete'])).min(1).max(3)
   .refine(actions => new Set(actions).size === actions.length);
-const versionedWrites = { actions: writeActions, versionColumn: identifier.default('version') };
+const writeMode = { actions: writeActions, approvalMode: z.enum(['require_approval', 'full_access']).default('require_approval')
+  .describe('Whether every write requires user approval. Defaults to require_approval.') };
+const versionedWrites = { ...writeMode, versionColumn: identifier.default('version') };
 const keyPrefix = z.string().min(1).max(128)
   .refine(v => !/[\x00-\x1f*?\[\]\\]/.test(v) && Buffer.from(v).toString('utf8') === v);
 const journal = z.object({ directory: absolutePath, maxOperations: integer(10000, 1000),
   retentionDays: integer(90, 7), previewTtlMs: integer(300000, 60000, 1000), maxPrepared: integer(100, 20) }).strict();
 const base = {
   id: z.string().regex(/^[A-Za-z][A-Za-z0-9_-]{0,63}$/),
-  required: z.boolean().default(true), purpose: z.string().max(200).default(''),
+  required: z.boolean().optional().meta({ deprecated: true }), purpose: z.string().max(200).default(''),
   tls, budgets, ssh: ssh.optional(), databaseScope: z.enum(['default', 'visible']).optional(),
 };
 const redisDatabase = z.number().int().min(0).max(maxRedisDatabaseIndex);
@@ -98,7 +100,7 @@ const redis = z.object({
   username: z.string().min(1).max(128).default('default'), ...databasePassword,
   database: redisDatabase.default(0), databases: z.array(redisDatabase).max(16).optional(),
   excludeDatabases: z.array(redisDatabase).max(16).optional(),
-  writes: z.object({ actions: writeActions, excludeDatabases: z.array(redisDatabase).max(16).optional(),
+  writes: z.object({ ...writeMode, excludeDatabases: z.array(redisDatabase).max(16).optional(),
     excludeKeyPrefixes: z.array(keyPrefix).max(128).optional(), maxTtlSeconds: integer(604800, 86400) }).strict().optional(),
   access: readAccess({ keyPrefixes: z.array(keyPrefix).max(16).default([]),
     allowKeyspaceScan: z.boolean().default(false), allowedTools: tools }).prefault({}),
@@ -116,11 +118,11 @@ const schema = z.object({
   $schema: z.string().max(4096).optional(), version: z.literal(4),
   instance: z.object({ name: z.string().min(1).max(64),
     environment: z.enum(['production', 'development', 'test']), journal: journal.optional(),
-    budgets: z.object({ maxSources: integer(16, 4), maxConcurrent: integer(32, 4),
-      maxQueued: integer(200, 40), maxConnections: integer(32, 9),
+    budgets: z.object({ maxSources: z.number().int().positive().optional().meta({ deprecated: true }), maxConcurrent: integer(32, 4),
+      maxQueued: integer(200, 40), maxConnections: integer(32, 8),
       maxRequestBytes: integer(1024 * 1024, 65536, 1024) }).strict().prefault({}),
   }).strict(),
-  sources: z.array(z.discriminatedUnion('engine', [mysql, redis, mongodb])).min(1).max(16),
+  sources: z.array(z.discriminatedUnion('engine', [mysql, redis, mongodb])).min(1),
 }).strict();
 
 export type V2Config = z.infer<typeof schema>;
@@ -155,7 +157,7 @@ const diagnosticFields = new Set(['$schema', 'version', 'instance', 'name', 'tra
   'ssh', 'host', 'port', 'username', 'hostKeySha256', 'auth', 'method', 'password', 'passwordRef', 'privateKeyRef', 'passphraseRef',
   'database', 'databaseScope', 'databases', 'excludeDatabases', 'connectionString', 'connectionStringRef', 'requireIndexedReads', 'access', 'readScope', 'tables', 'columns', 'collections', 'fields',
   'keyPrefixes', 'allowKeyspaceScan', 'rawSql', 'allowedTools', 'writes', 'metadataGuard', 'versionColumn', 'writableColumns',
-  'actions', 'excludeTables', 'excludeKeyPrefixes', 'maxTtlSeconds']);
+  'actions', 'approvalMode', 'excludeTables', 'excludeKeyPrefixes', 'maxTtlSeconds']);
 function diagnosticPath(parts: PropertyKey[]): string {
   return '$' + parts.map(part => typeof part === 'number' ? '[' + part + ']' : '.' +
     (typeof part === 'string' && diagnosticFields.has(part) ? part : '*')).join('');
@@ -188,7 +190,6 @@ export function parseV2Config(input: unknown): V2Config {
     if (!process.getuid) invalid('$.instance.journal', 'UNSUPPORTED_PLATFORM');
   } else if (config.instance.journal) invalid('$.instance.journal', 'READ_ONLY_JOURNAL');
   const global = config.instance.budgets;
-  if (config.sources.length > global.maxSources) invalid('$.sources', 'SOURCE_BUDGET_EXCEEDED');
   const ids = new Set<string>();
   for (const [index, source] of config.sources.entries()) {
     if (ids.has(source.id)) invalid('$.sources[' + index + '].id', 'DUPLICATE_SOURCE_ID');
@@ -255,7 +256,7 @@ export function parseV2Config(input: unknown): V2Config {
           Object.keys(source.access.fields).some(c => !source.access.collections.includes(c))) invalid(location + '.access.collections', 'INVALID_COLLECTION_SCOPE');
     }
   }
-  if (config.sources.reduce((total, source) => total + sourceConnectionLimit(source), 0) > global.maxConnections) {
+  if (config.sources.some(source => sourceConnectionLimit(source) > global.maxConnections)) {
     invalid('$.instance.budgets.maxConnections', 'CONNECTION_BUDGET_EXCEEDED');
   }
   return freeze(config);

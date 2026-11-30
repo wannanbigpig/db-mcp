@@ -1,6 +1,8 @@
 # db-mcp 配置参考
 
-数据库连接集中写在一个 `config.json`，每个连接在 `sources` 中占一项。可从[最小 MySQL 模板](../config.example.json)开始，也可使用 [README 中的交互向导](../README.md#新手快速开始推荐)。下面是带注释的 JSONC 示例，保存为 `config.json` 时使用标准 JSON，去掉注释和注释行。
+数据库连接集中写在一个 `config.json`，每个连接在 `sources` 中占一项。可从[最小 MySQL 模板](../config.example.json)开始，也可使用 [README 中的交互向导](../README.md#新手快速开始推荐)。
+
+查找某个字段时，可以打开[完整带注释示例](config.full.example.jsonc)，查看实例预算、三个引擎的字段、TLS、三种 SSH 认证配置、读取名单、逐笔批准和写入日志。完整示例用 `test` 展示写入配置。下面的三库示例可用于只读配置。复制到 `config.json` 时，请去掉注释并使用标准 JSON。
 
 ## 三库只读示例
 
@@ -19,8 +21,7 @@
     {
       "id": "reports-mysql",       // 必填。工具调用里的 sourceId。
       "engine": "mysql",          // 必填。选择 MySQL 驱动。
-      "purpose": "查询报表",        // 可选。list_sources 会显示这段用途。
-      "required": true,           // 可省略，默认 true。启动探测失败会阻止服务启动。
+      "purpose": "ERP 生产库，用于核对订单报表", // 可选。list_sources 会显示这段用途。
       "host": "mysql.example.com", // 必填。可加 port，默认 3306。
       "database": "reporting",    // 必填。省略工具参数 database 时使用这个库。
       "username": "mcp_reader",   // 必填。使用专用只读 MySQL 账号。
@@ -63,7 +64,9 @@
 
 把直接填写凭据的配置保存为当前用户拥有的普通文件，权限设为 `0600` 或更严。用 `chmod 600 config.json` 设置权限。文件引用采用相同的所有者和权限规则。Windows 可以用环境变量引用凭据。通过 SSH 时，数据库地址填写跳板机侧可访问的地址。见 [SSH 通道说明](SSH.md)。
 
-设置 `required: false` 可让连接失败的数据源保持 `unavailable`，其他数据源继续工作。可选的 SSH 数据源会在后台初始化。
+首次授权请求会打开该源的数据库连接及所需 SSH 通道。连接失败只影响该源。旧字段 `required` 和 `maxSources` 可保留在原配置中。
+
+多源会话首次连接或切换源前需要用户确认。目标不明确时，调用 `select_source` 会在 MCP 表单中列出全部配置的源，确认后返回本会话要用的 `sourceId`。表单等待期间没有新的数据库或 SSH 连接。使用 `list_sources` 可在 `selectedSourceId` 中查看已选源。
 
 ## 默认库、切库和可读范围
 
@@ -99,6 +102,7 @@
 | 配置项 | 默认值和作用 |
 | --- | --- |
 | `writes.actions` | 设了 `writes` 就必填。允许填 `insert`、`update`、`delete`，每项只出现一次。Redis 工具中的 `create` 对应 `insert`，`replace` 对应 `update`。 |
+| `writes.approvalMode` | 默认 `require_approval`，每笔提交都需要用户在 MCP 客户端确认。显式配置 `full_access` 可免人工批准，写入仍受 `writes.actions`、数据范围和原生授权约束。 |
 | `writes.excludeDatabases` | 可省略。此处列出的库仍可读，但禁止新增、更新和删除。Redis 填数字编号。 |
 | `writes.excludeTables` | MySQL 和 MongoDB 可选。按库填表或集合数组，例如 `{"dev_app":["users"]}`。命中的表或集合禁止所有写入。 |
 | `writes.excludeKeyPrefixes` | Redis 可选。匹配字面前缀的 key 禁止所有写入。 |
@@ -115,14 +119,36 @@
 3. 删除旧 `access.writes`。只读源省略新 `writes`，纯只读实例也省略 `instance.journal`。开发或测试中的写入源使用 `writes.actions`。`allowInsert` 或 Redis 的 `allowCreate` 对应 `insert`，`allowUpdate` 或 `allowReplace` 对应 `update`，`allowDelete` 对应 `delete`。新动作对该源符合条件的目标生效。旧写策略按不同表、集合、字段配置时，先用账号原生授权、已有读取限制和写入黑名单还原边界，再启用动作。保留原实例名和 journal 目录。
 4. 构建后运行 `node dist/index.js --config /absolute/path/config.json --check`，再重载 MCP 客户端。调用 `list_sources` 检查 `status`、`defaultDatabase` 和 `enabledTools`。有 `access.allowedTools` 的 MySQL 源按需把 `mysql_explain`、`mysql_list_indexes` 加入原名单。
 
+## 多会话共享本机只读服务
+
+使用同一个 Streamable HTTP 端点可让多个 Codex 会话共享一个 `db-mcp` 进程。服务只监听 `127.0.0.1`，每次请求验证 Bearer 令牌。将 `instance.budgets.maxConnections` 设为 `8` 即可把接入该进程的会话合计限制在 8 条数据库连接内。
+
+```bash
+umask 077
+node -p "require('node:crypto').randomBytes(32).toString('base64url')" > /absolute/private/db-mcp.token
+node dist/index.js --config /absolute/private/config.json \
+  --http-port 8765 --http-token-ref file:/absolute/private/db-mcp.token
+```
+
+令牌文件须为当前用户拥有、权限为 `0600` 的普通文件。也可通过 `--http-token-ref env:NAME` 从服务进程环境读取。Codex 可使用以下配置，其中 `DB_MCP_HTTP_TOKEN` 需由 Codex App Server 继承，值与服务端令牌一致。
+
+```toml
+[mcp_servers.db-mcp]
+url = "http://127.0.0.1:8765/mcp"
+bearer_token_env_var = "DB_MCP_HTTP_TOKEN"
+```
+
+桌面端也支持用私有的 `config.toml` 保存 `http_headers.Authorization`。令牌需要轮换时，同时更新服务与客户端。可用 macOS `launchd` 等本机服务管理器运行单实例。切换接入方式后，重新接入 Codex，并结束旧的 stdio 进程，以便所有数据库请求都经过共享额度。
+
+首次数据库工具调用才连接数据库和 SSH。各 MCP 会话独立初始化和处理取消，关闭一个会话后服务继续为其他会话工作。追加只读源只需保存同一份配置，任一会话的下一次调用会加载它。带写入或 journal 配置的实例请继续用 stdio 入口。HTTP 会话关闭后会清理会话状态，空闲一小时的会话也会回收。
+
 ## 预算和故障提示
 
 一般先用默认预算。实例预算放在 `instance.budgets`，单个数据源预算放在该 source 的 `budgets`。
 
 | 配置项 | 实例默认值 | 数据源默认值 | 用途 |
 | --- | --- | --- | --- |
-| `maxSources` | `4` | — | 可配置的数据源总数 |
-| `maxConnections` | `9` | `2` | 数据库连接预算 |
+| `maxConnections` | `8` | `2` | 进程内总连接额度和源连接额度 |
 | `maxConcurrent` | `4` | `2` | 同时执行的工具调用 |
 | `maxQueued` | `40` | `20` | 等候执行的调用数 |
 | `maxRequestBytes` | `65536` | `32768` | 单次请求的 UTF-8 字节上限 |
@@ -132,9 +158,9 @@
 
 默认每个 MySQL 源计 2 条连接，MongoDB 源计 2 条连接加 2 条监控连接。Redis 保留一条默认库连接。启用 Redis 写入或开放多个索引时，再为按需会话预留并发额度，默认共 3 条。更多计算规则见 [README 预算说明](../README.md#预算与运行边界)。
 
-- `SOURCE_BUDGET_EXCEEDED` 或 `CONNECTION_BUDGET_EXCEEDED` 表示配置超出实例预算。
+- `CONNECTION_BUDGET_EXCEEDED` 表示单个源所需额度超过实例上限。`connection_capacity` 表示运行时等待连接额度超时。
 - `CONFIG_SECRET_FILE_UNSAFE` 时检查含凭据的配置文件权限和所有者。
 - `SSH_HOST_KEY_MISMATCH` 时检查跳板机的已知主机记录或已配置的指纹。
 - `DATABASE_TLS_INVALID` 时检查端口是否支持 TLS、CA 与证书主机名。
 
-保存后运行 `node dist/index.js --config "$PWD/config.json" --check` 做离线检查。启动 MCP 客户端后调用 `list_sources`，确认相应数据源显示 `ready`，再实际执行一次只读查询。
+保存后运行 `node dist/index.js --config "$PWD/config.json" --check` 做离线检查。启动 MCP 客户端后调用 `list_sources`，选取数据源并执行一次只读查询验证。运行期间只追加只读源时，保存后下一次调用即可看到新源。`server_runtime_status.connections` 显示预留额度、等待建连的数据源数和连接上限。

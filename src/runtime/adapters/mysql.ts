@@ -5,7 +5,7 @@ import { ListRow, supportsPagination } from '../pagination.js';
 import { databaseDenied, databaseKey, mysqlDatabaseDiscoveryPattern } from '../database-scope.js';
 import type { ReadAdapter } from '../sources.js';
 import { connectionError, SafeError, type ErrorCode } from '../errors.js';
-import type { MysqlWritePlan, WriteAdapter, WriteHooks, WriteOutcome, WritePreview } from '../write-policy.js';
+import type { MysqlStatement, MysqlWritePlan, WriteAdapter, WriteHooks, WriteOutcome, WritePreview } from '../write-policy.js';
 import { abortable, check, digest, quote, versionOf, type EngineSource } from './shared.js';
 
 function closeConnection(connection: Connection, reason?: SafeError): Promise<void> | undefined {
@@ -275,6 +275,32 @@ function mysqlStoredValue(column: RowDataPacket): string {
   return 'CAST(' + field + ' AS BINARY)';
 }
 
+function mysqlDml(plan: MysqlWritePlan, where: string, stored: string[], variables: string[]): MysqlStatement {
+  const target = quote(plan.target);
+  if (plan.action === 'insert') {
+    const values = { ...plan.key, ...plan.values, [plan.versionColumn]: 0 };
+    return {
+      sql: 'INSERT INTO ' + target + ' (' + Object.keys(values).map(quote).join(',') + ') VALUES (' + Object.keys(values).map(() => '?').join(',') + ')',
+      params: Object.values(values),
+    };
+  }
+  const version = quote(plan.versionColumn);
+  const filter = ' WHERE ' + where + ' AND ' + version + ' = ?';
+  const locating = [...Object.values(plan.key), plan.expectedVersion];
+  if (plan.action === 'delete') return { sql: 'DELETE FROM ' + target + filter, params: locating };
+
+  // MySQL evaluates single-table UPDATE assignments left to right. The last
+  // assignment advances the version only if an actual stored value changed.
+  const unchanged = stored.map((expr, i) => '(' + expr + ' <=> ' + variables[i] + ')').join(' AND ');
+  const nextVersion = plan.expectedVersion === Number.MAX_SAFE_INTEGER ? version : version + ' + IF((' + unchanged + '),0,1)';
+  const fields = Object.entries(plan.values);
+  return {
+    sql: 'UPDATE ' + target + ' SET ' + fields.map(([field]) => quote(field) + ' = ?').join(',') +
+      ', ' + version + ' = ' + nextVersion + filter,
+    params: [...fields.map(([, value]) => value), ...locating],
+  };
+}
+
 // The transaction acquires a target table metadata/row lock before re-checking the trusted
 // administrator-owned guard. DML identity never needs broad TRIGGER/DDL grants for inspection.
 async function mysqlTransaction(connection: Connection, source: EngineSource<'mysql'>,
@@ -292,7 +318,6 @@ async function mysqlTransaction(connection: Connection, source: EngineSource<'my
     await control('START TRANSACTION READ WRITE');
     const entries = Object.entries(plan.key);
     const where = entries.map(([key]) => quote(key) + ' = ?').join(' AND ');
-    const fields = Object.entries(plan.values ?? {});
     // Validate the supplied key before issuing a locking query, then verify under the table lock.
     const preflight = await mysqlMetadata(connection, source, plan, signal);
     const lock = plan.action === 'insert' ? '' : ' FOR UPDATE';
@@ -303,17 +328,23 @@ async function mysqlTransaction(connection: Connection, source: EngineSource<'my
     if (rows.length > 1) throw new SafeError('SCHEMA_UNSAFE');
     const current = rows[0] ? versionOf(rows[0].current_version) : undefined;
     const matches = plan.action === 'insert' ? !rows.length : current === plan.expectedVersion;
+    if (execution.mode === 'write' && execution.fingerprint !== metadata.fingerprint) throw new SafeError('SCHEMA_CHANGED');
+    if (!matches) {
+      if (execution.mode === 'write') throw new SafeError(!rows.length ? 'TARGET_NOT_FOUND' : 'VERSION_CONFLICT');
+      await control('ROLLBACK');
+      return { fingerprint: metadata.fingerprint, condition: !rows.length ? 'missing' : 'conflict' };
+    }
+    const stored = plan.action === 'update' ? Object.keys(plan.values).map(name =>
+      mysqlStoredValue(metadata.columns.find(column => column.COLUMN_NAME === name)!)) : [];
+    const variables = stored.map((_expr, i) => '@db_mcp_before_' + i);
+    const statement = mysqlDml(plan, where, stored, variables);
     if (execution.mode === 'preview') {
       await control('ROLLBACK');
-      return { fingerprint: metadata.fingerprint, condition: matches ? 'match' : !rows.length ? 'missing' : 'conflict' };
+      return { fingerprint: metadata.fingerprint, condition: 'match', mysqlStatement: statement };
     }
-    if (execution.fingerprint !== metadata.fingerprint) throw new SafeError('SCHEMA_CHANGED');
-    if (!matches) throw new SafeError(!rows.length ? 'TARGET_NOT_FOUND' : 'VERSION_CONFLICT');
     const version = quote(plan.versionColumn);
     const atVersionLimit = current === Number.MAX_SAFE_INTEGER;
-    let nextVersion = version;
     if (plan.action === 'update') {
-      const stored = fields.map(([name]) => mysqlStoredValue(metadata.columns.find(c => c.COLUMN_NAME === name)!));
       const lockedWhere = ' FROM ' + quote(plan.target) + ' WHERE ' + where + ' AND ' + quote(plan.versionColumn) + ' = ?';
       const locating = [...entries.map(([, v]) => v), plan.expectedVersion];
       const [sizes] = await execute('SELECT ' + stored.map(expr => 'COALESCE(OCTET_LENGTH(' + expr + '),0)').join(' + ') + ' AS snapshot_bytes' + lockedWhere, locating);
@@ -324,24 +355,11 @@ async function mysqlTransaction(connection: Connection, source: EngineSource<'my
       // Fixed session variables never leave the database connection. SELECT INTO
       // returns no old content; the row lock prevents a length/capture race, and
       // destroying this dedicated connection frees the bounded snapshots.
-      const variables = stored.map((_expr, i) => '@db_mcp_before_' + i);
       await execute('SELECT ' + stored.join(',') + lockedWhere + ' INTO ' + variables.join(','), locating);
-      const unchanged = stored.map((expr, i) => '(' + expr + ' <=> ' + variables[i] + ')').join(' AND ');
-      if (!atVersionLimit) nextVersion += ' + IF((' + unchanged + '),0,1)';
     }
     check(signal); execution.hooks.sent(); sent = true;
-    let result: ResultSetHeader;
-    if (plan.action === 'insert') {
-      const values = { ...plan.key, ...plan.values, [plan.versionColumn]: 0 };
-      [result] = await execute('INSERT INTO ' + quote(plan.target) + ' (' + Object.keys(values).map(quote).join(',') + ') VALUES (' + Object.keys(values).map(() => '?').join(',') + ')', Object.values(values)) as [ResultSetHeader, unknown];
-    } else if (plan.action === 'update') {
-      // MySQL SINGLE-table UPDATE evaluates assignments left-to-right. Version is
-      // last and observes the already assigned/converted fields, so native CHECKs
-      // see one atomic final row, and actual no-change never advances the version.
-      // At the JS ceiling, leave the version as-is and use the true changed-row
-      // count to distinguish a valid no-op from a change that must be rolled back.
-      [result] = await execute('UPDATE ' + quote(plan.target) + ' SET ' + fields.map(([f]) => quote(f) + ' = ?').join(',') + ', ' + version + ' = ' + nextVersion + ' WHERE ' + where + ' AND ' + version + ' = ?',
-        [...fields.map(([, v]) => v), ...entries.map(([, v]) => v), plan.expectedVersion]) as [ResultSetHeader, unknown];
+    const [result] = await execute(statement.sql, statement.params) as [ResultSetHeader, unknown];
+    if (plan.action === 'update') {
       if (result.affectedRows === 0) {
         await control('ROLLBACK'); return { state: 'success', directAffected: 0, effect: 'no_change', version: current };
       }
@@ -350,8 +368,6 @@ async function mysqlTransaction(connection: Connection, source: EngineSource<'my
       const [after] = await execute('SELECT ' + quote(plan.versionColumn) + ' AS current_version FROM ' + quote(plan.target) + ' WHERE ' + where + ' LIMIT 2', entries.map(([, v]) => v));
       const afterRows = after as RowDataPacket[];
       if (afterRows.length !== 1 || !Number.isSafeInteger(Number(afterRows[0].current_version)) || Number(afterRows[0].current_version) !== plan.expectedVersion + 1) throw new SafeError('SCHEMA_UNSAFE');
-    } else {
-      [result] = await execute('DELETE FROM ' + quote(plan.target) + ' WHERE ' + where + ' AND ' + quote(plan.versionColumn) + ' = ?', [...entries.map(([, v]) => v), plan.expectedVersion]) as [ResultSetHeader, unknown];
     }
     if (result.affectedRows !== 1) throw new SafeError('VERSION_CONFLICT');
     check(signal); committing = true; await control('COMMIT');

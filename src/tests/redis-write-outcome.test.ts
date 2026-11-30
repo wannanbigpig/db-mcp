@@ -66,13 +66,12 @@ test('Redis commits preserve definite ACL rejections and keep unrecognized error
     instance: { name: 'redis-write-outcome', environment: 'test', journal: { directory } },
     sources: [{ id: 'cache', engine: 'redis', host: '127.0.0.1', port: address.port, username: 'writer',
       passwordRef: 'env:UNUSED_REDIS_FIXTURE', tls: { mode: 'disabled' },
-      access: { keyPrefixes: ['fixture:'] }, writes: { actions: ['insert'] } }],
+      access: { keyPrefixes: ['fixture:'] }, writes: { approvalMode: 'full_access', actions: ['insert'] } }],
   });
   const source = config.sources[0];
   assert.equal(source.engine, 'redis');
   const adapter = new RedisReadAdapter(source, 'disposable-fixture');
   registry = new SourceRegistry(config, async () => adapter);
-  await registry.initialize();
   const journal = await OperationJournal.open(config.instance.journal!, config.instance.name);
   operations = new Operations(registry, journal);
   const dispatcher = new Dispatcher(registry, () => {}, operations);

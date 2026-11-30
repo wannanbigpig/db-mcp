@@ -13,6 +13,8 @@ type VersionedWritePlan<E extends 'mysql' | 'mongodb'> = WriteTarget & {
 );
 export type MysqlWritePlan = VersionedWritePlan<'mysql'>;
 export type MongoWritePlan = VersionedWritePlan<'mongodb'>;
+export const mongoInitialVersion = 0;
+export const mongoVersionIncrement = 1;
 export type RedisTtl = { mode: 'keep' } | { mode: 'clear' } | { mode: 'expire'; seconds: number };
 export type RedisExpectedTtl = { mode: 'persistent' } | { mode: 'expiring'; minMs: number; maxMs: number };
 export type RedisWritePlan = WriteTarget & { engine: 'redis'; database?: number } & (
@@ -23,7 +25,8 @@ export type RedisWritePlan = WriteTarget & { engine: 'redis'; database?: number 
 export type WritePlan = MysqlWritePlan | MongoWritePlan | RedisWritePlan;
 export type WriteOutcome = { state: 'not_started' | 'success' | 'failed' | 'unknown_outcome';
   code?: string; directAffected?: number; effect?: 'inserted' | 'updated' | 'deleted' | 'no_change'; version?: number };
-export type WritePreview = { fingerprint: string; condition: 'match' | 'missing' | 'conflict' };
+export type MysqlStatement = { sql: string; params: unknown[] };
+export type WritePreview = { fingerprint: string; condition: 'match' | 'missing' | 'conflict'; mysqlStatement?: MysqlStatement };
 // Call immediately before the first mutating command, before marking it sent.
 // The synchronous gate can reject without DML after asynchronous driver setup.
 export interface WriteHooks { sent(): void }

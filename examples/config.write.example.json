@@ -11,6 +11,7 @@
   "sources": [
     {
       "id": "dev-mysql",
+      "purpose": "开发环境 MySQL，用于核对或修正测试数据",
       "engine": "mysql",
       "host": "127.0.0.1",
       "database": "dev_app",
@@ -20,6 +21,7 @@
         "mode": "disabled"
       },
       "writes": {
+        "approvalMode": "require_approval",
         "actions": ["insert", "update"],
         "excludeDatabases": ["audit"],
         "excludeTables": {

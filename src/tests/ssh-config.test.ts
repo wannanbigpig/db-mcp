@@ -7,7 +7,6 @@ import { promisify } from 'node:util';
 import { mkdtemp, writeFile, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
-import { setTimeout as wait } from 'node:timers/promises';
 import { sshFixture } from './helpers/ssh.js';
 import { SourceRegistry } from '../runtime/sources.js';
 
@@ -141,7 +140,7 @@ test('real --check validates SSH references without opening SSH and emits no sec
   } finally { await fixture.close(); await rm(dir, { recursive: true, force: true }); }
 });
 
-test('required SSH failure closes prior sources; optional failure remains sanitized and never forwards', { timeout: 10000 }, async () => {
+test('an SSH identity failure stays isolated and never forwards with either legacy required setting', { timeout: 10000 }, async () => {
   process.env.DB_MCP_SSH_CONFIG_TEST = 'fixture-only-value';
   process.env.DB_MCP_SSH_FIXTURE = 'fixture-ssh-password';
   try {
@@ -156,14 +155,13 @@ test('required SSH failure closes prior sources; optional failure remains saniti
       const registry = new SourceRegistry(config, async (source, config) => source.id === 'first' ?
         { connect: async () => {}, close: async () => { closed = true; }, async *read() {} } : createReadAdapter(source, config));
       try {
-        if (required) { await assert.rejects(registry.initialize(), { code: 'SSH_HOST_KEY_MISMATCH' }); assert.equal(closed, true); }
-        else {
-          await registry.initialize(); assert.equal(closed, false);
-          assert.equal(registry.list()[0].status, 'ready');
-          const deadline = Date.now() + 2500;
-          while (registry.list()[1].status === 'reconnecting' && Date.now() < deadline) await wait(5);
-          assert.deepEqual(registry.list()[1], { id: 'mysql', engine: 'mysql', purpose: '', status: 'unavailable', errorCode: 'SSH_HOST_KEY_MISMATCH' });
-        }
+        const signal = new AbortController().signal;
+        assert.equal(registry.list()[1].status, 'disconnected');
+        (await registry.acquire('first', signal)).release();
+        await assert.rejects(registry.acquire('mysql', signal), { code: 'SSH_HOST_KEY_MISMATCH' });
+        assert.equal(closed, false);
+        assert.equal(registry.list()[0].status, 'ready');
+        assert.deepEqual(registry.list()[1], { id: 'mysql', engine: 'mysql', purpose: '', status: 'unavailable', errorCode: 'SSH_HOST_KEY_MISMATCH' });
         assert.equal(fixture.targets.length, 0); assert.equal(fixture.authAttempts(), 0);
       } finally { await registry.close(); await fixture.close(); }
     }

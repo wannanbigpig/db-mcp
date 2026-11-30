@@ -27,6 +27,9 @@ function deferred<T>() {
   const promise = new Promise<T>(done => { resolve = done; });
   return { promise, resolve };
 }
+async function probe(registry: SourceRegistry, id: string) {
+  (await registry.acquire(id, new AbortController().signal)).release();
+}
 async function until(check: () => boolean) {
   const deadline = Date.now() + 2500;
   while (!check() && Date.now() < deadline) await wait(5);
@@ -59,7 +62,6 @@ test('SSH source recovery isolates queued reads and leaves another source availa
   const dispatcher = new Dispatcher(registry);
   const read = async (id: string) => JSON.parse((await dispatcher.call('redis_type', { sourceId: id, key: 'fixture' })).content[0].text);
   try {
-    await registry.initialize();
     const inFlight = read('a');
     await reading.promise;
     const queued = read('a');
@@ -71,13 +73,15 @@ test('SSH source recovery isolates queued reads and leaves another source availa
     for (const result of await Promise.all([inFlight, queued])) assert.equal(result.error.code, 'SOURCE_UNAVAILABLE');
     assert.equal(attempts, 1, 'unfinished teardown cannot overlap a new attempt');
     finishClose.resolve();
-    await until(() => attempts === 2);
+    await wait(550);
+    assert.equal(attempts, 1, 'idle sources do not reconnect on a timer');
+    const recovered = read('a');
     await opening.promise;
-    assert.equal((await read('a')).error.code, 'SOURCE_UNAVAILABLE', 'SSH alone is not readiness');
+    assert.equal(registry.list()[0].status, 'reconnecting', 'SSH alone is not readiness');
     finishOpen.resolve();
-    await until(() => registry.list()[0].status === 'ready');
+    assert.equal((await recovered).rows[0].label, 'new');
     lost('SSH_UNAVAILABLE'); // A stale callback from the retired connection.
-    assert.equal((await read('a')).rows[0].label, 'new');
+    assert.equal(registry.list()[0].status, 'ready');
     assert.equal(reopenedReads, 1);
     assert.equal(attempts, 2);
     assert.equal(registry.list()[0].errorCode, undefined);
@@ -87,7 +91,7 @@ test('SSH source recovery isolates queued reads and leaves another source availa
   }
 });
 
-test('optional SSH source retries transient startup failure but stops on an authentication rejection', { timeout: 7000 }, async () => {
+test('on-demand SSH retries transient failures and preserves terminal authentication diagnostics', { timeout: 7000 }, async () => {
   const config = parseV2Config({ version: 4, instance, sources: [
     { ...source('a'), ssh, required: false }, { ...source('b'), ssh, required: false },
   ] });
@@ -100,8 +104,11 @@ test('optional SSH source retries transient startup failure but stops on an auth
     async close() {}, async *read() {},
   }));
   try {
-    await registry.initialize();
-    await until(() => registry.list()[0].status === 'ready');
+    await assert.rejects(probe(registry, 'a'), { code: 'SSH_UNAVAILABLE' });
+    await assert.rejects(probe(registry, 'b'), { code: 'DATABASE_AUTH_FAILED' });
+    await wait(550);
+    await probe(registry, 'a');
+    await assert.rejects(probe(registry, 'b'), { code: 'DATABASE_AUTH_FAILED' });
     assert.equal(calls.a, 2);
     assert.equal(calls.b, 1);
     assert.deepEqual(registry.list()[1], { id: 'b', engine: 'redis', purpose: '', status: 'unavailable', errorCode: 'DATABASE_AUTH_FAILED' });
@@ -110,7 +117,7 @@ test('optional SSH source retries transient startup failure but stops on an auth
   }
 });
 
-test('optional SSH startup does not block foreground sources and shutdown closes a late adapter', { timeout: 7000 }, async () => {
+test('a cold SSH connection does not block unrelated sources, and shutdown closes a late adapter', { timeout: 7000 }, async () => {
   const config = parseV2Config({ version: 4, instance, sources: [
     { ...source('background'), ssh, required: false }, source('required'), { ...source('optionalDirect'), required: false },
   ] });
@@ -125,13 +132,12 @@ test('optional SSH startup does not block foreground sources and shutdown closes
     if (id === 'background') return late.promise;
     return { async connect() {}, async close() {}, async *read() {} };
   });
-  let initialized = false;
-  const starting = registry.initialize().then(() => { initialized = true; });
+  const starting = assert.rejects(probe(registry, 'background'), { code: 'SERVER_CLOSED' });
   try {
-    await until(() => initialized);
-    assert.deepEqual(started, ['required', 'optionalDirect', 'background']);
-    assert.deepEqual(registry.list().map(entry => entry.status), ['reconnecting', 'ready', 'ready']);
-    assert.equal(registry.list()[0].errorCode, undefined);
+    await until(() => started.includes('background'));
+    await probe(registry, 'required');
+    assert.deepEqual(started, ['background', 'required']);
+    assert.deepEqual(registry.list().map(entry => entry.status), ['connecting', 'ready', 'disconnected']);
     let shutdownFinished = false;
     const shutdown = registry.close().then(() => { shutdownFinished = true; });
     await new Promise<void>(resolve => setImmediate(resolve));
@@ -142,7 +148,7 @@ test('optional SSH startup does not block foreground sources and shutdown closes
   } finally { late.resolve(lateAdapter); await starting; await registry.close(); }
 });
 
-test('a required startup failure does not start optional SSH sources', async () => {
+test('a failed first connection does not start any other sources', async () => {
   const config = parseV2Config({ version: 4, instance, sources: [
     { ...source('background'), ssh, required: false }, source('required'),
   ] });
@@ -155,7 +161,7 @@ test('a required startup failure does not start optional SSH sources', async () 
     };
   });
   try {
-    await assert.rejects(registry.initialize(), { code: 'SOURCE_UNAVAILABLE' });
+    await assert.rejects(probe(registry, 'required'), { code: 'SOURCE_UNAVAILABLE' });
     assert.deepEqual(started, ['required']);
   } finally { await registry.close(); }
 });
@@ -163,7 +169,7 @@ test('a required startup failure does not start optional SSH sources', async () 
 test('a write with a lost reply stays unknown after SSH recovery and is never sent again', { timeout: 7000 }, async () => {
   const dir = await mkdtemp(path.join(tmpdir(), 'db-mcp-ssh-recovery-journal-'));
   const config = parseV2Config({ version: 4, instance: { ...instance, journal: { directory: dir } }, sources: [{
-    ...source('a'), ssh, access: { keyPrefixes: ['fixture:'] }, writes: { actions: ['insert'] },
+    ...source('a'), ssh, access: { keyPrefixes: ['fixture:'] }, writes: { approvalMode: 'full_access', actions: ['insert'] },
   }] });
   const sent = deferred<void>(), finished = deferred<WriteOutcome>();
   let lost: (code: ErrorCode) => void = () => {};
@@ -181,7 +187,6 @@ test('a write with a lost reply stays unknown after SSH recovery and is never se
   });
   let operations: Operations | undefined;
   try {
-    await registry.initialize();
     const journal = await OperationJournal.open(config.instance.journal!, config.instance.name);
     operations = new Operations(registry, journal);
     const signal = new AbortController().signal;
@@ -194,7 +199,8 @@ test('a write with a lost reply stays unknown after SSH recovery and is never se
     await sent.promise;
     lost('SSH_UNAVAILABLE');
     assert.equal((await committing).state, 'unknown_outcome');
-    await until(() => registry.list()[0].status === 'ready');
+    await wait(550);
+    await probe(registry, 'a');
     assert.equal(generations, 2);
     assert.equal((await operations.commit('a', operationId, signal)).state, 'unknown_outcome');
     assert.equal(operations.status('a', operationId).state, 'unknown_outcome');
@@ -212,7 +218,7 @@ test('a write with a lost reply stays unknown after SSH recovery and is never se
 test('a queued commit from a closed SSH connection cannot cross over into the replacement', { timeout: 7000 }, async () => {
   const dir = await mkdtemp(path.join(tmpdir(), 'db-mcp-ssh-stale-queue-'));
   const config = parseV2Config({ version: 4, instance: { ...instance, journal: { directory: dir } }, sources: [{
-    ...source('a'), ssh, access: { keyPrefixes: ['fixture:'] }, writes: { actions: ['insert'] },
+    ...source('a'), ssh, access: { keyPrefixes: ['fixture:'] }, writes: { approvalMode: 'full_access', actions: ['insert'] },
   }] });
   const release = deferred<void>();
   let lost: (code: ErrorCode) => void = () => {};
@@ -233,7 +239,6 @@ test('a queued commit from a closed SSH connection cannot cross over into the re
   });
   let operations: Operations | undefined;
   try {
-    await registry.initialize();
     operations = new Operations(registry, await OperationJournal.open(config.instance.journal!, config.instance.name));
     const signal = new AbortController().signal;
     const prepare = () => operations!.prepare('redis_prepare_write', {
@@ -247,7 +252,8 @@ test('a queued commit from a closed SSH connection cannot cross over into the re
     const result = await queued;
     assert.equal(result.state, 'not_started');
     assert.equal(result.code, 'SOURCE_UNAVAILABLE');
-    await until(() => registry.list()[0].status === 'ready');
+    await wait(550);
+    await probe(registry, 'a');
     release.resolve(); await held;
     assert.equal(writes, 0);
     assert.equal((await operations.commit('a', operationId, signal)).state, 'not_started');
@@ -279,7 +285,6 @@ test('SSH disconnect releases only stale preview capacity and the expired state 
   }));
   let operations: Operations | undefined;
   try {
-    await registry.initialize();
     const journal = await OperationJournal.open(config.instance.journal!, config.instance.name);
     operations = new Operations(registry, journal);
     const signal = new AbortController().signal;
@@ -291,7 +296,8 @@ test('SSH disconnect releases only stale preview capacity and the expired state 
     const unaffected = await prepare('b');
     lost('SSH_UNAVAILABLE');
     assert.equal(operations.status('a', stale.operationId).code, 'PREVIEW_EXPIRED');
-    await until(() => registry.list()[0].status === 'ready');
+    await wait(550);
+    await probe(registry, 'a');
     const fresh = await prepare('a');
 
     assert.equal(journal.get(stale.operationId)?.state, 'not_started');

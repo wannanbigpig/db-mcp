@@ -12,6 +12,7 @@ import { createClient } from 'redis';
 import { MongoClient, BSON } from 'mongodb';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js';
+import { ElicitRequestSchema } from '@modelcontextprotocol/sdk/types.js';
 import { parseV2Config, type SshConfig } from '../config/v2.js';
 import { createAdapterFactory } from '../runtime/adapters.js';
 import { SourceRegistry } from '../runtime/sources.js';
@@ -137,9 +138,9 @@ test('isolated controlled writes: native scopes, CAS/TTL, schema drift, transact
       process.env[envNames[0]] = secret; process.env[envNames[1]] = secret;
       process.env[envNames[2]] = `mongodb://writer:${secret}@127.0.0.1:${m.port}/test?authSource=test&replicaSet=rs0`;
       const sourceConfigs = [
-        { id: 'mysql', engine: 'mysql', host: '127.0.0.1', port: s.port, database: 'test', username: 'writer', passwordRef: 'env:' + envNames[0], access: { tables: ['items','storage_checks'], columns: { items: ['tenant','id','version','name'], storage_checks: ['tenant','id','version','name','fixed','amount','quantity','nullable_name','payload','fraction','choice','selection','moment'] } }, writes: { actions: ['insert', 'update', 'delete'] } },
-        { id: 'redis', engine: 'redis', host: '127.0.0.1', port: r.port, username: 'writer', passwordRef: 'env:' + envNames[1], access: { keyPrefixes: ['tenant:'] }, writes: { actions: ['insert', 'update', 'delete'] } },
-        { id: 'mongo', engine: 'mongodb', database: 'test', connectionStringRef: 'env:' + envNames[2], access: { collections: ['items'], fields: { items: ['_id','version','name'] } }, writes: { actions: ['insert', 'update', 'delete'] } },
+        { id: 'mysql', engine: 'mysql', host: '127.0.0.1', port: s.port, database: 'test', username: 'writer', passwordRef: 'env:' + envNames[0], access: { tables: ['items','storage_checks'], columns: { items: ['tenant','id','version','name'], storage_checks: ['tenant','id','version','name','fixed','amount','quantity','nullable_name','payload','fraction','choice','selection','moment'] } }, writes: { approvalMode: 'full_access', actions: ['insert', 'update', 'delete'] } },
+        { id: 'redis', engine: 'redis', host: '127.0.0.1', port: r.port, username: 'writer', passwordRef: 'env:' + envNames[1], access: { keyPrefixes: ['tenant:'] }, writes: { approvalMode: 'full_access', actions: ['insert', 'update', 'delete'] } },
+        { id: 'mongo', engine: 'mongodb', database: 'test', connectionStringRef: 'env:' + envNames[2], access: { collections: ['items'], fields: { items: ['_id','version','name'] } }, writes: { approvalMode: 'full_access', actions: ['insert', 'update', 'delete'] } },
       ];
       const runtime = async (sources: Array<Record<string, unknown> & { id: string; ssh?: SshConfig }> = sourceConfigs, suffix = randomUUID(), budgets: { maxItemBytes?: number } = {}) => {
         const journalDir = path.join(dir, suffix); await mkdir(journalDir, { mode: 0o700 });
@@ -147,7 +148,7 @@ test('isolated controlled writes: native scopes, CAS/TTL, schema drift, transact
           sources: sources.map(source => ({ ...source, tls: { mode: 'disabled' }, budgets: { queryTimeoutMs: 2000, connectTimeoutMs: 2000, ...budgets } })) });
         const registry = new SourceRegistry(config, createAdapterFactory()); const journal = await OperationJournal.open(config.instance.journal!, config.instance.name);
         const operations = new Operations(registry, journal); resources.push({ close: () => operations.stop() });
-        await registry.initialize(); return { config, registry, operations, dispatcher: new Dispatcher(registry, () => {}, operations) };
+        return { config, registry, operations, dispatcher: new Dispatcher(registry, () => {}, operations) };
       };
       const f = await runtime();
       const call = async (name: string, args: Record<string, unknown>, dispatcher = f.dispatcher) => {
@@ -180,10 +181,10 @@ test('isolated controlled writes: native scopes, CAS/TTL, schema drift, transact
         await redis!.sendCommand(['ACL', 'SETUSER', 'writer', '+select']);
 
         const actions = ['insert', 'update'];
-        const databasePolicy = { actions, excludeDatabases: ['write_blocked'], excludeTables: { write_other: ['sealed'] } };
+        const databasePolicy = { approvalMode: 'full_access', actions, excludeDatabases: ['write_blocked'], excludeTables: { write_other: ['sealed'] } };
         const sources = sourceConfigs.map(source => ({
           ...source, access: undefined,
-          writes: source.engine === 'redis' ? { actions, excludeDatabases: [2], excludeKeyPrefixes: ['tenant:sealed:'] } : databasePolicy,
+          writes: source.engine === 'redis' ? { approvalMode: 'full_access', actions, excludeDatabases: [2], excludeKeyPrefixes: ['tenant:sealed:'] } : databasePolicy,
         }));
         const { dispatcher } = await runtime(sources);
         const mysqlInput = { database: 'write_other', table: 'items', key: { tenant: 1, id: 1 }, values: { name: 'first' } };
@@ -514,7 +515,11 @@ test('isolated controlled writes: native scopes, CAS/TTL, schema drift, transact
           { ...sourceConfigs[1], writes: undefined, username: 'rotator', passwordRef: 'env:' + names[1], tls: { mode: 'disabled' }, access: { keyPrefixes: ['tenant:'] } },
           { ...sourceConfigs[2], writes: undefined, connectionStringRef: 'env:' + names[2], tls: { mode: 'disabled' }, access: { collections: ['items'], fields: { items: ['_id','version','name'] } } },
         ] });
-        const open = async () => { const registry = new SourceRegistry(config, createAdapterFactory()); registries.push(registry); await registry.initialize(); return registry; };
+        const open = async () => {
+          const registry = new SourceRegistry(config, createAdapterFactory()); registries.push(registry);
+          for (const source of config.sources) (await registry.acquire(source.id, new AbortController().signal)).release();
+          return registry;
+        };
         try {
           const old = await open(); const dispatcher = new Dispatcher(old);
           await sql!.query("ALTER USER 'rotator'@'%' IDENTIFIED BY ?", [rotated]);
@@ -534,21 +539,120 @@ test('isolated controlled writes: native scopes, CAS/TTL, schema drift, transact
           await Promise.allSettled(registries.map(v => v.close())); names.forEach((n,i) => { if (prior[i] === undefined) delete process.env[n]; else process.env[n] = prior[i]; });
         }
       });
-      await t.test('real stdio write protocol binds only operation ID and returns persisted status without secrets', async () => {
+      await t.test('real stdio requires per-operation approval and shows the exact write for each engine', async () => {
         const protocolDir = path.join(dir, 'protocol'); await mkdir(protocolDir, { mode: 0o700 });
-        const config = { ...f.config, instance: { ...f.config.instance, journal: { ...f.config.instance.journal, directory: protocolDir } } };
+        const config = { ...f.config, instance: { ...f.config.instance, journal: { ...f.config.instance.journal, directory: protocolDir } },
+          sources: f.config.sources.map(source => ({ ...source, writes: { ...source.writes, approvalMode: undefined } })) };
         const filename = path.join(dir, 'protocol.json'); await writeFile(filename, JSON.stringify(config));
         let stderr = '';
-        const transport = new StdioClientTransport({ command: process.execPath, args: [path.resolve('dist/index.js'), '--config', filename], env: Object.fromEntries(envNames.map(n => [n, process.env[n]!])), stderr: 'pipe' });
+        const transportOptions = { command: process.execPath, args: [path.resolve('dist/index.js'), '--config', filename],
+          env: Object.fromEntries(envNames.map(n => [n, process.env[n]!])), stderr: 'pipe' as const };
+        const transport = new StdioClientTransport(transportOptions);
         transport.stderr?.on('data', value => { stderr += value; });
-        const client = new Client({ name: 'write-test', version: '1' });
+        const client = new Client({ name: 'write-test', version: '1' }, { capabilities: { elicitation: { form: {} } } });
+        let expected: Record<string, unknown>;
+        let selectedSource: string;
+        let approved = false;
+        let prompts = 0;
+        client.setRequestHandler(ElicitRequestSchema, async request => {
+          assert.equal(request.params.mode, 'form');
+          if (request.params.mode !== 'form') throw new Error('Expected a form');
+          if ('sourceId' in request.params.requestedSchema.properties) {
+            assert.deepEqual(request.params.requestedSchema.properties.sourceId, {
+              type: 'string', title: '数据源', enum: ['mysql', 'redis', 'mongo'],
+            });
+            return { action: 'accept', content: { sourceId: selectedSource } };
+          }
+          const message = request.params.message;
+          assert.deepEqual(JSON.parse(message.slice(message.indexOf('\n') + 1)), expected);
+          assert.ok(!message.includes(secret));
+          if (expected.engine === 'redis') assert.equal(await redis!.get('tenant:protocol'), null);
+          if (expected.engine === 'mysql') {
+            const [rows] = await sql!.execute('SELECT name FROM test.items WHERE tenant = ? AND id = ?', [801, 40101]);
+            assert.deepEqual(rows, []);
+          }
+          if (expected.engine === 'mongodb') {
+            const before = await db.collection<{ _id: string }>('items').findOne({ _id: 'protocol' });
+            assert.deepEqual(before, expected.action === 'insert' ? null : { _id: 'protocol', name: 'confirmed', version: 0 });
+          }
+          prompts++;
+          return { action: 'accept', content: { approved } };
+        });
         try {
-          await client.connect(transport); const tools = (await client.listTools()).tools; assert.ok(tools.some(t => t.name === 'commit_write' && !t.annotations?.readOnlyHint));
-          const preview = await client.callTool({ name: 'redis_prepare_write', arguments: { sourceId: 'redis', key: 'tenant:protocol', action: 'create', value: 'hello', ttl: { mode: 'clear' } } });
-          const operationId = JSON.parse((preview.content as Array<{ text: string }>)[0].text).operationId; assert.ok(operationId);
-          const result = await client.callTool({ name: 'commit_write', arguments: { sourceId: 'redis', operationId } }); assert.equal(JSON.parse((result.content as Array<{ text: string }>)[0].text).state, 'success');
-          assert.ok(!JSON.stringify(result).includes(secret)); assert.ok(!stderr.includes(secret));
+          await client.connect(transport);
+          const protocolCall = async (name: string, args: Record<string, unknown>) => {
+            if (typeof args.sourceId === 'string') selectedSource = args.sourceId;
+            const result = await client.callTool({ name, arguments: args });
+            assert.ok(!JSON.stringify(result).includes(secret));
+            return JSON.parse((result.content as Array<{ text: string }>)[0].text);
+          };
+          const sources = await protocolCall('list_sources', {});
+          assert.ok(sources.sources.every((source: { approvalMode: string }) => source.approvalMode === 'require_approval'));
+          const redisWrite = { sourceId: 'redis', key: 'tenant:protocol', action: 'create', value: 'hello', ttl: { mode: 'clear' } };
+          for (const accept of [false, true]) {
+            approved = accept;
+            const { operationId } = await protocolCall('redis_prepare_write', redisWrite);
+            assert.ok(operationId);
+            expected = { operationId, engine: 'redis', sourceId: 'redis', database: 0, target: redisWrite.key,
+              action: redisWrite.action, value: redisWrite.value, ttl: redisWrite.ttl };
+            const result = await protocolCall('commit_write', { sourceId: 'redis', operationId });
+            assert.equal(result.state, accept ? 'success' : 'not_started');
+            if (!accept) assert.equal(result.code, 'APPROVAL_DENIED');
+            assert.equal(await redis!.get(redisWrite.key), accept ? 'hello' : null);
+          }
+          const mysqlWrite = { sourceId: 'mysql', table: 'items', action: 'insert', key: { tenant: 801, id: 40101 }, values: { name: 'confirmed' } };
+          const { operationId } = await protocolCall('mysql_prepare_write', mysqlWrite);
+          assert.ok(operationId);
+          expected = { operationId, sourceId: 'mysql', engine: 'mysql', database: 'test', table: 'items', action: 'insert',
+            sql: 'INSERT INTO `items` (`tenant`,`id`,`name`,`version`) VALUES (?,?,?,?)', params: [801, 40101, 'confirmed', 0] };
+          const result = await protocolCall('commit_write', { sourceId: 'mysql', operationId });
+          assert.equal(result.state, 'success');
+          const [rows] = await sql!.execute('SELECT name FROM test.items WHERE tenant = ? AND id = ?', [801, 40101]);
+          assert.deepEqual(rows, [{ name: 'confirmed' }]);
+          assert.deepEqual(await protocolCall('commit_write', { sourceId: 'mysql', operationId }), result);
+          const mongoWrite = { sourceId: 'mongo', collection: 'items', action: 'insert', key: { _id: 'protocol' }, values: { name: 'confirmed' } };
+          const mongoPreview = await protocolCall('mongodb_prepare_write', mongoWrite);
+          assert.ok(mongoPreview.operationId);
+          expected = { operationId: mongoPreview.operationId, sourceId: 'mongo', engine: 'mongodb', database: 'test', target: 'items',
+            action: 'insert', key: mongoWrite.key, values: mongoWrite.values, versionColumn: 'version', versionChange: { field: 'version', setTo: 0 } };
+          assert.equal((await protocolCall('commit_write', { sourceId: 'mongo', operationId: mongoPreview.operationId })).state, 'success');
+          assert.deepEqual(await db.collection<{ _id: string }>('items').findOne({ _id: 'protocol' }),
+            { _id: 'protocol', name: 'confirmed', version: 0 });
+          for (const [name, effect, version] of [['confirmed', 'no_change', 0], ['changed', 'updated', 1]] as const) {
+            const update = { ...mongoWrite, action: 'update', expectedVersion: 0, values: { name } };
+            const { operationId } = await protocolCall('mongodb_prepare_write', update);
+            assert.ok(operationId);
+            expected = { operationId, sourceId: 'mongo', engine: 'mongodb', database: 'test', target: 'items',
+              action: 'update', key: update.key, values: update.values, expectedVersion: 0, versionColumn: 'version',
+              versionChange: { field: 'version', incrementBy: 1, when: '有字段值变化时' } };
+            const result = await protocolCall('commit_write', { sourceId: 'mongo', operationId });
+            assert.equal(result.state, 'success');
+            assert.equal(result.effect, effect);
+            assert.deepEqual(await db.collection<{ _id: string }>('items').findOne({ _id: 'protocol' }),
+              { _id: 'protocol', name, version });
+          }
+          assert.equal(prompts, 6);
+          assert.ok(!stderr.includes(secret));
         } finally { await client.close(); await transport.close(); }
+
+        const unsupportedFilename = path.join(dir, 'protocol-no-elicitation.json');
+        await writeFile(unsupportedFilename, JSON.stringify({ ...config, sources: config.sources.filter(source => source.engine === 'redis') }));
+        const unsupportedTransport = new StdioClientTransport({ ...transportOptions,
+          args: [path.resolve('dist/index.js'), '--config', unsupportedFilename] });
+        const unsupported = new Client({ name: 'write-test-no-elicitation', version: '1' });
+        try {
+          await unsupported.connect(unsupportedTransport);
+          const key = 'tenant:no-elicitation';
+          const preview = await unsupported.callTool({ name: 'redis_prepare_write',
+            arguments: { sourceId: 'redis', key, action: 'create', value: 'hello', ttl: { mode: 'clear' } } });
+          const operationId = JSON.parse((preview.content as Array<{ text: string }>)[0].text).operationId;
+          assert.ok(operationId);
+          const result = await unsupported.callTool({ name: 'commit_write', arguments: { sourceId: 'redis', operationId } });
+          const data = JSON.parse((result.content as Array<{ text: string }>)[0].text);
+          assert.equal(data.state, 'not_started');
+          assert.equal(data.code, 'APPROVAL_UNAVAILABLE');
+          assert.equal(await redis!.get(key), null);
+        } finally { await unsupported.close(); await unsupportedTransport.close(); }
       });
     } finally {
       for (const resource of resources.reverse()) await resource.close().catch(() => {});

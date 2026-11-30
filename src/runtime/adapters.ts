@@ -74,7 +74,7 @@ export async function createReadAdapter(source: SourceConfig, config: V2Config):
 }
 
 // One factory per running service. A reconnect replaces transports and drivers
-// while preserving the startup snapshot of target, credentials and trust roots.
+// while preserving the first-use snapshot of target, credentials and trust roots.
 export function createAdapterFactory(): AdapterFactory {
   const prepared = new WeakMap<SourceConfig, Promise<() => ReadAdapter>>();
   return async (source, config) => {

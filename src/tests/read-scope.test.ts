@@ -165,7 +165,6 @@ test('source discovery exposes effective tool choices and only authorized Redis 
   const registry = new SourceRegistry(configured, async () => ({
     connect: async () => {}, close: async () => {}, async *read() {},
   }));
-  await registry.initialize();
   try {
     const dispatcher = new Dispatcher(registry);
     const reply = await dispatcher.call('list_sources', {});
@@ -184,7 +183,7 @@ test('source discovery exposes effective tool choices and only authorized Redis 
     }
     const list = dispatcher.tools().find(tool => tool.name === 'redis_keys')!;
     const { sourceId, prefix } = list.inputSchema.properties!;
-    assert.deepEqual(sourceId && (sourceId as { enum?: string[] }).enum, ['report_cache', 'wide_cache']);
+    assert.equal((sourceId as { enum?: string[] }).enum, undefined);
     assert.ok(prefix && !Object.hasOwn(prefix, 'default'));
     const prepare = dispatcher.tools().find(tool => tool.name === 'redis_prepare_write')!;
     assert.deepEqual((prepare.inputSchema.properties!.sourceId as { enum?: string[] }).enum, ['write_cache']);
@@ -245,14 +244,13 @@ test('source discovery fits maximum configured names and JSON-escaped scan prefi
   const registry = new SourceRegistry(configured, async () => ({
     connect: async () => { throw new Error('fixture connection unavailable'); }, close: async () => {}, async *read() {},
   }));
-  await registry.initialize();
   try {
     const result = await new Dispatcher(registry).call('list_sources', {});
     assert.equal(result.isError, undefined);
     const { sources } = JSON.parse(result.content[0].text);
     assert.equal(sources.length, 16);
     for (const source of sources) {
-      assert.equal(source.status, 'unavailable');
+      assert.equal(source.status, 'disconnected');
       assert.equal(source.purpose, '\0'.repeat(200));
       assert.deepEqual(source.scanPrefixes, prefixes);
     }
@@ -302,7 +300,6 @@ test('database-wide read-only sources deny forged writes and cross-database or s
     writer: { preview: async () => { previews++; return { fingerprint: 'unused', condition: 'match' }; },
       write: async () => { writes++; return { state: 'success', directAffected: 1 }; } },
   } satisfies ReadAdapter));
-  await registry.initialize();
   try {
     const dispatcher = new Dispatcher(registry);
     for (const [name, args, code] of [

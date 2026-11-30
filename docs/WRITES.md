@@ -1,10 +1,12 @@
 # 开发/测试受控写入与恢复
 
-仅用于管理员明确隔离的 development/test 数据库、独立 stdio 实例和独立写账号。生产 `read_write`、`admin`、原始 SQL、DDL、批量、动态连接和模型提交脚本均不支持。不要把生产库标成 test 来绕过限制。模型能调用 prepare/commit，**这不是可信人工审批**；生产写入专项与独立审批仍不在本次交付范围。
+仅用于管理员明确隔离的 development/test 数据库、独立 stdio 实例和独立写账号。生产 `read_write`、`admin`、原始 SQL、DDL、批量、动态连接和模型提交脚本均不支持。不要把生产库标成 test 来绕过限制。逐笔审批在发起提交的 MCP 客户端中完成。
 
 ## 配置与上线前准备
 
 在同一个数据源的 `writes.actions` 中列出所需动作。`insert` 开启新增，`update` 开启更新，`delete` 开启删除。省略 `writes` 时只读。写入要求 development/test 环境和有效 journal。[单连接配置示例](../examples/config.write.example.json)
+
+`writes.approvalMode` 默认为 `require_approval`，已配置 `writes` 的旧配置也采用该默认值。客户端须支持 MCP 表单确认。管理员可显式配置 `full_access` 免除人工批准，提交仍受动作、目标范围、原生授权和版本条件约束。
 
 同一个 `sourceId` 可通过 `database` 写入其他已开放的库。源级 `excludeDatabases` 拒绝读和写。`writes.excludeDatabases` 只禁止写入，`writes.excludeTables` 按库禁止指定表或集合的写入。Redis 用 `writes.excludeKeyPrefixes` 屏蔽指定前缀。允许的动作仍要满足账号原生权限、已配置的读取名单、精确定位和版本或值条件。Redis 写入须使用非 `default` 的专用 ACL 用户。
 
@@ -75,7 +77,7 @@ ACL SETUSER db_mcp_writer resetkeys resetchannels -@all ~dev:* +ping +info|serve
 ## 操作协议
 
 1. 调用相应 `mysql_prepare_write` / `mongodb_prepare_write` / `redis_prepare_write`，工具可传 `database` 选库，省略时使用默认库。只有条件匹配才产生服务端 UUID `operationId`，默认 60 秒有效；返回单目标及状态摘要，不保存参数正文到磁盘。
-2. 调用 `commit_write`，仅 `{sourceId,operationId}`，不能修改参数。条件/元数据在执行时重新校验；并发重复调用同 ID 不重新发写入。
+2. 调用 `commit_write`，参数为 `{sourceId,operationId}`。在 `require_approval` 模式，客户端展示目标和变更。MySQL 展示参数化 SQL 及绑定值，MongoDB 和 Redis 展示动作与条件。MongoDB 还展示实际版本字段和版本变化：新增设为 0，更新有字段值变化时加一。用户须在当前预览有效期内明确批准。拒绝、取消、过期或客户端不支持确认时，返回 `not_started`。批准后才启动写入计时并重新校验条件和元数据。并发提交同一 ID 共用一次确认和提交结果。
 3. 检查返回 `state`，不能只看 MCP isError。目标不存在为 `TARGET_NOT_FOUND`，条件冲突为 `VERSION_CONFLICT`，数据库明确拒绝且确认未生效为 `WRITE_REJECTED`。排队超时返回 `not_started / REQUEST_CANCELLED`，队列满返回 `not_started / BUDGET_EXCEEDED`。提交可能为 `not_started`、`success`、`failed` 或 `unknown_outcome`，直接数量仅 0/1。无变化返回 `success` 和 `effect: no_change`。
 4. 查询 `operation_status`。超时先保守报告 unknown；同一进程晚到的明确确认可以修正为 success/failed，并清除过时错误码；最终持久化已故障时也在内存中如实报告确认结果并标注 journalDegraded，重启只信任磁盘记录。重复 commit 只返回已有状态。重启后不会靠读回猜测修正未知，更不会恢复执行。**存在 unknown 的 source 拒绝新的预览/提交**，不能换 ID 盲目重试；读取/状态查询保留，`server_runtime_status.writeBlockedSources` 给出受阻 ID。晚到确认若持久成功可解除该 source 的阻断，磁盘未知仍需管理员核查。
 

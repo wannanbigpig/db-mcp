@@ -35,7 +35,7 @@ args = ["--yes", "@wannanbigpig/db-mcp@3.0.0", "--config", "/absolute/path/db-mc
 
 Declare each connection once in `sources`. Omit `writes` for read-only access. Set the default database with `database`, which defaults to DB 0 for Redis, and set `tls.mode` per source. On macOS and Linux, you can keep MySQL/Redis passwords and the MongoDB connection string in the same private config file. Use `chmod 600 /absolute/path/db-mcp/config.json` for inline credentials. See the [configuration reference](docs/CONFIGURATION.md) for secret references, SSH and database selection.
 
-Run the offline config check below. After `CONFIG_VALID`, reload the MCP client, call `list_sources` and try a read against a ready source.
+Run the offline config check below. After `CONFIG_VALID`, reload the MCP client, call `list_sources` and try a read against a listed source.
 
 ```bash
 npx --yes @wannanbigpig/db-mcp@3.0.0 --config /absolute/path/db-mcp/config.json --check
@@ -64,7 +64,7 @@ Password entry is hidden, not echoed or supplied as a command argument. The wiza
 
 ### 2. Add the entry to your existing MCP client
 
-Open the generated `client.json` at the path printed by the wizard. **Merge only its `db-mcp` entry inside `mcpServers` into your existing client configuration**. If a legacy `db-mcp` entry exists, replace only that entry and disable its old launch command, preserving other servers; do not replace the whole client configuration. Client formats differ: clients without `mcpServers` JSON require converting the entry's `command` / `args` into their corresponding format. The wizard does not modify clients. Save and reload/restart the client; the database connection happens when MCP starts for the first time.
+Open the generated `client.json` at the path printed by the wizard. **Merge only its `db-mcp` entry inside `mcpServers` into your existing client configuration**. If a legacy `db-mcp` entry exists, replace only that entry and disable its old launch command, preserving other servers; do not replace the whole client configuration. Client formats differ: clients without `mcpServers` JSON require converting the entry's `command` / `args` into their corresponding format. The wizard does not modify clients. Save and reload/restart the client; the first authorized database operation opens the connection.
 
 Setup validates configuration only: it does not connect, verify actual TLS handshakes or database grants, or prove that the configured scope is readable. Successful generation is not a connection test. Native read-only accounts are still recommended. Secret files are not an encrypted vault; an Agent with the same OS user's shell/filesystem access can read them. Non-TTY/piped input is rejected. On Windows, use the manual env configuration below.
 
@@ -72,11 +72,11 @@ To choose another location after building, run `node dist/index.js --setup --dir
 
 ### 3. Verify the first read
 
-In your MCP client, call `list_sources` and choose a source marked `ready`. Try `mysql_list_tables`, `mongodb_list_collections`, or `redis_type` for a known key. The first request uses the source's configured default database.
+In your MCP client, call `list_sources` to inspect the configured sources. When there are several, call `select_source` to choose one in the form. Try `mysql_list_tables`, `mongodb_list_collections`, or `redis_type` for a known key in the selected source's default database.
 
 ## Security contract
 
-- Administrators configure sources before startup. Tools use `sourceId` to select a connection. Multi-database sources can also accept `database`. Connection settings and credentials live in the configuration.
+- Administrators define sources in the configuration and can append read-only sources at runtime. Tools use `sourceId` to select a connection. Multi-database sources can also accept `database`. Connection settings and credentials live in the configuration.
 - Supply the config path explicitly. Database credentials can be stored in a private config or supplied through env/file references.
 - Instance/source/tool/object/field/key policies are intersected on every call, including direct calls to hidden tools.
 - Without a read allowlist, `access.readScope` defaults to `database`. Read access follows native grants for the selected database. By default, the source can select databases the account can read.
@@ -92,11 +92,13 @@ Secret references prevent credentials from entering tool arguments; they **do no
 
 Omit `writes` for read-only access. Set `writes.actions` to the desired actions from `insert`, `update`, and `delete`. Redis uses the same configuration vocabulary, with `create` and `replace` as its tool arguments for inserts and updates.
 
+Writable sources default to `writes.approvalMode: "require_approval"`. The MCP client prompts the user to confirm each write. Set `"approvalMode": "full_access"` explicitly to skip the prompt.
+
 Configure each connection once. Native grants, any configured read allowlist, write exclusions, and engine safety checks also apply. Source-level `excludeDatabases` blocks reads and writes. `writes.excludeDatabases` blocks writes to entire databases. `writes.excludeTables` names tables or collections by database, and `writes.excludeKeyPrefixes` blocks Redis keys by prefix. [Complete insert-and-update example](examples/config.write.example.json)
 
 ## Setup
 
-Use manual setup for multiple sources or an existing database account. See the [annotated three-engine configuration](docs/CONFIGURATION.md) for field defaults and examples.
+Use manual setup for multiple sources or an existing database account. Copy the [JSON starter template](config.example.json) to get started. The [full annotated example](docs/config.full.example.jsonc) and [configuration reference](docs/CONFIGURATION.md) cover the available options. The full example includes development or test writes. Remove comments when copying the sections you need into `config.json`.
 
 Node.js >= 22 and npm are required. Docker and OpenSSL are needed only for isolated integration tests.
 
@@ -122,7 +124,7 @@ chmod 600 config.json
 node dist/index.js --config "$PWD/config.json" --check
 ```
 
-The explicit path must be absolute. `DB_MCP_CONFIG` is an alternative; conflicting CLI/env paths are rejected. `--check` validates configuration, secret references and URIs, reporting `CONFIG_VALID` on stderr, **without connecting or verifying real grants, TLS handshakes or journal availability**. Normal startup initializes the journal if configured, then connects to databases. The server waits for MCP input without a stdout startup banner.
+The explicit path must be absolute. `DB_MCP_CONFIG` is an alternative; conflicting CLI/env paths are rejected. `--check` validates configuration, secret references and URIs, reporting `CONFIG_VALID` on stderr, **without connecting or verifying real grants, TLS handshakes or journal availability**. Normal startup loads the configuration and optional journal. The first authorized database operation opens the database connection and any SSH tunnel. The server waits for MCP input without a stdout startup banner.
 
 On macOS and Linux, set `password` for MySQL or Redis and `connectionString` for MongoDB. For each source, supply either the inline value or its reference. A config containing inline credentials must be a regular file owned by the current user with mode `0600` or stricter and no leaf symlink. If `--check` reports `CONFIG_SECRET_FILE_UNSAFE`, correct the file permissions. Keep credential-bearing config files out of Git.
 
@@ -151,6 +153,10 @@ args = ["/absolute/path/db-mcp/dist/index.js", "--config", "/absolute/path/db-mc
 
 In a graphical stdio setup form, enter `node` as the command and add each argument separately. Use the absolute path from `command -v node` if the client cannot find it. For an environment reference, pass the existing variable in the Codex entry with `env_vars = ["DB_MCP_MYSQL_PASSWORD"]`. Reload the MCP client after saving.
 
+## Share a local read-only service
+
+Multiple local Codex sessions can use the same Streamable HTTP endpoint and share its on-demand connections, idle eviction, and live addition of read-only sources. The default cap is 8 database connections in total per service process. Start it with `--http-port 8765 --http-token-ref file:/absolute/private/token` and register `http://127.0.0.1:8765/mcp` in Codex with the same Bearer token. The HTTP entrypoint accepts read-only configurations. See [local shared-service setup](docs/CONFIGURATION.md#多会话共享本机只读服务).
+
 ## Sources and tools
 
 Put the connection settings in one source and use `database` for its default database. By default, sources can discover databases the account can read. Set `databaseScope` to `default` to use just the default database. Redis probes indexes 0–15 using the configured account. An explicit `databases` array still limits additional Redis indexes.
@@ -169,11 +175,16 @@ Redis read-only sources can omit `username` to use `default`, or name an existin
 
 MongoDB sources require `database` and either `connectionString` or `connectionStringRef`. Allowlist mode requires explicit fields for every authorized collection. A URI must contain nonempty credentials and the matching database path. The connection targets one fixed host and rejects SRV, discovery and automatic failover. Accepted URI options are `authSource`, `replicaSet` and `directConnection=true`. URI settings for TLS, retries and the connection pool are rejected. Authorizing a parent field also authorizes its nested content. Use redacted views for stronger boundaries.
 
-Every source defaults to `required: true`, so an initial connection failure prevents startup. An SSH source with `required: false` connects in the background after required and optional direct sources finish their startup probes. The MCP handshake proceeds independently. `list_sources` reports `reconnecting` during the first background attempt and after transient connection loss, then `ready` once the database probe passes. Restart to load changes to credentials, CAs, or fixed targets. `access.allowedTools` narrows engine tools/write workflows; it cannot elevate a read-only source. Allowing `*_prepare_write` allows the corresponding controlled commit/status workflow once all write gates pass, not a preview-only permission. Global `commit_write`/`operation_status` are not source allowlist entries.
+Sources start as `disconnected`, switch to `connecting` on first use, and report `ready` after a successful probe. A later request reconnects after a transient SSH failure and its short backoff. Connection failures are isolated to the requested source. The legacy `required` field is accepted for compatibility.
+
+Append a read-only source to the same `config.json` and save it. The next `list_sources` or database tool call picks it up in the existing MCP session. Changes to an existing source, runtime budgets, or write settings require restarting the MCP process. If file or schema validation fails, or the edit needs a restart, the previous configuration stays active and `configReloadError` reports the problem. Credentials and connectivity are checked on first use.
+
+`access.allowedTools` narrows engine tools/write workflows; it cannot elevate a read-only source. Allowing `*_prepare_write` allows the corresponding controlled commit/status workflow once all write gates pass, not a preview-only permission. Global `commit_write`/`operation_status` are not source allowlist entries.
 
 | Tools | Contract |
 | --- | --- |
 | `list_sources`, `server_runtime_status` | Source status, enabled tools, read scope, and row limit / global concurrency status |
+| `select_source` | Show all configured sources and let the user choose one for this session |
 | `list_databases` | Paginated database choices for an enabled multi-database source |
 | `mysql_list_tables` | Paginated table and view names within the selected database and any configured allowlist |
 | `mysql_select`, `mysql_describe_table` | Reads in the selected database with parameterized equality/NULL filters and permitted sorts, or paginated scoped column metadata |
@@ -187,7 +198,9 @@ Every source defaults to `required: true`, so an initial connection failure prev
 | `mysql_prepare_write`, `mongodb_prepare_write`, `redis_prepare_write` | Explicit non-production write profile only; complete verified primary key / `_id` / exact key, version/value/TTL conditions |
 | `commit_write`, `operation_status` | Execute the bound operation ID once / query durable status; unknown is never replayed; previews are not human approval |
 
-Use `list_sources` to choose a source by its `purpose`, `status`, and `enabledTools`. Each source reports its `readScope` and per-request `maxRows`. Writable sources report `writeActions`. The `sourceId` choices in `tools/list` reflect configured access. Sources with `redis_keys` enabled report `scanPrefixes`. Choose a listed prefix in allowlist mode, or omit `prefix` or pass the empty string in database mode.
+Call `select_source` when the intended source is ambiguous. The form shows all configured sources with their purpose, default database and status. In a multi-source session, the MCP server requires user confirmation before the first database operation and on each source switch. If the user chooses a different source, the original request stops. Read `list_sources.selectedSourceId` and build a request for that source. Each MCP session tracks its own selection. Multi-source sessions require a client that supports MCP forms. Single-source sessions can use the explicit `sourceId`.
+
+`list_sources` reports each source's `enabledTools`, `readScope` and per-request `maxRows`. Writable sources report `writeActions` and `approvalMode`. Sources with `redis_keys` enabled report `scanPrefixes`. Choose a listed prefix in allowlist mode, or omit `prefix` or pass the empty string in database mode.
 
 Example `mysql_select`:
 
@@ -230,17 +243,17 @@ Administrators must pre-create the journal directory outside the repository: a r
 - MySQL requires InnoDB, the complete PRIMARY KEY, an integer version and a reviewed fixed metadata guard. MongoDB requires a fixed replica-set primary, `_id`, version and transactions. Redis 7+ requires exact string keys, expected value/TTL conditions and a fixed atomic script. No arbitrary SQL/scripts, DDL, bulk writes or upsert.
 - Call the engine's `*_prepare_write` to obtain a server-generated `operationId`, valid for 60 seconds by default. Previewing does not modify business data and is not human approval or a backup.
 - Each preview durably registers a new operation, even for identical arguments, and consumes journal capacity. Preview tools are therefore annotated as non-read-only, non-idempotent and non-destructive.
-- `commit_write` accepts only the bound `sourceId` and `operationId`; preview arguments cannot change, and repeated commits of the same ID do not replay. Inspect `state` / `effect` / `journalDegraded`, not only `isError`.
+- `commit_write` accepts the bound `sourceId` and `operationId`. In approval mode, the client displays the change and waits for confirmation. Repeated commits of the same ID share the approval and result. Inspect `state` / `effect` / `journalDegraded`.
 - Timeouts/lost confirmations can yield `unknown_outcome`, not proof that nothing ran. Query `operation_status`; do not retry with a new ID, compensate automatically or delete records. An unknown outcome blocks new writes on its source.
 - An unhealthy journal closes writes not yet sent. Confirmed database success remains success with a degradation marker if final journaling fails. See the write guide for capacity, private directory permissions, crash locks, credential rotation and administrator recovery.
 
-No generic rollback, cross-database transactions, cross-instance deduplication or exactly-once guarantee. Production writes, trusted human approval, Keychain, short-lived cloud credentials and hot rotation are outside the current supported scope.
+No generic rollback, cross-database transactions, cross-instance deduplication or exactly-once guarantee. Production writes, approval independent of the MCP client, Keychain, short-lived cloud credentials and hot rotation are outside the current supported scope.
 
 ## Budgets and limitations
 
 Per-source defaults: maxRows 200, maxResponseBytes 65536, maxItemBytes 16384, maxRequestBytes 32768, maxConcurrent 2, maxQueued 20, maxConnections 2, connectTimeoutMs 10000, queueTimeoutMs 2000, queryTimeoutMs 5000, maxScanPages 50.
 
-Instance defaults are maxSources 4, maxConcurrent 4, maxQueued 40 and maxRequestBytes 65536. The default maxConnections is 9. Redis reserves one default connection. Sources that allow multiple databases or writes reserve additional capacity for concurrent request-owned connections. MongoDB reserves its pool plus two monitors per fixed host.
+Each process defaults to 8 database connections. Configure the limit with `instance.budgets.maxConnections`. The configuration file size bounds the source list. The legacy `maxSources` field can be omitted. Connection capacity is reserved at dial time. MongoDB reserves its pool plus two monitors for its fixed host. Redis reserves one default connection and additional request-owned capacity for multi-database or write sources. At capacity, the least recently used idle source is closed first, and its slots are released after teardown. Requests wait up to `queueTimeoutMs` when all eligible sources are busy. The independent instance query concurrency limit defaults to 4.
 
 Queue waiting counts toward total deadlines. Cancelled queued jobs never run; actual application cleanup retains capacity. Cancellation is not guaranteed to stop database computation immediately. For reads, MySQL uses read-only transactions, streamed native prepared execution and server MAX_EXECUTION_TIME; MongoDB uses batchSize 1/maxTimeMS/cursor cleanup/no read/write retries; Redis disables offline queuing/reconnect and caps its internal queue. Controlled writes use the separate transactions/atomic operations described above, never DML in a read-only transaction.
 

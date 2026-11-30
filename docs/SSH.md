@@ -33,10 +33,10 @@ SSH 保护本机至 SSH 服务器的链路。数据源选用 `tls.mode: verify_i
 - 每 source 一条独立 SSH 会话，建立通道后再初始化数据库。注册初始化总期限仍为 `budgets.connectTimeoutMs`，SSH 本身也有同值期限。
 - 内部监听只绑定 `127.0.0.1` 随机端口，固定转发到该数据库，模型不能指定目标。转发连接数沿用数据库连接预算；SSH 会话另占一个网络连接。
 - 转发连接达到额度时会拒绝或限时等待。使用显式指纹配置时，开通超时或本地连接提前关闭会使整个 ssh2 会话失效，防止累积未完成的申请。
-- 已运行的 SSH 数据源在临时断线后显示 `reconnecting`。每个数据源一次只尝试重连，间隔约从半秒逐步增加至 30 秒以内，旧连接关闭后再建新会话。连接和数据库探测通过后恢复 `ready`。其他数据源可以继续工作。
+- 已连接的 SSH 数据源临时断线后显示 `reconnecting`。后续请求在退避时间后发起重连，同一个源同时只建连一次。退避从半秒逐步增加到 30 秒，旧连接关闭后再开新会话。探测成功后恢复 `ready`。
 - 保活每 5 秒发起一次探测。本机环回实测，空闲会话在双向静默丢包时约 20 秒发现断线。查询、新通道建立各自仍有单独的超时。
-- 认证、主机密钥、证书校验或配置错误会停在 `unavailable`，`list_sources` 提供脱敏错误码。重连沿用启动时解析的数据库目标、秘密引用值和 CA。简化方式在建立新 SSH 会话时重新读取本机 SSH 配置。
-- `required: true` 数据源首次初始化失败会停止启动。设置 `required: false` 的 SSH 数据源在前台启动探测结束后从后台发起首次连接，MCP 客户端无需等待。后台首连期间显示 `reconnecting`，临时故障继续后台重连。可选直连源仍在启动时完成首次探测。
+- 认证、主机密钥、证书校验或配置错误会停在 `unavailable`，`list_sources` 提供脱敏错误码。重连沿用首次连接解析的数据库目标、秘密引用值和 CA。简化方式在建立新 SSH 会话时重新读取本机 SSH 配置。
+- 首次授权的数据库操作打开 SSH 通道和数据库连接。启动和 `list_sources` 只读取配置和内存状态。其他源的连接独立进行。
 - 断线会取消旧连接上的排队请求并使旧预览失效。登记新预览时，同一 journal 快照将旧预览标记为 `not_started / PREVIEW_EXPIRED` 并释放预览额度。已发送且未得到明确结果的写入仍标记 `unknown_outcome`，同一操作 ID 只返回已有结果。可以用 `operation_status` 查状态，未知结果未解决前该数据源仍阻断新增写入。
 - 退出、初始化失败、超时及迟到回调均清理本次监听、socket 和 SSH 会话。`sourceId`、范围、写入授权和审计脱敏规则保持原契约。
 - SSH 不是本机进程间的隔离边界，仍需数据库原生最小权限账号。SSH 账号宜仅允许到所需数据库的转发。
@@ -51,7 +51,7 @@ Keep the original database endpoint in its source or secret URI. With `verify_id
 
 Each source owns one SSH session and a bounded, random, loopback-only listener to its fixed database target. In the pinned-key form, pending and closing channels retain capacity, and a bounded local wait absorbs delayed closure.
 
-A running SSH source recovers from transient failures with one attempt at a time and jittered exponential backoff up to 30 seconds. It reports `reconnecting` until the database probe passes. SSH keepalives run every five seconds and an idle blackhole was detected in about 20 seconds in a loopback test. Authentication, host-key, certificate and configuration failures stay `unavailable` with a sanitized error code. Reconnection uses the startup snapshot of the target, credentials and CA. Restart to load changes. An initial failure on a required source prevents startup. After foreground startup probes finish, an SSH source with `required: false` begins its first connection in the background with status `reconnecting`. The MCP handshake proceeds independently. Optional direct sources still complete their first probe during startup.
+An SSH source connects on its first authorized database operation. A subsequent operation reconnects after a transient failure and an exponential backoff of up to 30 seconds. The source reports `reconnecting` until the database probe passes. SSH keepalives run every five seconds. Authentication, host-key, certificate and configuration failures report `unavailable` with a sanitized error code. Reconnection reuses the configured target and credentials resolved on first use. Restart the MCP process to load credential, CA or fixed target changes.
 
 Connection loss cancels old queued requests and expires old previews. When registering a new preview, the journal records the expired previews as `not_started / PREVIEW_EXPIRED` and frees their preview slots in the same snapshot. Sent writes without a reliable acknowledgement remain `unknown_outcome`. A repeated operation ID only returns the recorded status, and an unresolved outcome still prevents new writes to that source.
 

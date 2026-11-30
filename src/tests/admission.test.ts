@@ -21,7 +21,7 @@ for (const phase of ['read', 'preview', 'commit'] as const) test('a source waiti
       const source = { engine: 'mysql', host: 'localhost', database: 'test', username: 'writer',
         passwordRef: 'env:UNUSED_ADMISSION_FIXTURE', tls: { mode: 'disabled' },
         budgets: { maxConcurrent: 1, maxConnections: 1, maxQueued: 2, queueTimeoutMs: 1000 },
-        access: { tables: ['items'], columns: { items: ['id', 'version', 'name'] } }, writes: { actions: ['update'], metadataGuard: 'guard' } };
+        access: { tables: ['items'], columns: { items: ['id', 'version', 'name'] } }, writes: { approvalMode: 'full_access', actions: ['update'], metadataGuard: 'guard' } };
       const config = parseV2Config({ version: 4, instance: { name: 'admission', environment: 'test',
         journal: { directory: dir }, budgets: { maxConcurrent: 2, maxQueued: 2 } }, sources: [
         { ...source, id: 'a' }, { ...source, id: 'b', budgets: { ...source.budgets, queueTimeoutMs: 50 } },
@@ -35,7 +35,6 @@ for (const phase of ['read', 'preview', 'commit'] as const) test('a source waiti
             hooks.sent(); await wait(configured.id); return { state: 'success', directAffected: 1 };
           } },
       }));
-      await registry.initialize();
       operations = new Operations(registry, await OperationJournal.open(config.instance.journal!, config.instance.name));
       const dispatcher = new Dispatcher(registry, () => {}, operations);
       const input = (sourceId: string) => ({ sourceId, table: 'items', action: 'update', key: { id: 1 }, expectedVersion: 0, values: { name: 'next' } });
@@ -71,7 +70,7 @@ test('write commits preserve queue timeout and overflow codes without sending a 
   const config = parseV2Config({ version: 4, instance: { name: 'admission', environment: 'test', journal: { directory: dir } }, sources: [{
     id: 'cache', engine: 'redis', host: 'localhost', username: 'writer', passwordRef: 'env:UNUSED_ADMISSION_FIXTURE',
     tls: { mode: 'disabled' }, budgets: { maxConcurrent: 1, maxConnections: 1, maxQueued: 1, queueTimeoutMs: 1000 },
-    access: { keyPrefixes: ['fixture:'] }, writes: { actions: ['insert'] },
+    access: { keyPrefixes: ['fixture:'] }, writes: { approvalMode: 'full_access', actions: ['insert'] },
   }] });
   let writes = 0;
   const registry = new SourceRegistry(config, async () => ({
@@ -85,7 +84,6 @@ test('write commits preserve queue timeout and overflow codes without sending a 
   let release = () => {};
   let held: Promise<void> | undefined;
   try {
-    await registry.initialize();
     operations = new Operations(registry, await OperationJournal.open(config.instance.journal!, config.instance.name));
     const dispatcher = new Dispatcher(registry, () => {}, operations);
     const sourceId = 'cache';

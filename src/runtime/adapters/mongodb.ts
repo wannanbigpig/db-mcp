@@ -9,7 +9,7 @@ import { databaseDenied, databaseExcluded, databasePage, mongoDatabasePattern } 
 import type { ReadAdapter } from '../sources.js';
 import { connectionError, SafeError, safeError, type ErrorCode } from '../errors.js';
 import { raceWithAbort } from '../../utils/async.js';
-import type { MongoWritePlan, WriteAdapter, WriteHooks, WriteOutcome, WritePreview } from '../write-policy.js';
+import { mongoInitialVersion, mongoVersionIncrement, type MongoWritePlan, type WriteAdapter, type WriteHooks, type WriteOutcome, type WritePreview } from '../write-policy.js';
 import type { TunnelEndpoint, TunnelTarget } from '../ssh-tunnel.js';
 import { check, digest, type EngineSource } from './shared.js';
 
@@ -294,10 +294,11 @@ export async function mongoWrite(client: MongoClient, source: EngineSource<'mong
     check(signal); hooks.sent(); sent = true;
     const options = { session, signal, maxTimeMS: source.budgets.queryTimeoutMs, collation: { locale: 'simple' } };
     if (plan.action === 'insert') {
-      await collection.insertOne({ _id: id, ...plan.values, [plan.versionColumn]: 0 } as Document, { session });
+      await collection.insertOne({ _id: id, ...plan.values, [plan.versionColumn]: mongoInitialVersion } as Document, { session });
     } else {
       const filter = { _id: id, [plan.versionColumn]: plan.expectedVersion } as Document;
-      const count = plan.action === 'update' ? (await collection.updateOne(filter, { $set: plan.values, $inc: { [plan.versionColumn]: 1 } }, { ...options, upsert: false })).matchedCount :
+      const count = plan.action === 'update' ? (await collection.updateOne(filter,
+        { $set: plan.values, $inc: { [plan.versionColumn]: mongoVersionIncrement } }, { ...options, upsert: false })).matchedCount :
         (await collection.deleteOne(filter, options)).deletedCount;
       if (count !== 1) throw new SafeError('VERSION_CONFLICT');
     }
@@ -306,7 +307,7 @@ export async function mongoWrite(client: MongoClient, source: EngineSource<'mong
     // re-running DML/withTransaction; uncertain final acknowledgement stays unknown.
     await session.commitTransaction({ timeoutMS: source.budgets.queryTimeoutMs });
     return { state: 'success', directAffected: 1, effect: plan.action === 'insert' ? 'inserted' : plan.action === 'update' ? 'updated' : 'deleted',
-      ...(plan.action !== 'delete' ? { version: plan.action === 'insert' ? 0 : plan.expectedVersion + 1 } : {}) };
+      ...(plan.action !== 'delete' ? { version: plan.action === 'insert' ? mongoInitialVersion : plan.expectedVersion + mongoVersionIncrement } : {}) };
   } catch (error) {
     // Duplicate-key errors abort the server transaction. The session cleanup
     // may receive NoSuchTransaction, but this DML never reached COMMIT.

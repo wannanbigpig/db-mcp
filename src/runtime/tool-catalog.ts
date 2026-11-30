@@ -5,7 +5,7 @@ import { maxRedisReadKeyBase64Length, maxRedisReadKeyBytes } from './redis-key.j
 import { maxRedisDatabaseIndex, mongoDatabasePattern, mysqlDatabasePattern } from './database-scope.js';
 
 const sourceId = z.string().regex(/^[A-Za-z][A-Za-z0-9_-]{0,63}$/)
-  .describe('使用 list_sources 返回的数据源 ID，确认 enabledTools 包含本工具。');
+  .describe('使用已明确的数据源 ID。目标不明确时先调用 select_source 让用户选择，再对照 list_sources 的 enabledTools。');
 const name = z.string().regex(/^[A-Za-z0-9_$]+$/).max(128);
 export const mysqlIdentifierPattern = /^(?!(?:__proto__|constructor|prototype)$)[A-Za-z0-9_$]{1,128}$/;
 export const mongoCollectionPattern = /^[A-Za-z0-9_.-]{1,128}$/;
@@ -48,7 +48,11 @@ const mongoReadSource = { sourceId, database: z.string().regex(mongoDatabasePatt
 const redisReadSource = { sourceId, database: z.number().int().min(0).max(maxRedisDatabaseIndex).optional().describe(databaseDescription) };
 
 export const definitions: Array<{ name: string; description: string; engine?: SourceConfig['engine']; mutation?: 'journal' | 'database'; requiresWrite?: boolean; schema: z.ZodObject }> = [
-  { name: 'list_sources', description: '查找数据源 ID、用途、默认库、状态、已启用工具、读写权限、行数上限和 Redis 扫描前缀。', schema: z.object({}).strict() },
+  { name: 'list_sources', description: '分页查找数据源 ID、用途、默认库、状态、已启用工具、读写权限、行数上限和 Redis 扫描前缀。',
+    schema: z.object({ limit: limit.describe('本页最多返回的数据源数，默认 50。'),
+      cursor: cursor.describe('首页省略，续页原样传入上一页的 nextCursor。') }).strict() },
+  { name: 'select_source', description: '显示所有配置的数据源，让用户选择本会话要用的源。返回 sourceId，选择期间不连接数据库。',
+    schema: z.object({}).strict() },
   { name: 'list_databases', description: '分页列出多库数据源允许选择的数据库。MySQL 和 MongoDB 返回库名，Redis 返回库编号。',
     schema: z.object({ sourceId, limit, cursor }).strict() },
   { name: 'server_runtime_status', description: '只读服务的实例级资源额度与队列状态。', schema: z.object({}).strict() },
@@ -89,7 +93,7 @@ export const definitions: Array<{ name: string; description: string; engine?: So
         z.object({ mode: z.literal('expire'), seconds: z.number().int().min(1).max(604800) }).strict()]).optional(),
       expectedTtl: z.discriminatedUnion('mode', [z.object({ mode: z.literal('persistent') }).strict(),
         z.object({ mode: z.literal('expiring'), minMs: z.number().int().min(0).max(604800000), maxMs: z.number().int().min(1).max(604800000) }).strict()]).optional() }).strict() },
-  { name: 'commit_write', requiresWrite: true, mutation: 'database', description: '仅执行未过期预览绑定的操作 ID 一次；不能改变参数。超时或确认丢失保持未知，禁止盲目重试。不是人工审批。', schema: z.object({ sourceId, operationId }).strict() },
+  { name: 'commit_write', requiresWrite: true, mutation: 'database', description: '仅提交未过期预览绑定的操作 ID 一次。要求批准的源会发起逐笔人工确认；完全授权的源直接提交。结果未知时禁止盲目重试。', schema: z.object({ sourceId, operationId }).strict() },
   { name: 'operation_status', requiresWrite: true, description: '查询当前授权 source 的已登记操作；未知不通过读回猜测成功，不重放。', schema: z.object({ sourceId, operationId }).strict() },
 ];
 
@@ -113,7 +117,9 @@ export function sourceToolMetadata(source: SourceConfig) {
     enabledTools, readScope: source.access.readScope, maxRows: source.budgets.maxRows,
     ...(source.databaseScope === 'visible' ? { databaseScope: source.databaseScope } : {}),
     defaultDatabase: source.database,
-    ...(source.writes && enabledTools.includes(source.engine + '_prepare_write') && { writeActions: source.writes.actions }),
+    ...(source.writes && enabledTools.includes(source.engine + '_prepare_write') && {
+      writeActions: source.writes.actions, approvalMode: source.writes.approvalMode,
+    }),
     ...(source.engine === 'redis' && enabledTools.includes('redis_keys') ?
       { scanPrefixes: source.access.readScope === 'database' ? [''] : source.access.keyPrefixes } : {}),
   };
@@ -121,11 +127,12 @@ export function sourceToolMetadata(source: SourceConfig) {
 
 export function catalog(sources: readonly SourceConfig[]): Tool[] {
   return definitions.flatMap(tool => {
-    const sourceIds = sources.filter(source => sourceSupportsTool(source, tool)).map(source => source.id);
-    if ((tool.engine || tool.requiresWrite || tool.name === 'list_databases') && !sourceIds.length) return [];
+    // Keep read tool schemas stable when a new source (including a new engine) is added.
+    const sourceIds = tool.requiresWrite ? sources.filter(source => sourceSupportsTool(source, tool)).map(source => source.id) : undefined;
+    if (sourceIds?.length === 0) return [];
     const inputSchema = z.toJSONSchema(tool.schema, { target: 'draft-07', io: 'input' }) as Tool['inputSchema'];
     const properties = inputSchema.properties;
-    if (properties?.sourceId && typeof properties.sourceId === 'object') {
+    if (sourceIds && properties?.sourceId && typeof properties.sourceId === 'object') {
       properties.sourceId = { ...properties.sourceId, enum: sourceIds };
     }
     return [{

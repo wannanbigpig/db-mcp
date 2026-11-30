@@ -1,0 +1,173 @@
+// 完整字段参考。把需要的配置复制到 config.json，去掉注释并替换示例值。
+// 本例使用 test 环境展示写入选项。只读配置省略各源的 writes 和 instance.journal。
+// HTTP 共享服务使用单独的启动参数，见 CONFIGURATION.md。
+{
+  "$schema": "../dist/config/config.schema.json", // 可选。相对路径以配置文件所在目录为准。
+  "version": 4,
+  "instance": {
+    "name": "db-mcp-example", // 必填。1–64 字符。已有写入日志时，重启沿用实例名。
+    "environment": "test", // 必填。production、development 或 test。写入仅支持后两种。
+    "budgets": { // 可省略。下面是实例级默认值。
+      // "maxSources": 4, // 旧配置兼容项。当前连接数量由 maxConnections 管理。
+      "maxConnections": 8, // 任一进程内同时预留的数据库连接数，范围 1–32。
+      "maxConcurrent": 4, // 并发执行数，范围 1–32。
+      "maxQueued": 40, // 等候执行数，范围 1–200。
+      "maxRequestBytes": 65536 // 一次请求的 UTF-8 字节数，范围 1024–1048576。
+    },
+    "journal": { // 配了任意 writes 时必填。全只读实例应省略。
+      "directory": "/absolute/private/db-mcp-journal", // 绝对路径。事先创建当前用户所有的 0700 目录。
+      "maxOperations": 1000, // 默认 1000，范围 1–10000。
+      "retentionDays": 7, // 默认 7，范围 1–90。未决和结果未知的操作按写入恢复规则处理。
+      "previewTtlMs": 60000, // 默认 60 秒，范围 1000–300000 毫秒。
+      "maxPrepared": 20 // 同时保留的有效预览，默认 20，范围 1–100。
+    }
+  },
+  "sources": [
+    {
+      "id": "reports-mysql", // 必填且唯一。工具调用使用此 sourceId。
+      "engine": "mysql",
+      "purpose": "ERP 报表测试库，用于核对报表和修正测试记录", // 可选。最长 200 字符，list_sources 会返回。
+      // "required": true, // 旧配置兼容项。数据库和 SSH 均按需连接。
+      "host": "mysql.example.com", // 必填。使用 verify_identity 时填 DNS 名。
+      "port": 3306, // 可选，默认 3306。
+      "database": "dev_reports", // 必填。工具省略 database 时使用此库。
+      "databaseScope": "visible", // 默认 visible。填 default 可只允许默认库。
+      "excludeDatabases": ["audit"], // 可选。拒绝对这些库的读写。默认库不能排除。
+      "username": "db_mcp_writer", // 必填。MySQL 禁用 root。
+      "passwordRef": "env:DB_MCP_MYSQL_PASSWORD", // 可改用 file:/绝对路径。
+      // "password": …, // 可改用此字段填写密码字符串。与 passwordRef 二选一。
+      "tls": {
+        "mode": "verify_identity", // verify_identity 校验证书及数据库主机身份。另一可选值为 disabled。
+        "caFile": "/absolute/private/mysql-ca.pem" // 可选。使用默认信任库时省略。
+      },
+      "ssh": { // 可选。此处演示使用固定主机密钥指纹与密码认证。
+        "host": "mysql-bastion.example.com",
+        "port": 22, // 可选，默认 22。
+        "username": "db_tunnel",
+        "hostKeySha256": "SHA256:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA", // 换成核对过的跳板机实际指纹。
+        "auth": {
+          "method": "password",
+          "passwordRef": "env:DB_MCP_MYSQL_SSH_PASSWORD" // SSH 密码和数据库密码分别配置。
+        }
+      },
+      "access": { // 可省略或填 {}，随数据库原生权限读取。
+        "readScope": "allowlist", // 可选值 database、allowlist。省略时按是否填写范围名单推断。
+        "tables": ["reports"], // MySQL 表或视图名单。allowlist 要有表。
+        "columns": { "reports": ["id", "title", "version"] }, // 可选。已允许表没有对应条目时，读取允许全部列。
+        "rawSql": false, // 默认且仅允许 false。通过结构化工具查询。
+        "allowedTools": [ // 可选。只保留所需工具。list_databases 要求 databaseScope 为 visible。
+          "list_databases",
+          "mysql_list_tables",
+          "mysql_select",
+          "mysql_describe_table",
+          "mysql_list_indexes",
+          "mysql_explain",
+          "mysql_prepare_write"
+        ]
+      },
+      "writes": { // 可选。写入仍需数据库原生授权、范围检查及引擎前置条件。
+        "actions": ["insert", "update", "delete"], // 必填。只列需要的动作，各出现一次。
+        "approvalMode": "require_approval", // 默认逐笔批准。full_access 免人工批准。
+        "versionColumn": "version", // 可选，默认 version。
+        "metadataGuard": "mcp_write_metadata", // 可选。默认固定元数据例程名，需在开放写入的库安装。
+        "excludeDatabases": ["history"], // 可选。只拒绝写入，仍可按读取范围访问。
+        "excludeTables": { "dev_reports": ["payment_orders"] } // 可选。按库列出禁止写入的表。
+      }
+    },
+    {
+      "id": "reports-redis",
+      "engine": "redis",
+      "purpose": "报表测试缓存，用于核对 dev 前缀的数据",
+      "host": "127.0.0.1", // 必填。使用 SSH 时填写跳板机侧可访问的 Redis 地址。
+      "port": 6379, // 可选，默认 6379。
+      "database": 0, // 可选，默认 0，范围 0–15。
+      "databaseScope": "visible",
+      "databases": [1, 2], // 可选，仅 visible 可用。默认库始终包含。省略时探测 0–15，[] 只使用默认库。
+      "excludeDatabases": [2], // 可选。用数字编号排除读写。
+      "username": "db_mcp_writer", // 可选，默认 default。启用 writes 时须用专用 ACL 用户。
+      "passwordRef": "env:DB_MCP_REDIS_PASSWORD",
+      // "password": …, // 可改用此字段填写密码字符串。与 passwordRef 二选一。
+      "tls": { "mode": "disabled" }, // 此处是测试用回环地址。使用 TLS 时选择 verify_identity，可指定 caFile。
+      "ssh": { // 此方式沿用本机 OpenSSH 的用户、端口、身份文件及已知主机配置。
+        "host": "redis-bastion", // 可填 DNS 名、IP 或 ~/.ssh/config 中的 Host 别名。
+        "passwordRef": "env:DB_MCP_REDIS_SSH_PASSWORD" // 可选。用 SSH 密钥或 agent 时可省略。
+      },
+      "budgets": { // 可省略。三种引擎使用同一组数据源预算，以下是默认值。
+        "maxRows": 200, // 单次最多返回的结果行数，范围 1–1000。
+        "maxResponseBytes": 65536, // 总响应的字节上限，范围 1024–1048576。
+        "maxItemBytes": 16384, // 单条结果的字节上限，范围 256–262144，且不能超过总响应上限。
+        "maxRequestBytes": 32768, // 单源请求字节上限，范围 1024–262144，且不能超过对应的实例预算。
+        "maxConcurrent": 2, // 单源并发数，范围 1–16，且不能超过对应的实例预算。
+        "maxQueued": 20, // 单源队列容量，范围 1–100，且不能超过对应的实例预算。
+        "maxConnections": 2, // 单源连接额度，范围 1–8。Redis 和 MongoDB 的实际预留见预算说明。
+        "connectTimeoutMs": 10000, // 建立连接的超时，范围 1–30000 毫秒。
+        "queueTimeoutMs": 2000, // 排队超时，范围 1–10000 毫秒。
+        "queryTimeoutMs": 5000, // 查询超时，范围 1–30000 毫秒。
+        "maxScanPages": 50 // Redis 单次扫描的页数上限，范围 1–1000。
+      },
+      "access": {
+        "readScope": "allowlist",
+        "keyPrefixes": ["dev:"], // 字面量前缀，allowlist 必填，最多 16 项。
+        "allowKeyspaceScan": true, // 默认 false。使用 redis_keys 才需要开启。
+        "allowedTools": [
+          "list_databases",
+          "redis_get",
+          "redis_get_range",
+          "redis_type",
+          "redis_memory_usage",
+          "redis_keys",
+          "redis_prepare_write"
+        ]
+      },
+      "writes": {
+        "actions": ["insert", "update", "delete"], // 写工具分别用 create、replace、delete。
+        "approvalMode": "require_approval",
+        "excludeDatabases": [1], // 只拒绝对 Redis DB 1 的写入。
+        "excludeKeyPrefixes": ["dev:protected:"], // 只拒绝写入这些前缀的 key。
+        "maxTtlSeconds": 86400 // 可选，默认 86400，范围 1–604800 秒。
+      }
+    },
+    {
+      "id": "reports-mongo",
+      "engine": "mongodb",
+      "purpose": "报表文档测试库，用于核对报表文档",
+      "database": "dev_documents", // 必填。须与 URI 的库路径一致。
+      "databaseScope": "visible",
+      "excludeDatabases": ["audit"], // 可选。按库名拒绝读写。
+      "connectionStringRef": "env:DB_MCP_MONGO_URI", // 引用完整单主机 MongoDB URI，含账号密码及默认库路径。
+      // "connectionString": …, // 可改用此字段填写完整 URI 字符串。与 connectionStringRef 二选一。
+      "requireIndexedReads": true, // 可选，默认 false。开启后读取需要满足索引计划检查。
+      "tls": { "mode": "verify_identity" },
+      "ssh": { // 固定主机密钥指纹与私钥认证。
+        "host": "mongo-bastion.example.com",
+        "port": 22,
+        "username": "db_tunnel",
+        "hostKeySha256": "SHA256:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+        "auth": {
+          "method": "private_key",
+          "privateKeyRef": "file:/absolute/private/mongo-ssh-key",
+          "passphraseRef": "env:DB_MCP_MONGO_SSH_PASSPHRASE" // 密钥带口令时填写。
+        }
+      },
+      "access": {
+        "readScope": "allowlist",
+        "collections": ["reports"], // MongoDB 集合名单。allowlist 要有集合。
+        "fields": { "reports": ["_id", "title", "version", "profile.name"] }, // 每个集合都需有字段名单。
+        "allowedTools": [
+          "list_databases",
+          "mongodb_list_collections",
+          "mongodb_find",
+          "mongodb_find_one",
+          "mongodb_prepare_write"
+        ]
+      },
+      "writes": {
+        "actions": ["insert", "update", "delete"],
+        "approvalMode": "require_approval",
+        "versionColumn": "version", // 可选，默认 version。MongoDB 不能用 _id 作为版本字段。
+        "excludeDatabases": ["history"],
+        "excludeTables": { "dev_documents": ["payments"] } // 按库列出禁止写入的集合。
+      }
+    }
+  ]
+}

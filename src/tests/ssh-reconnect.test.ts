@@ -10,6 +10,7 @@ import { fileURLToPath } from 'node:url';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js';
 import { sshFixture } from './helpers/ssh.js';
+import { fixtureSourceSelection, sourceSelectionCapabilities } from './helpers/source-selection.js';
 
 const local = '127.0.0.1';
 const knownKey = 'fixture:known';
@@ -155,7 +156,7 @@ async function exercise(scenario: 'reset' | 'blackhole'): Promise<void> {
       passwordRef: 'env:DB_MCP_RECONNECT_REDIS_FIXTURE', tls: { mode: 'disabled' }, access: { keyPrefixes: ['fixture:'] },
       budgets: { connectTimeoutMs: 1000, queryTimeoutMs: 1500, maxConnections: 1, maxConcurrent: 1 } };
     const source = { ...redisSource, id: 'ssh_cache', ssh: { ...ssh.config, port: proxy.port }, ...(writable ? {
-      access: { ...redisSource.access }, writes: { actions: ['insert'] },
+      access: { ...redisSource.access }, writes: { approvalMode: 'full_access', actions: ['insert'] },
     } : {}) };
     const instance = { name: 'ssh-reconnect', environment: 'test', ...(writable ? {
       journal: { directory },
@@ -163,8 +164,12 @@ async function exercise(scenario: 'reset' | 'blackhole'): Promise<void> {
     await writeFile(filename, JSON.stringify({ version: 4, instance, sources: [source, { ...redisSource, id: 'direct_cache' }] }));
 
     const transport = fixtureTransport(filename);
-    const client = new Client({ name: 'ssh-reconnection-fixture', version: '1.0.0' });
-    const call = (name: string, args?: Record<string, unknown>) => callTool(client, name, args);
+    const client = new Client({ name: 'ssh-reconnection-fixture', version: '1.0.0' }, { capabilities: sourceSelectionCapabilities });
+    const choose = fixtureSourceSelection(client);
+    const call = (name: string, args?: Record<string, unknown>) => {
+      if (typeof args?.sourceId === 'string') choose(args.sourceId);
+      return callTool(client, name, args);
+    };
     const state = async () => (await call('list_sources')).sources?.find(entry => entry.id === 'ssh_cache');
     const read = (sourceId: string, key = knownKey) => call('redis_get', { sourceId, key });
     const value = (result: ToolData) => {
@@ -176,8 +181,10 @@ async function exercise(scenario: 'reset' | 'blackhole'): Promise<void> {
       await client.connect(transport, { timeout: 8000 });
       const pid = transport.pid;
       assert.ok(pid);
-      assert.equal((await state())?.status, 'ready');
+      assert.equal((await state())?.status, 'disconnected');
+      assert.equal(proxy.openPairs(), 0);
       assert.equal(value(await read('ssh_cache')), 'initial');
+      assert.equal((await state())?.status, 'ready');
       assert.equal(proxy.openPairs(), 1);
 
       let writeArgs: { sourceId: string; operationId: string } | undefined;
@@ -201,11 +208,14 @@ async function exercise(scenario: 'reset' | 'blackhole'): Promise<void> {
       assert.equal(value(await read('direct_cache')), 'initial');
       if (writeArgs) {
         assert.equal((await call('operation_status', writeArgs)).state, 'unknown_outcome');
-        await until(proxy.blockedAttempts, count => count >= 2, 4500, 'automatic reconnect must retry after a failed attempt');
+        await until(async () => {
+          assert.ok((await read('ssh_cache')).error);
+          return proxy!.blockedAttempts();
+        }, count => count >= 2, 5500, 'repeated demand must retry after a failed attempt');
       }
 
       proxy.restore();
-      await until(state, value => value?.status === 'ready', 8500, 'the source must recover after the link returns');
+      await until(() => read('ssh_cache'), result => !result.error, 8500, 'the next read must recover after the link returns');
       assert.equal(transport.pid, pid, 'the same db-mcp process serves the recovered source');
       assert.equal(value(await read('ssh_cache')), 'initial');
       assert.equal(proxy.openPairs(), 1, 'only the new SSH session should be open');
@@ -226,7 +236,7 @@ async function exercise(scenario: 'reset' | 'blackhole'): Promise<void> {
   }
 }
 
-test('real stdio serves a ready source while optional SSH authentication is still pending', { timeout: 15000 }, async () => {
+test('real stdio starts no SSH connection and serves another source during a requested SSH authentication', { timeout: 15000 }, async () => {
   const directory = await mkdtemp(path.join(tmpdir(), 'db-mcp-ssh-startup-'));
   const filename = path.join(directory, 'v2.json');
   const redis = await redisFixture(() => assert.fail('read-only fixture received a write'));
@@ -239,17 +249,23 @@ test('real stdio serves a ready source while optional SSH authentication is stil
       { ...source, id: 'ssh_cache', required: false, ssh: ssh.config, budgets: { connectTimeoutMs: 30000 } },
       { ...source, id: 'direct_cache' },
     ] }));
-    const client = new Client({ name: 'ssh-startup-fixture', version: '1.0.0' });
+    const client = new Client({ name: 'ssh-startup-fixture', version: '1.0.0' }, { capabilities: sourceSelectionCapabilities });
+    const choose = fixtureSourceSelection(client);
     const transport = fixtureTransport(filename);
     try {
       await client.connect(transport, { timeout: 6000 });
-      await until(ssh.authAttempts, count => count > 0, 4000, 'background SSH authentication must have started');
+      assert.equal(ssh.authAttempts(), 0);
+      choose('ssh_cache');
+      const stalled = callTool(client, 'redis_get', { sourceId: 'ssh_cache', key: knownKey }).catch(() => undefined);
+      await until(ssh.authAttempts, count => count > 0, 4000, 'the requested SSH authentication must have started');
       const { sources } = await callTool(client, 'list_sources');
-      assert.deepEqual(sources?.map(({ status, errorCode }) => [status, errorCode]), [['reconnecting', undefined], ['ready', undefined]]);
+      assert.deepEqual(sources?.map(({ status, errorCode }) => [status, errorCode]), [['connecting', undefined], ['disconnected', undefined]]);
+      choose('direct_cache');
       const result = await callTool(client, 'redis_get', { sourceId: 'direct_cache', key: knownKey });
       assert.equal(result.error, undefined);
       assert.equal(Buffer.from(result.rows![0].value, 'base64').toString(), 'initial');
       assert.equal(ssh.targets.length, 0);
+      await client.close(); await stalled;
     } finally { await client.close(); await transport.close(); }
   } finally {
     await ssh.close();

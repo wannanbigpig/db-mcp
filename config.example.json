@@ -9,6 +9,7 @@
     {
       "id": "reports",
       "engine": "mysql",
+      "purpose": "报表生产库，用于核对业务报表",
       "host": "mysql.internal.example",
       "database": "reporting",
       "username": "mcp_reader",

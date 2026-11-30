@@ -69,7 +69,6 @@ test('default read-only rejects direct write tools even with a write-capable ada
     },
   };
   const registry = new SourceRegistry(parseV2Config(input), async () => adapter);
-  await registry.initialize();
   try {
     const dispatcher = new Dispatcher(registry);
     const writeNames = definitions.filter(tool => tool.requiresWrite).map(tool => tool.name);
@@ -117,7 +116,6 @@ test('fixed catalog and direct calls reject writes, credentials and out-of-scope
     read: async function* () { calls++; yield { id: 1, name: 'ok' }; },
   };
   const registry = new SourceRegistry(parseV2Config(mysqlConfig()), async () => adapter);
-  await registry.initialize();
   const dispatcher = new Dispatcher(registry);
   try {
     const names = dispatcher.tools().map(t => t.name);
@@ -160,7 +158,6 @@ test('bounded reads stop the iterator and clean up at row and byte limits', asyn
     },
   };
   const registry = new SourceRegistry(parseV2Config(input), async () => adapter);
-  await registry.initialize();
   try {
     const response = await new Dispatcher(registry).call('mysql_select', { sourceId: 'db1', table: 'reports' });
     assert.equal(JSON.parse(response.content[0].text).truncated, true);
@@ -186,7 +183,6 @@ test('read budget counts the actual UTF-8 response and space for truncation meta
     const registry = new SourceRegistry(config, async () => ({ connect: async () => {}, close: async () => {},
       read: async function* () { yield* items; },
     }));
-    await registry.initialize();
     try {
       const result = await new Dispatcher(registry).call('mysql_select', { sourceId: 'db1', table: 'reports' });
       assert.equal(result.isError, undefined);
@@ -207,7 +203,6 @@ test('unsafe JSON integers are rejected before SQL or BSON filtering with a reda
   const registry = new SourceRegistry(config, async () => ({ connect: async () => {}, close: async () => {},
     read: async function* (plan) { plans.push(plan.filter); yield { visible: true }; },
   }));
-  await registry.initialize();
   try {
     const dispatcher = new Dispatcher(registry);
     const sql = JSON.parse('{"sourceId":"db1","table":"reports","where":{"private_fixture_field":9007199254740993}}');
@@ -241,7 +236,7 @@ test('write scalar schemas reject unsafe integers in keys and values', () => {
   assert.equal(mongo.safeParse({ ...document, values: { value: outOfRange } }).success, false);
 });
 
-test('required source failures are sanitized and close already opened adapters', async () => {
+test('a failed cold connection is sanitized and leaves other sources open', async () => {
   const input = mysqlConfig();
   input.sources.push({ ...structuredClone(input.sources[0]), id: 'db2' });
   let closed = 0;
@@ -249,9 +244,14 @@ test('required source failures are sanitized and close already opened adapters',
     connect: async () => { if (source.id === 'db2') throw new Error('password=private-value'); },
     close: async () => { closed++; }, read: async function* () {},
   }));
-  await assert.rejects(registry.initialize(), error => {
-    assert.ok(!String(error).includes('private-value')); return true;
-  });
+  try {
+    (await registry.acquire('db1', new AbortController().signal)).release();
+    await assert.rejects(registry.acquire('db2', new AbortController().signal), error => {
+      assert.ok(!String(error).includes('private-value')); return true;
+    });
+    assert.equal(closed, 1);
+    assert.equal(registry.get('db1').status, 'ready');
+  } finally { await registry.close(); }
   assert.equal(closed, 2);
 });
 
@@ -303,7 +303,6 @@ test('dispatcher deadline returns promptly while incomplete adapter cleanup stil
       await new Promise<void>(resolve => { release = resolve; }); yield { id: 1 };
     },
   }));
-  await registry.initialize();
   try {
     const result = await new Dispatcher(registry).call('mysql_select', { sourceId: 'db1', table: 'reports' });
     assert.equal(JSON.parse(result.content[0].text).error.code, 'REQUEST_CANCELLED');
@@ -323,7 +322,6 @@ test('argument depth, bytes and oversized UTF-8 items fail safely without loggin
       calls++; try { yield { name: '中'.repeat(1000) }; yield { name: 'unreachable' }; } finally { closed = true; }
     },
   }));
-  await registry.initialize();
   try {
     const dispatcher = new Dispatcher(registry, event => events.push(event));
     const result = await dispatcher.call('mysql_select', { sourceId: 'db1', table: 'reports' });
@@ -344,7 +342,8 @@ test('shutdown racing secret resolution cannot leave a newly created adapter ope
   let resolve!: (adapter: ReadAdapter) => void;
   let closed = 0, connected = 0;
   const registry = new SourceRegistry(parseV2Config(mysqlConfig()), async () => new Promise<ReadAdapter>(r => { resolve = r; }));
-  const initializing = assert.rejects(registry.initialize(), /SERVER_CLOSED/);
+  const initializing = assert.rejects(registry.acquire('db1', new AbortController().signal), /SERVER_CLOSED/);
+  await new Promise<void>(done => setImmediate(done));
   let shutdownFinished = false;
   const closing = registry.close().then(() => { shutdownFinished = true; });
   await new Promise<void>(done => setImmediate(done));
