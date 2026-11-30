@@ -8,9 +8,9 @@ All three databases support SSH tunnels. On macOS or Linux, supply a bastion IP,
 
 ## Run with npm
 
-GitHub Release v3.0.0 uses configuration v4. Follow the [source setup](#setup) and [migration steps](docs/CONFIGURATION.md#从-v2-或-v3-配置迁移) to use it.
+Install Node.js 22 or later and npm. These examples pin `@wannanbigpig/db-mcp@3.0.0`, which uses a `"version": 4` configuration. Use an existing v4 configuration or follow the [migration steps](docs/CONFIGURATION.md#从-v2-或-v3-配置迁移) for v2/v3.
 
-Install Node.js 22 or later and npm. These examples pin the npm release to 2.0.0, which uses a `version: 2` configuration. Use the [2.0.0 three-engine example](https://github.com/wannanbigpig/db-mcp/blob/v2.0.0/docs/CONFIGURATION.md#三库只读示例) or run `npx --yes @wannanbigpig/db-mcp@2.0.0 --setup` in an interactive terminal. Use the local `config.json` path in the MCP entry below.
+For a new configuration, start with the [three-engine read-only example](docs/CONFIGURATION.md#三库只读示例) or run `npx --yes @wannanbigpig/db-mcp@3.0.0 --setup` in an interactive terminal. Use the resulting absolute `config.json` path in the MCP entry below.
 
 Merge this `db-mcp` entry into your client configuration and replace the last argument with your absolute configuration path.
 
@@ -19,18 +19,26 @@ Merge this `db-mcp` entry into your client configuration and replace the last ar
   "mcpServers": {
     "db-mcp": {
       "command": "npx",
-      "args": ["--yes", "@wannanbigpig/db-mcp@2.0.0", "--config", "/absolute/path/db-mcp/config.json"]
+      "args": ["--yes", "@wannanbigpig/db-mcp@3.0.0", "--config", "/absolute/path/db-mcp/config.json"]
     }
   }
 }
 ```
 
-Declare each connection once in `sources`. Set the default database with `database`, which defaults to DB 0 for Redis. Set `tls.mode` per source and use `access: {}` for default read-only access. On macOS and Linux, you can keep MySQL/Redis passwords and the MongoDB connection string in the same private config file. Use `chmod 600 /absolute/path/db-mcp/config.json` for inline credentials. See the [configuration reference](https://github.com/wannanbigpig/db-mcp/blob/v2.0.0/docs/CONFIGURATION.md) for secret references, SSH and database selection.
+For Codex, merge the following entry into `~/.codex/config.toml`. If the client cannot find `npx`, use the absolute path returned by `command -v npx`.
+
+```toml
+[mcp_servers.db-mcp]
+command = "npx"
+args = ["--yes", "@wannanbigpig/db-mcp@3.0.0", "--config", "/absolute/path/db-mcp/config.json"]
+```
+
+Declare each connection once in `sources`. Omit `writes` for read-only access. Set the default database with `database`, which defaults to DB 0 for Redis, and set `tls.mode` per source. On macOS and Linux, you can keep MySQL/Redis passwords and the MongoDB connection string in the same private config file. Use `chmod 600 /absolute/path/db-mcp/config.json` for inline credentials. See the [configuration reference](docs/CONFIGURATION.md) for secret references, SSH and database selection.
 
 Run the offline config check below. After `CONFIG_VALID`, reload the MCP client, call `list_sources` and try a read against a ready source.
 
 ```bash
-npx --yes @wannanbigpig/db-mcp@2.0.0 --config /absolute/path/db-mcp/config.json --check
+npx --yes @wannanbigpig/db-mcp@3.0.0 --config /absolute/path/db-mcp/config.json --check
 ```
 
 ## Beginner quick start (recommended)

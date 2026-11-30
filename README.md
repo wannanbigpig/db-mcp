@@ -6,9 +6,9 @@
 
 ## 通过 npm 启动
 
-GitHub Release v3.0.0 使用 v4 配置，请按[源码安装](#安装与配置)构建新版，并查看[旧配置迁移步骤](docs/CONFIGURATION.md#从-v2-或-v3-配置迁移)。
+安装 Node.js 22 或更高版本及 npm。下面固定使用 `@wannanbigpig/db-mcp@3.0.0`，配置文件使用 `"version": 4`。已有 v4 配置可以直接使用，v2/v3 配置请先按[迁移步骤](docs/CONFIGURATION.md#从-v2-或-v3-配置迁移)更新。
 
-安装 Node.js 22 或更高版本及 npm。以下 npm 示例固定在 2.0.0，使用 `version: 2` 配置。首次配置可参考 [2.0.0 的三库示例](https://github.com/wannanbigpig/db-mcp/blob/v2.0.0/docs/CONFIGURATION.md#三库只读示例)，或在交互终端运行 `npx --yes @wannanbigpig/db-mcp@2.0.0 --setup` 生成只读配置。把本机 `config.json` 路径填入下方客户端配置。
+首次配置可参考[三库只读示例](docs/CONFIGURATION.md#三库只读示例)，或在交互终端运行 `npx --yes @wannanbigpig/db-mcp@3.0.0 --setup`。把生成的 `config.json` 绝对路径填入客户端配置。
 
 在支持 `mcpServers` 的客户端中合并下面的 `db-mcp` 条目。把最后一项换成本机 `config.json` 的绝对路径。在图形界面中，启动命令填 `npx`，四个参数按顺序分四项添加。
 
@@ -17,18 +17,26 @@ GitHub Release v3.0.0 使用 v4 配置，请按[源码安装](#安装与配置)�
   "mcpServers": {
     "db-mcp": {
       "command": "npx",
-      "args": ["--yes", "@wannanbigpig/db-mcp@2.0.0", "--config", "/absolute/path/db-mcp/config.json"]
+      "args": ["--yes", "@wannanbigpig/db-mcp@3.0.0", "--config", "/absolute/path/db-mcp/config.json"]
     }
   }
 }
 ```
 
-每个连接在 `sources` 里写一项。`database` 是默认库，Redis 省略时使用 DB 0。`tls.mode` 按数据源填写，`access: {}` 使用默认只读范围。macOS/Linux 上，可以把 MySQL/Redis 的 `password` 和 MongoDB 的 `connectionString` 填在同一份私有配置中，用 `chmod 600 /absolute/path/db-mcp/config.json` 设置权限。引用方式、SSH 和切库见[配置项说明](https://github.com/wannanbigpig/db-mcp/blob/v2.0.0/docs/CONFIGURATION.md)。
+使用 Codex 时，把以下配置合并到 `~/.codex/config.toml`。若客户端找不到 `npx`，可将启动命令改为 `command -v npx` 返回的绝对路径。
+
+```toml
+[mcp_servers.db-mcp]
+command = "npx"
+args = ["--yes", "@wannanbigpig/db-mcp@3.0.0", "--config", "/absolute/path/db-mcp/config.json"]
+```
+
+每个连接在 `sources` 里写一项。省略 `writes` 时只读，`database` 指定默认库，Redis 省略时使用 DB 0。`tls.mode` 按数据源填写。macOS/Linux 上，可以把 MySQL/Redis 的 `password` 和 MongoDB 的 `connectionString` 填在同一份私有配置中，用 `chmod 600 /absolute/path/db-mcp/config.json` 设置权限。引用方式、SSH 和切库见[配置项说明](docs/CONFIGURATION.md)。
 
 启动前可运行下面的命令做离线检查。返回 `CONFIG_VALID` 后，重载 MCP 客户端，调用 `list_sources` 确认源为 `ready`，再用该源执行一次只读查询。
 
 ```bash
-npx --yes @wannanbigpig/db-mcp@2.0.0 --config /absolute/path/db-mcp/config.json --check
+npx --yes @wannanbigpig/db-mcp@3.0.0 --config /absolute/path/db-mcp/config.json --check
 ```
 
 ## 新手快速开始（推荐）
