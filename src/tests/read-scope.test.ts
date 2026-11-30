@@ -8,7 +8,7 @@ import { catalog, definitions } from '../runtime/tool-catalog.js';
 
 type Engine = SourceConfig['engine'];
 const input = (engine: Engine, access: Record<string, unknown> = {}) => ({
-  version: 2, instance: { name: 'read-scope', transport: 'stdio', environment: 'test', tier: 'read_only' },
+  version: 4, instance: { name: 'read-scope', environment: 'test' },
   sources: [{ id: engine, engine, tls: { mode: 'disabled' }, access,
     ...(engine === 'mongodb' ? { database: 'reporting', connectionStringRef: 'env:TEST_MONGO_URI' } :
       { host: '127.0.0.1', username: 'reader', passwordRef: 'env:TEST_PASSWORD', ...(engine === 'mysql' ? { database: 'reporting' } : {}) }),
@@ -22,8 +22,8 @@ const selection = (engine: Engine, target = 'not_prelisted') => engine === 'mysq
 test('omitting read restrictions defaults every engine to database-wide reads without granting writes', () => {
   for (const engine of ['mysql', 'mongodb', 'redis'] as const) {
     const config = parseV2Config(input(engine)); const source = config.sources[0];
-    assert.equal(source.access.readScope, 'database'); assert.equal(config.instance.tier, 'read_only');
-    assert.equal(source.access.tier, 'read_only'); assert.equal(source.access.writes, undefined);
+    assert.equal(source.access.readScope, 'database'); assert.equal(config.instance.journal, undefined);
+    assert.equal(source.writes, undefined);
     const { tool, args } = selection(engine);
     const plan = authorize(source, tool, args);
     assert.equal(source.engine === 'redis' ? plan.redisKey?.toString() : plan.target, 'not_prelisted');
@@ -109,16 +109,17 @@ test('Redis default username is available only for read-only sources and cannot 
   const omitted = input('redis'); Reflect.deleteProperty(omitted.sources[0], 'username');
   const source = parseV2Config(omitted).sources[0]; assert.equal(source.engine, 'redis');
   if (source.engine !== 'redis') throw new Error();
-  assert.equal(source.username, 'default'); assert.equal(source.access.tier, 'read_only');
+  assert.equal(source.username, 'default'); assert.equal(source.writes, undefined);
   assert.equal(parseV2Config(input('redis')).sources[0].access.readScope, 'database');
-  const writable = input('redis', { tier: 'read_write', keyPrefixes: ['dev:'], writes: { allowReplace: true } });
-  writable.instance.tier = 'read_write'; Object.assign(writable.instance, { journal: { directory: '/tmp/db-mcp-scope-fixture' } });
+  const writable = input('redis', { keyPrefixes: ['dev:'] });
+  Object.assign(writable.sources[0], { writes: { actions: ['update'] } });
+  Object.assign(writable.instance, { journal: { directory: '/tmp/db-mcp-scope-fixture' } });
   Reflect.deleteProperty(writable.sources[0], 'username');
   assert.throws(() => parseV2Config(writable), { code: 'INVALID_CONFIG' });
   Object.assign(writable.sources[0], { username: 'writer' });
   assert.equal(parseV2Config(writable).sources[0].access.readScope, 'allowlist');
-  Object.assign(writable.sources[0], { access: { tier: 'read_write', readScope: 'database', writes: { allowReplace: true } } });
-  assert.throws(() => parseV2Config(writable), { code: 'INVALID_CONFIG' });
+  Object.assign(writable.sources[0], { access: { readScope: 'database' }, writes: { actions: ['update'] } });
+  assert.equal(parseV2Config(writable).sources[0].access.readScope, 'database');
 });
 
 test('database scope still checks target, projection, filter and sort field syntax', () => {
@@ -153,12 +154,12 @@ test('source discovery exposes effective tool choices and only authorized Redis 
   const base = input('redis');
   const configured = parseV2Config({
     ...base,
-    instance: { ...base.instance, tier: 'read_write', journal: { directory: '/tmp/db-mcp-discovery-fixture' } },
+    instance: { ...base.instance, journal: { directory: '/tmp/db-mcp-discovery-fixture' }, budgets: { maxConnections: 12 } },
     sources: [
       { ...base.sources[0], id: 'report_cache', access: { keyPrefixes: ['reports:'], allowKeyspaceScan: true }, budgets: { maxRows: 20 } },
       { ...base.sources[0], id: 'wide_cache', access: { allowKeyspaceScan: true } },
       { ...base.sources[0], id: 'read_cache', access: { allowKeyspaceScan: true, allowedTools: ['redis_type'] } },
-      { ...base.sources[0], id: 'write_cache', access: { tier: 'read_write', keyPrefixes: ['dev:'], writes: { allowCreate: true } } },
+      { ...base.sources[0], id: 'write_cache', access: { keyPrefixes: ['dev:'] }, writes: { actions: ['insert'] } },
     ],
   });
   const registry = new SourceRegistry(configured, async () => ({
@@ -233,11 +234,11 @@ test('source discovery fits maximum configured names and JSON-escaped scan prefi
   const prefixes = Array.from({ length: 16 }, (_, index) => '"'.repeat(127) + index.toString(16));
   const configured = parseV2Config({
     ...base,
-    instance: { ...base.instance, tier: 'read_write', journal: { directory: '/tmp/db-mcp-discovery-fixture' },
+    instance: { ...base.instance, journal: { directory: '/tmp/db-mcp-discovery-fixture' },
       budgets: { maxSources: 16, maxConnections: 32 } },
     sources: Array.from({ length: 16 }, (_, index) => ({
       ...base.sources[0], id: 'r'.repeat(63) + index.toString(16), purpose: '\0'.repeat(200), required: false,
-      access: { tier: 'read_write', keyPrefixes: prefixes, allowKeyspaceScan: true, writes: { allowCreate: true } },
+      access: { keyPrefixes: prefixes, allowKeyspaceScan: true }, writes: { actions: ['insert'] },
       budgets: { maxConcurrent: 1, maxRows: 1000 },
     })),
   });
@@ -295,7 +296,8 @@ test('table discovery remains subject to tool authorization in both read scopes'
 test('database-wide read-only sources deny forged writes and cross-database or script arguments before adapters', async () => {
   let reads = 0, previews = 0, writes = 0; const plans: ReadPlan[] = [];
   const all = input('mysql'); all.sources.push(input('redis').sources[0], input('mongodb').sources[0]);
-  const registry = new SourceRegistry(parseV2Config(all), async () => ({ connect: async () => {}, close: async () => {},
+  const config = parseV2Config({ ...all, sources: all.sources.map(source => ({ ...source, databaseScope: 'default' })) });
+  const registry = new SourceRegistry(config, async () => ({ connect: async () => {}, close: async () => {},
     read: async function* (plan) { reads++; plans.push(plan); yield { value: 'visible' }; },
     writer: { preview: async () => { previews++; return { fingerprint: 'unused', condition: 'match' }; },
       write: async () => { writes++; return { state: 'success', directAffected: 1 }; } },

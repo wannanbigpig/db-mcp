@@ -1,5 +1,5 @@
 export const errorMessages = {
-  INVALID_CONFIG: '配置不符合安全 v2 契约',
+  INVALID_CONFIG: '配置不符合 v4 契约',
   SECRET_UNAVAILABLE: '秘密引用不可用或文件权限不安全',
   SOURCE_UNAVAILABLE: '数据源不可用',
   REDIS_WRONG_TYPE: 'Redis key 类型与工具不匹配，请先调用 redis_type',
@@ -40,6 +40,7 @@ const detailedErrors = {
   scan_prefix_denied: { message: '扫描前缀未获授权，请查看 list_sources 返回的 scanPrefixes', nextAction: 'check_scan_prefixes' },
   database_selection_disabled: { message: '该数据源只开放默认库，请省略 database', nextAction: 'check_arguments' },
   database_denied: { message: '数据库不可用于此数据源，请用默认库或从 list_databases 选择已授权的库', nextAction: 'check_databases' },
+  explain_base_table_required: { message: '执行计划仅支持可读基表，请用 mysql_list_tables 选择 BASE TABLE', nextAction: 'check_query' },
   request_too_large: { message: '请求参数超过字节预算，请缩小参数', nextAction: 'reduce_request' },
   response_too_large: { message: '结果超过响应字节预算', nextAction: 'narrow_query' },
   item_too_large: { message: '单项结果超过字节预算，请缩小读取范围或联系管理员', nextAction: 'narrow_query' },

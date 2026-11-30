@@ -5,12 +5,10 @@ import { once } from 'node:events';
 import { createHash } from 'node:crypto';
 import ssh2, { type ClientChannel, type Connection } from 'ssh2';
 import { SshTunnel, SshReadAdapter, sshCredentials } from '../runtime/ssh-tunnel.js';
-import { clientKey, sshFixture } from './helpers/ssh.js';
+import { clientKey, fixtureKey, sshFixture } from './helpers/ssh.js';
 
 async function stalledForwardFixture() {
-  const key = ssh2.utils.generateKeyPairSync('ed25519');
-  const parsed = ssh2.utils.parseKey(key.private);
-  if (parsed instanceof Error || Array.isArray(parsed)) throw new Error('Fixture key failed');
+  const { key, parsed } = fixtureKey();
   const peers = new Set<Connection>();
   let requested = () => {}, disconnected = () => {}, requests = 0;
   const forwardRequested = new Promise<void>(resolve => { requested = resolve; });

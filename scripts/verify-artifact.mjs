@@ -41,9 +41,9 @@ try {
   };
   await readExample('config.example.json');
   const config = path.join(dir, 'check.json');
-  await writeFile(config, JSON.stringify({ version: 2, instance: { name: 'package-check', transport: 'stdio', environment: 'test', tier: 'read_only' },
+  await writeFile(config, JSON.stringify({ version: 4, instance: { name: 'package-check', environment: 'test' },
     sources: [{ id: 'db', engine: 'mysql', host: '127.0.0.1', database: 'test', username: 'reader', passwordRef: 'env:DB_MCP_PACKAGE_TEST',
-      tls: { mode: 'disabled' }, access: { tier: 'read_only', tables: ['reports'] } }] }));
+      tls: { mode: 'disabled' }, access: { tables: ['reports'] } }] }));
   execFileSync(process.execPath, [installedEntry, '--config', config, '--check'], {
     env: { DB_MCP_PACKAGE_TEST: 'disposable-package-test-value' }, stdio: ['ignore', 'pipe', 'pipe'],
   });
@@ -91,7 +91,7 @@ try {
     assert.equal(saved.sources[0].budgets, undefined);
     const source = parseV2Config(saved).sources[0];
     assert.equal(source.access.readScope, 'database');
-    assert.equal(source.access.tier, 'read_only');
+    assert.equal(source.writes, undefined);
     if (source.engine === 'redis') {
       assert.equal(source.username, 'default');
       assert.equal(source.access.allowKeyspaceScan, false);

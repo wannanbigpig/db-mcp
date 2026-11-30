@@ -1,4 +1,4 @@
-# db-mcp 2.0
+# db-mcp 3.0
 
 [English](README.en.md) · [配置项说明](docs/CONFIGURATION.md) · [SSH 通道](docs/SSH.md) · [安全部署](docs/SECURITY.md) · [受控写入与恢复](docs/WRITES.md) · [验证记录](docs/VALIDATION.md)
 
@@ -6,7 +6,9 @@
 
 ## 通过 npm 启动
 
-安装 Node.js 22 或更高版本及 npm。已有 v2 `config.json` 可以直接沿用。首次配置可以按[带注释的三库示例](docs/CONFIGURATION.md#三库只读示例)在本机创建一份标准 JSON，或在交互终端运行 `npx --yes @wannanbigpig/db-mcp@2.0.0 --setup` 生成只读配置。使用向导时，取它打印的 `config.json` 路径填入下面的客户端配置。
+GitHub Release v3.0.0 使用 v4 配置，请按[源码安装](#安装与配置)构建新版，并查看[旧配置迁移步骤](docs/CONFIGURATION.md#从-v2-或-v3-配置迁移)。
+
+安装 Node.js 22 或更高版本及 npm。以下 npm 示例固定在 2.0.0，使用 `version: 2` 配置。首次配置可参考 [2.0.0 的三库示例](https://github.com/wannanbigpig/db-mcp/blob/v2.0.0/docs/CONFIGURATION.md#三库只读示例)，或在交互终端运行 `npx --yes @wannanbigpig/db-mcp@2.0.0 --setup` 生成只读配置。把本机 `config.json` 路径填入下方客户端配置。
 
 在支持 `mcpServers` 的客户端中合并下面的 `db-mcp` 条目。把最后一项换成本机 `config.json` 的绝对路径。在图形界面中，启动命令填 `npx`，四个参数按顺序分四项添加。
 
@@ -21,7 +23,7 @@
 }
 ```
 
-每个连接在 `sources` 里写一项。`database` 是默认库，Redis 省略时使用 DB 0。`tls.mode` 按数据源填写，`access: {}` 使用默认只读范围。macOS/Linux 上，可以把 MySQL/Redis 的 `password` 和 MongoDB 的 `connectionString` 填在同一份私有配置中，用 `chmod 600 /absolute/path/db-mcp/config.json` 设置权限。引用方式、SSH 和切库见[配置项说明](docs/CONFIGURATION.md)。
+每个连接在 `sources` 里写一项。`database` 是默认库，Redis 省略时使用 DB 0。`tls.mode` 按数据源填写，`access: {}` 使用默认只读范围。macOS/Linux 上，可以把 MySQL/Redis 的 `password` 和 MongoDB 的 `connectionString` 填在同一份私有配置中，用 `chmod 600 /absolute/path/db-mcp/config.json` 设置权限。引用方式、SSH 和切库见[配置项说明](https://github.com/wannanbigpig/db-mcp/blob/v2.0.0/docs/CONFIGURATION.md)。
 
 启动前可运行下面的命令做离线检查。返回 `CONFIG_VALID` 后，重载 MCP 客户端，调用 `list_sources` 确认源为 `ready`，再用该源执行一次只读查询。
 
@@ -31,7 +33,7 @@ npx --yes @wannanbigpig/db-mcp@2.0.0 --config /absolute/path/db-mcp/config.json 
 
 ## 新手快速开始（推荐）
 
-以下演示从源码运行向导，适用于 macOS/Linux 的真实交互终端。先安装 Node.js >= 22 和 npm、下载本仓库；准备数据库地址、端口、数据库名和账号。默认读取已配置数据库内账号可见的全部范围，无需先列出表名、字段或 key 前缀；需要收窄时才准备名单。不清楚连接信息时先向数据库管理员确认，**不要把密码发到聊天里**。
+以下演示从源码运行向导，适用于 macOS/Linux 的真实交互终端。先安装 Node.js >= 22 和 npm、下载本仓库，再准备数据库地址、端口、默认库和账号。需要收窄库内访问范围时，准备表名、字段或 key 前缀名单。
 
 ### 1. 运行只读配置向导
 
@@ -44,7 +46,7 @@ npm ci --ignore-scripts
 npm run setup
 ```
 
-向导会询问 MySQL/Redis/MongoDB、用途和连接信息，密码后选择读取范围：直接回车选默认 `1`，读取当前固定数据库内的全部可读范围；选 `2` 才填写 MySQL/MongoDB 表/集合及字段，或 Redis 字面量前缀。**全库读取可能把敏感数据交给模型；不希望暴露时请选择名单或使用脱敏视图/专用只读账号。**Redis 用户名可回车使用已有 `default` 账号，但仍只开放读取、默认不扫描 key。
+向导会询问 MySQL/Redis/MongoDB、用途、连接信息和默认库，并生成 `version: 4` 配置。默认可选择账号有权访问的库。密码后回车选 `1` 时，读取范围覆盖所选库内账号可读的内容；选 `2` 时，填写 MySQL/MongoDB 表、集合及字段，或 Redis 字面量前缀。**全库读取可能把敏感数据交给模型。**Redis 用户名可回车使用已有 `default` 账号，扫描 key 默认关闭。
 
 向导默认选择 `production` 并启用 TLS 身份校验。私有 CA 可提供 CA 文件的绝对路径，MongoDB 可额外填写 `authSource`。向导的本机开发选项使用回环地址和明文连接。已有只读配置可以直接编辑各数据源的 `tls.mode`。
 
@@ -66,11 +68,11 @@ npm run setup
 
 ## 安全模型
 
-- 数据源由管理员在启动前配置。工具用 `sourceId` 选连接，多库只读源可额外传 `database` 选库。地址、凭据和 TLS 在配置文件中管理。
-- 启动时显式指定 v2 配置。数据库凭据可以填在私有配置文件里，也可以用 `env:NAME` 或 `file:/absolute/path` 引用。
+- 数据源由管理员在启动前配置。工具用 `sourceId` 选连接，多库数据源可额外传 `database` 选库。地址、凭据和 TLS 在配置文件中管理。
+- 启动时显式指定配置路径。数据库凭据可以填在私有配置文件里，也可以用 `env:NAME` 或 `file:/absolute/path` 引用。
 - 实例、数据源、工具、表/集合/字段/key 范围逐层取交集；隐藏工具直调仍会被拒绝。
-- 没有设置任何读取名单时，`access.readScope` 默认是 `database`，允许读取所选库内账号可见的范围。其他库须显式开启多库模式。
-- `instance.tier`、`source.access.tier` 缺省均为 `read_only`；即使账号原生可写也不会自动升权。只有非生产实例/source 均显式 `read_write`，journal、写策略及具体动作齐备时才开放相应受控写入，新增/更新/删除不互相授权。
+- 没有设置任何读取名单时，`access.readScope` 默认是 `database`，允许读取所选库内账号可见的范围。默认开放账号可读且未被排除的库。
+- 每个数据源默认只读。开发或测试环境准备好 journal 后，用 `writes.actions` 分别开启新增、更新和删除。
 - 每个数据源显式配置 `tls.mode`。`verify_identity` 校验证书和主机身份。只读数据源可用 `disabled` 连接明文端口。启用写入的数据源仅可对开发或测试的回环地址关闭 TLS。
 - 不提供原始 SQL、动态连接、运行时升权或模型脚本。只读 profile 无写工具；写 profile 仅开发/测试显式单目标操作，仍需数据库原生范围授权。
 - 请求、队列、时间、行数、单项和响应字节均有预算；超额结果带 `truncated`，不是完整结果。
@@ -80,16 +82,9 @@ npm run setup
 
 ## 读写权限如何控制
 
-应用授权是第一道门禁，数据库原生最小权限是第二道防线。账号有写权限、客户端确认或工具的 `readOnlyHint` 都不能给 MCP 授权；工具参数不能改变启动后冻结的权限模式。
+省略 `writes` 时数据源只读。需要写入时，在该数据源的 `writes.actions` 里列出 `insert`（新增）、`update`（更新）、`delete`（删除）。例如 `"actions": ["insert", "update"]` 开放受控新增和更新。三种引擎使用同一配置方式，Redis 的工具动作仍用 `create` 和 `replace`。
 
-| 配置情况 | MCP 能力 |
-| --- | --- |
-| 实例/source 的 `tier` 省略或均为 `read_only`，且不带矛盾写配置 | 仅授权范围内的读取、元数据和运行状态；强行调用写工具仍拒绝 |
-| 实例为 `read_write` 且具备有效 journal，但 source 省略 tier/为 `read_only` | 该 source 仍只读，不继承实例写能力 |
-| 两层显式 `read_write`、非生产、完整写策略，仅允许更新 | 只开放授权更新；新增和删除仍拒绝 |
-| 只读 source 带 `writes`、只读实例带 `journal`，或写前置配置缺失/非法 | 拒绝启动，不静默升级或忽略错误 |
-
-允许写入必须同时满足：development/test 实例显式 `read_write`、有效独立 journal、source 显式 `read_write`、完整对象/字段/定位/条件策略、对应动作允许，以及工具范围授权。MySQL/MongoDB 使用 `allowInsert` / `allowUpdate` / `allowDelete`；Redis 使用 `allowCreate` / `allowReplace` / `allowDelete`，均默认 `false`。**完整开启写前置条件不等于同时开放全部增改删**，没有万能 `full_access`/admin 模式。写 profile 只支持具备 Unix UID/文件权限语义的环境。
+每个连接只配置一次。写入范围由账号原生权限、已配置的读取范围、库表黑名单和各引擎的安全检查共同决定。源级 `excludeDatabases` 禁止读写，`writes.excludeDatabases` 只禁止写入，`writes.excludeTables` 按库排除表或 MongoDB 集合。Redis 用 `writes.excludeKeyPrefixes` 排除 key。[只开新增和更新的完整配置](examples/config.write.example.json)
 
 ## 安装与配置
 
@@ -108,7 +103,7 @@ cp -n config.example.json config.json
 启动前由管理员完成以下准备：
 
 1. 在 `config.json` 中填写实际主机、数据库和账号。模板是单个 MySQL 数据源。其他引擎可参考[配置示例](docs/CONFIGURATION.md#三库只读示例)。使用私有 CA 时添加 `tls.caFile`。
-2. 示例的 `access: {}` 使用固定数据库内账号可见的读取范围。需要收窄时添加表/字段、集合或 key 前缀名单。预算、端口和只读权限有默认值。
+2. 示例的 `access: {}` 使用所选库内账号可见的读取范围。需要收窄时添加表/字段、集合或 key 前缀名单。预算、端口和只读权限有默认值。
 3. 单文件配置可以把模板里的 `passwordRef` 改为 `password` 并填写实际值。使用引用时，环境变量要传给启动 MCP 的进程，也可用绝对路径引用秘密文件。
 4. 先执行配置检查，再用同一配置启动；首次部署前另外验证真实 TLS、原生权限和数据范围。
 
@@ -158,24 +153,23 @@ args = ["/absolute/path/db-mcp/dist/index.js", "--config", "/absolute/path/db-mc
 
 ### 同一连接访问多个库
 
-每个只读 source 只填一份连接参数。工具调用省略 `database` 时使用源中配置的默认库。要开放其他库，在该源中添加：
+每个数据源只填一份连接参数。工具调用省略 `database` 时使用配置的默认库。默认开放账号可读的库。下面的黑名单可排除指定库的读写。
 
 ```json
 {
-  "databaseScope": "visible",
   "excludeDatabases": ["internal", "audit"]
 }
 ```
 
-MySQL 和 MongoDB 的 `list_databases` 返回连接账号可见且未被排除的库。MySQL 库名可包含连字符，例如 `reporting-archive`。Redis 使用数字库编号，开启多库后用 `"databases": [1, 2]` 指定额外编号，`excludeDatabases` 也填写数字。Redis 默认库仍由 `database` 指定。切换需服务端支持所选库编号，并允许此账号选择该库。
+MySQL 和 MongoDB 的 `list_databases` 返回连接账号可见且未被排除的库。MySQL 库名可包含连字符，例如 `reporting-archive`。Redis 会验证账号可选择的逻辑库编号，范围为 0–15。可用 `"databases": [1, 2]` 限制额外开放的编号，`excludeDatabases` 也填数字。Redis 的默认库仍由 `database` 指定。
 
-黑名单可省略。被排除的库会从 `list_databases` 隐藏，指定该库读取也会返回 `SCOPE_DENIED`。默认库不能加入黑名单。启用多库的源继续使用一个 `sourceId`，只读工具可传 `database` 选择目标库。每个库仍受原账号权限和此源配置的表、集合、字段或 key 前缀限制。分页和 Redis 分段续读须沿用目标库。MongoDB 连接串使用默认库路径和原账号认证库。
+黑名单可省略。被排除的库会从 `list_databases` 隐藏，指定该库读写也会返回 `SCOPE_DENIED`。默认库不能加入黑名单。启用多库的源继续使用一个 `sourceId`，读写工具可传 `database` 选择目标库。每个库仍受原账号权限和此源配置的表、集合、字段或 key 前缀限制。分页和 Redis 分段续读须沿用目标库。MongoDB 连接串使用默认库路径和原账号认证库。
 
-旧配置或未开启多库的源只开放默认库。Redis 每个开放的库预留一条连接额度，按需开连接。MySQL 和 MongoDB 多库读取沿用该源的连接预算。
+填 `databaseScope: "default"` 可锁定默认库。当前源码构建要求使用 `version: 4`。[旧配置迁移步骤](docs/CONFIGURATION.md#从-v2-或-v3-配置迁移)
 
 ### 读取范围
 
-`access.readScope` 支持 `database` 与 `allowlist`。未指定它且没有任何范围属性时，默认为 `database`；存在 `tables` / `columns`、`collections` / `fields` 或 `keyPrefixes` 范围属性时，继续推断为 `allowlist`，空名单也必须通过名单校验，不会意外放宽。显式 `database` 不能同时带非空名单，只允许只读 source；写入必须使用明确的 `allowlist`。
+`access.readScope` 支持 `database` 与 `allowlist`。未指定它且没有任何范围属性时，默认为 `database`；存在 `tables` / `columns`、`collections` / `fields` 或 `keyPrefixes` 范围属性时，继续推断为 `allowlist`，空名单也必须通过名单校验，不会意外放宽。显式 `database` 与非空读取名单互斥。写入也受已配置的读取名单约束。
 
 `access.readScope: "database"` 允许在所选库中执行已启用的读取工具，仍受账号原生权限、查询和字节预算约束。MySQL/MongoDB 可读该库内可见的表、集合与字段。Redis 可直接读取已知 key，扫描需要单独开启。
 
@@ -188,7 +182,7 @@ Redis source 示例（放入 `sources` 数组）：
   "id": "cache", "engine": "redis", "host": "redis.internal.example", "port": 6379,
   "username": "mcp_reader", "passwordRef": "env:DB_MCP_REDIS_PASSWORD", "database": 0,
   "tls": { "mode": "verify_identity", "caFile": "/absolute/path/ca.pem" },
-  "access": { "tier": "read_only", "readScope": "allowlist", "keyPrefixes": ["reports:"], "allowKeyspaceScan": false }
+  "access": { "readScope": "allowlist", "keyPrefixes": ["reports:"], "allowKeyspaceScan": false }
 }
 ```
 
@@ -199,11 +193,11 @@ MongoDB source 示例：
   "id": "documents", "engine": "mongodb", "database": "reporting",
   "connectionStringRef": "env:DB_MCP_MONGO_URI",
   "tls": { "mode": "verify_identity", "caFile": "/absolute/path/ca.pem" },
-  "access": { "tier": "read_only", "readScope": "allowlist", "collections": ["reports"], "fields": { "reports": ["_id", "name"] } }
+  "access": { "readScope": "allowlist", "collections": ["reports"], "fields": { "reports": ["_id", "name"] } }
 }
 ```
 
-Redis 只读 source 的 `username` 省略时为 `default`，也可填写已有专用 ACL 用户。写 source 须专用非 `default` 用户及完整写授权。`database` 是默认库编号。只读多库模式可显式选择已开放的编号。扫描默认关闭。
+Redis 只读 source 的 `username` 省略时为 `default`，也可填写已有专用 ACL 用户。写 source 须专用非 `default` 用户及完整写授权。`database` 是默认库编号。多库模式可显式选择已开放的编号。扫描默认关闭。
 
 MongoDB 秘密 URI 必须包含非空用户名/密码及匹配 `database` 的路径。首版仅支持单主机固定连接，不支持 SRV、自动拓扑发现/故障转移；URI 只允许 `authSource`、`replicaSet`、`directConnection=true`，不允许 URI 改写 TLS/重试/池配置。TLS 开关由配置决定。名单模式下每个集合必须显式声明字段；允许父对象字段意味着也允许其子字段。需要更强字段边界时使用脱敏视图。
 
@@ -218,6 +212,8 @@ MongoDB 秘密 URI 必须包含非空用户名/密码及匹配 `database` 的路
 | `mysql_list_tables` | 分页列出所选库的表和视图名称，名单模式限于允许范围 |
 | `mysql_select` | 读取所选库的授权表和字段，支持参数化等值或 NULL 过滤以及字段排序。JSON 列返回数据库 JSON 文本以保留精度 |
 | `mysql_describe_table` | 分页读取所选库内的列名、类型和可空性，名单模式限于允许的表和字段 |
+| `mysql_list_indexes` | 分页读取授权表的索引名、列顺序、唯一性、索引类型和估算基数 |
+| `mysql_explain` | 查看同款 `mysql_select` 查询在授权基表上的预估执行计划 |
 | `redis_get` / `redis_get_range` | 有界 GETRANGE 字节片段，base64 编码；不是无界 GET |
 | `redis_type` / `redis_memory_usage` | 精确授权 key，内存估算固定 SAMPLES 5 |
 | `redis_keys` | 分页扫描 key。默认不注册，启用后名单模式用配置字面量前缀，全库模式用空 prefix |
@@ -228,12 +224,20 @@ MongoDB 秘密 URI 必须包含非空用户名/密码及匹配 `database` 的路
 
 每个 source 可配置 `access.allowedTools` 进一步收窄 engine 工具/写流程，不能将只读 source 升为可写；同一工具对不同 source 的权限不同。允许 `*_prepare_write` 表示在完整写授权下允许该受控写流程及其 commit/status，不是「只预览禁止提交」；全局 `commit_write`/`operation_status` 不作为 source 白名单项。Redis ACL 的 key pattern **不隔离 SCAN 返回的 key 名称**，应用过滤是补充，不是数据库侧租户隔离。`SCAN COUNT` 不是严格回复大小上限，共享生产数据库默认关闭扫描。
 
-调用前可用 `list_sources` 根据 `purpose`、`status` 和 `enabledTools` 选择数据源。`readScope` 与 `maxRows` 描述当前 source 的读取范围和单次行数上限。`tools/list` 中的 `sourceId` 候选值来自配置权限，`status` 反映当前连接状态。仅启用了 `redis_keys` 的 source 返回 `scanPrefixes`。白名单扫描须传其中一个前缀，全库扫描可省略 `prefix` 或传空字符串。
+调用前可用 `list_sources` 根据 `purpose`、`status` 和 `enabledTools` 选择数据源。`readScope` 与 `maxRows` 分别描述读取范围和单次行数上限。可写数据源还会返回 `writeActions`。`tools/list` 中的 `sourceId` 候选值来自配置权限，`status` 反映当前连接状态。仅启用了 `redis_keys` 的 source 返回 `scanPrefixes`。白名单扫描须传其中一个前缀，全库扫描可省略 `prefix` 或传空字符串。
 
 `mysql_select` 参数：
 
 ```json
 { "sourceId": "reports", "table": "v_report_safe", "columns": ["id", "name"], "where": { "id": 1 }, "limit": 10 }
+```
+
+`mysql_explain` 接受同样的查询参数，`limit` 对应被分析查询的行数上限。结果包含访问类型和估算扫描行数。开放全部列时还包含候选索引、选中索引及优化器备注。配置列名单后，计划隐藏索引和分区细节，`mysql_list_indexes` 只显示所有索引列均已授权的索引。两项工具都遵循 `access.allowedTools`。
+
+例如，要确认 `orders.id` 的等值查询是否使用主键，可向 `mysql_explain` 传入以下参数。执行计划来自 `EXPLAIN FORMAT=TRADITIONAL`。[MySQL EXPLAIN 手册](https://dev.mysql.com/doc/refman/8.4/en/explain.html)
+
+```json
+{ "sourceId": "reports", "table": "orders", "columns": ["id"], "where": { "id": 1 }, "limit": 1 }
 ```
 
 `mongodb_find` 参数：
@@ -244,7 +248,7 @@ MongoDB 秘密 URI 必须包含非空用户名/密码及匹配 `database` 的路
 
 数据读取工具在 MCP text content 中返回 `rows` 和 `truncated`。触及行数或字节预算时，响应还会给出 `reason`。多行、非分页查询到达行数上限时保守标记截断。`mongodb_find_one` 和 Redis 单结果工具成功返回一条记录时无需继续读取其他行，字节超限仍会标记截断。全局状态及写入工具使用各自的返回结构。
 
-`mysql_list_tables`、`mysql_describe_table`、`mongodb_list_collections` 和 `redis_keys` 接受可选的 `limit` 和 `cursor`。发起第一页时省略 `cursor`，后续请求把响应中的 `nextCursor` 原样传给同一工具，沿用同一个 `sourceId` 和表名或 Redis 前缀。以 `nextCursor` 消失作为结束条件。Redis 触及单次请求的 `maxScanPages` 时会返回 `reason: "scan_pages"` 和续页游标，这一页的 `rows` 可以为空。
+`mysql_list_tables`、`mysql_describe_table`、`mysql_list_indexes`、`mongodb_list_collections` 和 `redis_keys` 接受可选的 `limit` 和 `cursor`。发起第一页时省略 `cursor`，后续请求把响应中的 `nextCursor` 原样传给同一工具，沿用同一个 `sourceId`、目标库和表名或 Redis 前缀。以 `nextCursor` 消失作为结束条件。Redis 触及单次请求的 `maxScanPages` 时会返回 `reason: "scan_pages"` 和续页游标，这一页的 `rows` 可以为空。
 
 游标只在当前服务进程内有效。每次续页受原有权限和时间、数量及字节预算约束。MySQL 使用稳定排序，MongoDB 原生列表按服务器枚举顺序续页，Redis 使用原生 SCAN 位置。并发增删或索引、目录和键空间变化可能导致跨页重复或遗漏。MongoDB 原生列表的深页需要重新流式跳过先前位置，仍受请求时间预算约束。
 
@@ -262,7 +266,7 @@ MySQL 和 MongoDB 的等值过滤及写入键和值会拒绝超出 JavaScript �
 
 ## 开发/测试受控写入
 
-使用独立实例、账号和真实隔离数据库，按 [config.write.example.json](examples/config.write.example.json) 及 [写入指南](docs/WRITES.md) 配置。不要把生产库标为 test 绕过限制，也不要仅把两处 tier 改成 `read_write` 就尝试上线。
+使用独立实例、账号和真实隔离数据库，按 [config.write.example.json](examples/config.write.example.json) 及 [写入指南](docs/WRITES.md) 配置。写入只在开发或测试环境开放。
 
 管理员须提前建立仓库之外的 journal 目录：当前 UID 所有、真实目录、权限 0700 或更严，整个路径受可信运维控制且支持可靠 rename/fsync。不要使用未经验证的共享/NFS 文件系统；`--check` 不会建立或验证该目录。
 
@@ -279,7 +283,7 @@ MySQL 和 MongoDB 的等值过滤及写入键和值会拒绝超出 JavaScript �
 
 source 的 `budgets` 默认：maxRows 200、maxResponseBytes 65536、maxItemBytes 16384、maxRequestBytes 32768、maxConcurrent 2、maxQueued 20、maxConnections 2、connectTimeoutMs 10000、queueTimeoutMs 2000、queryTimeoutMs 5000、maxScanPages 50。
 
-实例默认 maxSources 4、maxConcurrent 4、maxQueued 40、maxConnections 8、maxRequestBytes 65536。连接预算计算为 MySQL 并发连接数 + Redis 每个开放库一条（写 profile 另加 maxConcurrent 条独立写 socket）+ MongoDB pool 数与每固定主机 2 条监控连接。MySQL 每次操作后丢弃连接，避免残留会话或未消费结果。
+实例默认 maxSources 4、maxConcurrent 4、maxQueued 40、maxRequestBytes 65536。maxConnections 默认为 9 条。MySQL 按连接数计，MongoDB 按 pool 数加每固定主机 2 条监控连接计。Redis 保留一条默认库连接。开启多库或写入后，再按实际并发额度预留按需会话。
 
 队列等待也计入查询总期限；取消等待任务不会随后执行，运行任务清理完成前仍占应用额度。驱动取消不保证服务器立即停算。读取路径中，MySQL 使用 read-only transaction、流式 prepared execute 和服务器 MAX_EXECUTION_TIME；MongoDB batchSize 1/maxTimeMS/cursor cleanup/禁用 retryReads/retryWrites；Redis 禁用离线队列和自动重连，并限制内部队列。受控写入使用前述独立事务/原子操作，不在只读事务内执行 DML。
 
@@ -290,7 +294,7 @@ source 的 `budgets` 默认：maxRows 200、maxResponseBytes 65536、maxItemByte
 ## 从 1.x 迁移
 
 1. 管理员创建独立原生只读账号，审查并缩小表/集合/key 授权；历史凭证若曾进入仓库/对话须轮换。
-2. 将目标与范围改为 v2 配置，用专用账号的密码或 MongoDB 连接串。可以填进私有配置文件，或使用环境变量和文件引用。
+2. 按配置参考填写目标、范围和专用账号凭据。可以填进私有配置文件，或使用环境变量和文件引用。
 3. 更新客户端启动参数及工具调用：新增必填 `sourceId`；MySQL raw SQL 改为 `mysql_select`，MongoDB 操作符过滤改为等值过滤，Redis GET 改为片段契约。
 4. 删除对 `*_connect`、`*_disconnect`、`mysql_query`、旧写入工具、`set_security_mode`、无界 HGETALL/排行/聚合的依赖；没有兼容别名。开发/测试确需写入时，单独部署上述受控写 profile，不复用旧动态写接口。
 5. 执行配置检查，再在测试库验证权限/TLS/响应契约，最后由管理员部署；失败时停止服务，不能回退恢复不安全默认值。

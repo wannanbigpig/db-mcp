@@ -10,7 +10,7 @@ import { ListCursors, ListProgress, ListRow, supportsPagination, type ListPositi
 
 type TextResult = CallToolResult & { content: Array<{ type: 'text'; text: string }> };
 type TruncationReason = 'item_bytes' | 'response_bytes' | 'row_limit' | 'scan_pages';
-const singleResultTools = new Set(['mongodb_find_one', 'redis_get', 'redis_get_range', 'redis_type', 'redis_memory_usage']);
+const singleResultTools = new Set(['mysql_explain', 'mongodb_find_one', 'redis_get', 'redis_get_range', 'redis_type', 'redis_memory_usage']);
 
 export type AuditEvent = { requestId: string; timestamp?: string; operationId?: string; sourceId?: string;
   tool: string; outcome: string; durationMs: number; rows?: number; directAffected?: number };
@@ -66,7 +66,7 @@ export class Dispatcher {
     if (callerSignal?.aborted) cancel();
     try {
       if (!tool) throw new SafeError('SCOPE_DENIED');
-      if (tool.requiresWrite && (!this.operations || this.registry.config.instance.tier !== 'read_write')) throw new SafeError('SCOPE_DENIED');
+      if (tool.requiresWrite && !this.operations) throw new SafeError('SCOPE_DENIED');
       checkShape(args);
       if (Buffer.byteLength(jsonSafe(args ?? {})) > this.registry.config.instance.budgets.maxRequestBytes) {
         throw new SafeError('BUDGET_EXCEEDED', { reason: 'request_too_large' });
@@ -102,7 +102,7 @@ export class Dispatcher {
         // Include up to 256 scan prefixes of 128 characters each in nested JSON.
         const result = name === 'list_sources' ? response({
           sources: this.registry.list().map(source => ({ ...source, ...sourceToolMetadata(this.registry.get(source.id).config) })),
-        }, 160 * 1024) : response({ tier: this.registry.config.instance.tier, concurrency: this.registry.globalLimiter.snapshot(),
+        }, 160 * 1024) : response({ tier: this.operations ? 'read_write' : 'read_only', concurrency: this.registry.globalLimiter.snapshot(),
           ...(this.operations ? { journalHealthy: this.operations.journal.healthy(), writeBlockedSources: this.operations.blockedSources() } : {}) });
         this.emit({ requestId, tool: name, outcome: 'success', durationMs: Date.now() - started });
         return result;

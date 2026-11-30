@@ -136,15 +136,14 @@ test('isolated controlled writes: native scopes, CAS/TTL, schema drift, transact
       await db.command({ createUser: 'writer', pwd: secret, roles: ['mcp_writer'] });
       process.env[envNames[0]] = secret; process.env[envNames[1]] = secret;
       process.env[envNames[2]] = `mongodb://writer:${secret}@127.0.0.1:${m.port}/test?authSource=test&replicaSet=rs0`;
-      const policy = { versionColumn: 'version', writableColumns: ['name'], allowInsert: true, allowUpdate: true, allowDelete: true };
       const sourceConfigs = [
-        { id: 'mysql', engine: 'mysql', host: '127.0.0.1', port: s.port, database: 'test', username: 'writer', passwordRef: 'env:' + envNames[0], access: { tier: 'read_write', tables: ['items','storage_checks'], columns: { items: ['tenant','id','version','name'], storage_checks: ['tenant','id','version','name','fixed','amount','quantity','nullable_name','payload','fraction','choice','selection','moment'] }, writes: { metadataGuard: 'mcp_write_metadata', tables: { items: { ...policy, keyColumns: ['tenant','id'] }, storage_checks: { keyColumns: ['tenant','id'], versionColumn: 'version', writableColumns: ['name','fixed','amount','quantity','nullable_name','payload','fraction','choice','selection','moment'], allowUpdate: true } } } } },
-        { id: 'redis', engine: 'redis', host: '127.0.0.1', port: r.port, username: 'writer', passwordRef: 'env:' + envNames[1], access: { tier: 'read_write', keyPrefixes: ['tenant:'], writes: { allowCreate: true, allowReplace: true, allowDelete: true } } },
-        { id: 'mongo', engine: 'mongodb', database: 'test', connectionStringRef: 'env:' + envNames[2], access: { tier: 'read_write', collections: ['items'], fields: { items: ['_id','version','name'] }, writes: { collections: { items: policy } } } },
+        { id: 'mysql', engine: 'mysql', host: '127.0.0.1', port: s.port, database: 'test', username: 'writer', passwordRef: 'env:' + envNames[0], access: { tables: ['items','storage_checks'], columns: { items: ['tenant','id','version','name'], storage_checks: ['tenant','id','version','name','fixed','amount','quantity','nullable_name','payload','fraction','choice','selection','moment'] } }, writes: { actions: ['insert', 'update', 'delete'] } },
+        { id: 'redis', engine: 'redis', host: '127.0.0.1', port: r.port, username: 'writer', passwordRef: 'env:' + envNames[1], access: { keyPrefixes: ['tenant:'] }, writes: { actions: ['insert', 'update', 'delete'] } },
+        { id: 'mongo', engine: 'mongodb', database: 'test', connectionStringRef: 'env:' + envNames[2], access: { collections: ['items'], fields: { items: ['_id','version','name'] } }, writes: { actions: ['insert', 'update', 'delete'] } },
       ];
-      const runtime = async (sources: Array<(typeof sourceConfigs)[number] & { ssh?: SshConfig }> = sourceConfigs, suffix = randomUUID(), budgets: { maxItemBytes?: number } = {}) => {
+      const runtime = async (sources: Array<Record<string, unknown> & { id: string; ssh?: SshConfig }> = sourceConfigs, suffix = randomUUID(), budgets: { maxItemBytes?: number } = {}) => {
         const journalDir = path.join(dir, suffix); await mkdir(journalDir, { mode: 0o700 });
-        const config = parseV2Config({ version: 2, instance: { name: 'write-integration', transport: 'stdio', environment: 'test', tier: 'read_write', journal: { directory: journalDir }, budgets: { maxConnections: 12 } },
+        const config = parseV2Config({ version: 4, instance: { name: 'write-integration', environment: 'test', journal: { directory: journalDir }, budgets: { maxConnections: 12 } },
           sources: sources.map(source => ({ ...source, tls: { mode: 'disabled' }, budgets: { queryTimeoutMs: 2000, connectTimeoutMs: 2000, ...budgets } })) });
         const registry = new SourceRegistry(config, createAdapterFactory()); const journal = await OperationJournal.open(config.instance.journal!, config.instance.name);
         const operations = new Operations(registry, journal); resources.push({ close: () => operations.stop() });
@@ -159,6 +158,79 @@ test('isolated controlled writes: native scopes, CAS/TTL, schema drift, transact
         const data = await call(tool, { sourceId, ...input }, dispatcher); assert.ok(data.operationId, JSON.stringify(data)); return data.operationId;
       };
       const commit = (sourceId: string, operationId: string, dispatcher = f.dispatcher) => call('commit_write', { sourceId, operationId }, dispatcher);
+      await t.test('one source per engine writes across databases with insert/update only, native grants and blacklists', async () => {
+        for (const database of ['write_other', 'write_blocked']) {
+          const schema = mysql.escapeId(database);
+          await sql!.query('CREATE DATABASE ' + schema);
+          await sql!.query('USE ' + schema);
+          await sql!.query('CREATE TABLE items LIKE test.items');
+          await sql!.query('CREATE TABLE sealed LIKE test.items');
+          await sql!.query(guard);
+          await sql!.query("GRANT EXECUTE ON PROCEDURE " + schema + ".mcp_write_metadata TO 'writer'@'%'");
+          await sql!.query("GRANT SELECT,INSERT,UPDATE,DELETE ON " + schema + ".* TO 'writer'@'%'");
+          const target = mongo!.db(database);
+          await target.createCollection('items');
+          await target.createCollection('sealed');
+          await target.command({ createRole: 'mcp_writer', privileges: [
+            { resource: { db: database, collection: '' }, actions: ['find', 'insert', 'update', 'remove', 'listIndexes', 'listCollections'] },
+          ], roles: [] });
+        }
+        await sql!.query('USE test');
+        await db.command({ grantRolesToUser: 'writer', roles: ['write_other', 'write_blocked'].map(database => ({ role: 'mcp_writer', db: database })) });
+        await redis!.sendCommand(['ACL', 'SETUSER', 'writer', '+select']);
+
+        const actions = ['insert', 'update'];
+        const databasePolicy = { actions, excludeDatabases: ['write_blocked'], excludeTables: { write_other: ['sealed'] } };
+        const sources = sourceConfigs.map(source => ({
+          ...source, access: undefined,
+          writes: source.engine === 'redis' ? { actions, excludeDatabases: [2], excludeKeyPrefixes: ['tenant:sealed:'] } : databasePolicy,
+        }));
+        const { dispatcher } = await runtime(sources);
+        const mysqlInput = { database: 'write_other', table: 'items', key: { tenant: 1, id: 1 }, values: { name: 'first' } };
+        const mongoInput = { database: 'write_other', collection: 'items', key: { _id: 'one' }, values: { name: 'first' } };
+        for (const [sourceId, input] of [['mysql', mysqlInput], ['mongo', mongoInput]] as const) {
+          const tool = sourceId === 'mysql' ? 'mysql_prepare_write' : 'mongodb_prepare_write';
+          const targetField = sourceId === 'mysql' ? 'table' : 'collection';
+          const insert = await prepare(sourceId, { ...input, action: 'insert' }, dispatcher);
+          const retarget = await call('commit_write', { sourceId, operationId: insert, database: 'test' }, dispatcher);
+          assert.equal(retarget.error.code, 'INVALID_ARGUMENT');
+          assert.equal((await commit(sourceId, insert, dispatcher)).effect, 'inserted');
+          const update = await prepare(sourceId, { ...input, action: 'update', expectedVersion: 0, values: { name: 'changed' } }, dispatcher);
+          assert.equal((await commit(sourceId, update, dispatcher)).effect, 'updated');
+          for (const denied of [
+            { ...input, action: 'delete', values: undefined, expectedVersion: 1 },
+            { ...input, action: 'insert', database: 'write_blocked' },
+            { ...input, action: 'insert', [targetField]: 'sealed' },
+          ]) assert.equal((await call(tool, { sourceId, ...denied }, dispatcher)).error.code, 'SCOPE_DENIED');
+        }
+        const [rows] = await sql!.query<mysql.RowDataPacket[]>('SELECT name, version FROM write_other.items WHERE tenant=1 AND id=1');
+        assert.deepEqual(rows.map(({ name, version }) => [name, Number(version)]), [['changed', 1]]);
+        const [original] = await sql!.query<mysql.RowDataPacket[]>('SELECT name FROM test.items WHERE tenant=1 AND id=1');
+        assert.equal(original[0].name, 'old');
+        assert.equal((await mongo!.db('write_other').collection<{ _id: string; name: string }>('items').findOne({ _id: 'one' }))?.name, 'changed');
+        assert.equal((await db.collection<{ _id: string; name: string }>('items').findOne({ _id: 'one' }))?.name, 'old');
+
+        const cache = { database: 1, key: 'tenant:cross-db' };
+        const create = { ...cache, action: 'create', value: 'first', ttl: { mode: 'clear' } };
+        const replace = { ...cache, action: 'replace', value: 'changed', expectedValue: 'first', expectedTtl: { mode: 'persistent' }, ttl: { mode: 'keep' } };
+        assert.equal((await commit('redis', await prepare('redis', create, dispatcher), dispatcher)).effect, 'inserted');
+        assert.equal((await commit('redis', await prepare('redis', replace, dispatcher), dispatcher)).effect, 'updated');
+        for (const denied of [
+          { ...create, database: 2 }, { ...create, key: 'tenant:sealed:one' },
+          { ...cache, action: 'delete', expectedValue: 'changed', expectedTtl: { mode: 'persistent' } },
+        ]) assert.equal((await call('redis_prepare_write', { sourceId: 'redis', ...denied }, dispatcher)).error.code, 'SCOPE_DENIED');
+        assert.equal(await redis!.get(cache.key), null);
+        await redis!.select(1);
+        assert.equal(await redis!.get(cache.key), 'changed');
+        await redis!.select(0);
+
+        const partialKey = await call('mysql_prepare_write', { sourceId: 'mysql', ...mysqlInput, key: { id: 1 },
+          action: 'update', expectedVersion: 1 }, dispatcher);
+        assert.equal(partialKey.error.code, 'SCHEMA_UNSAFE');
+        const deniedInsert = await prepare('mysql', { table: 'storage_checks', action: 'insert', key: { tenant: 1, id: 889 },
+          values: { name: 'native-denied' } }, dispatcher);
+        assert.equal((await commit('mysql', deniedInsert, dispatcher)).code, 'WRITE_REJECTED');
+      });
       await t.test('MySQL complete primary key, version conflict, no-change, insert/delete and native scope', async () => {
         const input = { table: 'items', action: 'update', key: { tenant: 1, id: 1 }, expectedVersion: 0, values: { name: 'next' } };
         const id = await prepare('mysql', input);
@@ -437,10 +509,10 @@ test('isolated controlled writes: native scopes, CAS/TTL, schema drift, transact
         await redis!.set('tenant:rotate', 'known-value');
         const uri = (password: string) => `mongodb://rotator:${password}@127.0.0.1:${m.port}/test?authSource=test&replicaSet=rs0`;
         names.forEach((name, i) => { process.env[name] = i === 2 ? uri(secret) : secret; });
-        const config = parseV2Config({ version: 2, instance: { name: 'rotation', transport: 'stdio', environment: 'test', tier: 'read_only', budgets: { maxConnections: 12 } }, sources: [
-          { ...sourceConfigs[0], username: 'rotator', passwordRef: 'env:' + names[0], tls: { mode: 'disabled' }, access: { tier: 'read_only', tables: ['items'], columns: { items: ['tenant','id','version','name'] } } },
-          { ...sourceConfigs[1], username: 'rotator', passwordRef: 'env:' + names[1], tls: { mode: 'disabled' }, access: { tier: 'read_only', keyPrefixes: ['tenant:'] } },
-          { ...sourceConfigs[2], connectionStringRef: 'env:' + names[2], tls: { mode: 'disabled' }, access: { tier: 'read_only', collections: ['items'], fields: { items: ['_id','version','name'] } } },
+        const config = parseV2Config({ version: 4, instance: { name: 'rotation', environment: 'test', budgets: { maxConnections: 12 } }, sources: [
+          { ...sourceConfigs[0], writes: undefined, username: 'rotator', passwordRef: 'env:' + names[0], tls: { mode: 'disabled' }, access: { tables: ['items'], columns: { items: ['tenant','id','version','name'] } } },
+          { ...sourceConfigs[1], writes: undefined, username: 'rotator', passwordRef: 'env:' + names[1], tls: { mode: 'disabled' }, access: { keyPrefixes: ['tenant:'] } },
+          { ...sourceConfigs[2], writes: undefined, connectionStringRef: 'env:' + names[2], tls: { mode: 'disabled' }, access: { collections: ['items'], fields: { items: ['_id','version','name'] } } },
         ] });
         const open = async () => { const registry = new SourceRegistry(config, createAdapterFactory()); registries.push(registry); await registry.initialize(); return registry; };
         try {

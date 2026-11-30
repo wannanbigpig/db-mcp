@@ -22,10 +22,12 @@ const secretPath = '/fixture-only/db-mcp/secret';
 test('setup builds a frozen MySQL read-only configuration with explicit field scope and an unchanged password', () => {
   const { config, secret } = createSetupConfig({ ...baseAnswers(), localDevelopment: true, host: '127.0.0.1' }, secretPath);
   const source = config.sources[0]; assert.equal(source.engine, 'mysql'); if (source.engine !== 'mysql') throw new Error();
-  assert.equal(config.instance.environment, 'development'); assert.equal(config.instance.tier, 'read_only');
-  assert.equal(config.instance.journal, undefined); assert.equal(source.access.tier, 'read_only');
+  assert.equal(config.version, 4);
+  assert.equal(source.databaseScope, 'visible');
+  assert.equal(config.instance.environment, 'development'); assert.equal(config.instance.journal, undefined);
+  assert.equal(config.instance.journal, undefined); assert.equal(source.writes, undefined);
   assert.equal(Reflect.get(source.access, 'readScope'), 'allowlist');
-  assert.equal(source.access.writes, undefined); assert.equal(source.access.rawSql, false);
+  assert.equal(source.writes, undefined); assert.equal(source.access.rawSql, false);
   assert.equal(source.passwordRef, 'file:' + secretPath); assert.deepEqual(source.access.tables, ['reports']);
   assert.deepEqual(source.access.columns, { reports: ['id', 'name'] }); assert.deepEqual(source.tls, { mode: 'disabled' });
   assert.equal(secret, password); assert.ok(!JSON.stringify(config).includes(password));
@@ -36,8 +38,8 @@ test('setup builds a frozen MySQL read-only configuration with explicit field sc
 test('setup builds a Redis read-only profile without scanning, scripts or implicit writes', () => {
   const { config, secret } = createSetupConfig({ ...baseAnswers('redis'), caFile: '/fixture-only/ca.pem' }, secretPath);
   const source = config.sources[0]; assert.equal(source.engine, 'redis'); if (source.engine !== 'redis') throw new Error();
-  assert.equal(config.instance.environment, 'production'); assert.equal(config.instance.tier, 'read_only');
-  assert.equal(source.access.tier, 'read_only'); assert.equal(source.access.writes, undefined);
+  assert.equal(config.instance.environment, 'production'); assert.equal(config.instance.journal, undefined);
+  assert.equal(source.writes, undefined);
   assert.equal(Reflect.get(source.access, 'readScope'), 'allowlist');
   assert.equal(source.access.allowKeyspaceScan, false); assert.equal(source.database, 3);
   assert.deepEqual(source.access.keyPrefixes, ['reports:']); assert.equal(source.passwordRef, 'file:' + secretPath);
@@ -54,7 +56,7 @@ test('setup encodes MongoDB credentials without changing their characters or exp
   assert.equal(uri.hostname, 'db.internal.example'); assert.equal(uri.port, '27017'); assert.equal(uri.pathname, '/reporting');
   assert.equal(uri.searchParams.get('authSource'), 'admin'); assert.equal(source.connectionStringRef, 'file:' + secretPath);
   assert.deepEqual(source.access.fields, { reports: ['_id.tenant', 'profile.name'] });
-  assert.equal(source.access.tier, 'read_only'); assert.equal(source.access.writes, undefined);
+  assert.equal(source.writes, undefined);
   assert.equal(Reflect.get(source.access, 'readScope'), 'allowlist');
   assert.equal(validateMongoURI(secret, source, config), secret);
   assert.ok(!JSON.stringify(config).includes(secret)); assert.ok(!JSON.stringify(config).includes(password));
@@ -73,13 +75,13 @@ test('setup requires complete scope when allowlist is explicitly chosen', () => 
   for (const answers of invalid) assert.throws(() => createSetupConfig(Object.assign(answers, { readScope: 'allowlist' }), secretPath), { code: 'INVALID_CONFIG' });
 });
 
-test('setup defaults to the whole fixed database only when no object or prefix restriction was supplied', () => {
+test('setup defaults to database-wide reads when no object or prefix restriction was supplied', () => {
   for (const engine of ['mysql', 'redis', 'mongodb'] as const) {
     const answers = baseAnswers(engine); Reflect.deleteProperty(answers, 'objects'); Reflect.deleteProperty(answers, 'keyPrefixes');
     const { config, secret } = createSetupConfig(answers, secretPath);
     const source = config.sources[0]; assert.equal(source.engine, engine);
-    assert.equal(config.instance.tier, 'read_only'); assert.equal(config.instance.journal, undefined);
-    assert.equal(source.access.tier, 'read_only'); assert.equal(source.access.writes, undefined);
+    assert.equal(config.instance.journal, undefined);
+    assert.equal(source.writes, undefined);
     assert.equal(Reflect.get(source.access, 'readScope'), 'database');
     for (const name of ['tables','collections','keyPrefixes']) assert.deepEqual(Reflect.get(source.access, name) ?? [], []);
     for (const name of ['columns','fields']) assert.deepEqual(Reflect.get(source.access, name) ?? {}, {});
@@ -111,8 +113,8 @@ test('database setup never silently ignores a supplied object or key-prefix rest
 test('Redis setup can use the existing default account without enabling writes or scanning', () => {
   const { config } = createSetupConfig({ ...baseAnswers('redis'), username: 'default' }, secretPath);
   const source = config.sources[0]; if (source.engine !== 'redis') throw new Error();
-  assert.equal(source.username, 'default'); assert.equal(source.access.tier, 'read_only');
-  assert.equal(source.access.writes, undefined); assert.equal(source.access.allowKeyspaceScan, false);
+  assert.equal(source.username, 'default'); assert.equal(source.writes, undefined);
+  assert.equal(source.writes, undefined); assert.equal(source.access.allowKeyspaceScan, false);
 });
 
 test('production setup verifies TLS identity and never silently relaxes MySQL IP verification', () => {
@@ -258,7 +260,7 @@ test('setup prompts for a hidden untrimmed password and saves only after confirm
     const source = config.sources[0]; if (source.engine !== 'mysql') throw new Error();
     assert.equal(source.database, 'reporting-north');
     assert.ok(source.passwordRef);
-    assert.equal(await resolveSecret(source.passwordRef), password); assert.equal(config.instance.tier, 'read_only');
+    assert.equal(await resolveSecret(source.passwordRef), password); assert.equal(config.instance.journal, undefined);
     assert.ok(!mock.messages.join('\n').includes(password)); assert.equal(mock.closed(), 1);
   } finally { await rm(dir, { recursive: true, force: true }); }
 });
@@ -276,7 +278,7 @@ test('MongoDB setup accepts blank answers for the default port, authentication d
     assert.ok(source.connectionStringRef);
     const uri = new URL(await resolveSecret(source.connectionStringRef));
     assert.equal(uri.port, '27017'); assert.equal(uri.searchParams.get('authSource'), 'reporting');
-    assert.equal(decodeURIComponent(uri.password), password); assert.equal(config.instance.tier, 'read_only');
+    assert.equal(decodeURIComponent(uri.password), password); assert.equal(config.instance.journal, undefined);
     assert.ok(!mock.messages.join('\n').includes(password)); assert.equal(mock.closed(), 1);
   } finally { await rm(dir, { recursive: true, force: true }); }
 });
@@ -294,8 +296,8 @@ test('the default database setup skips object and prefix questions while retaini
       assert.equal(mock.calls[7].options?.defaultValue, '1');
       assert.ok(!mock.calls.some(call => /允许读取的表|允许读取的集合|允许读取的字段|key 前缀/.test(call.label)));
       const config = parseV2Config(JSON.parse(await readFile(result.configPath, 'utf8'))), source = config.sources[0];
-      assert.equal(config.instance.tier, 'read_only'); assert.equal(source.access.tier, 'read_only');
-      assert.equal(Reflect.get(source.access, 'readScope'), 'database'); assert.equal(source.access.writes, undefined);
+      assert.equal(config.instance.journal, undefined); assert.equal(source.writes, undefined);
+      assert.equal(Reflect.get(source.access, 'readScope'), 'database'); assert.equal(source.writes, undefined);
       if (source.engine === 'redis') {
         assert.equal(mock.calls[5].options?.defaultValue, 'default'); assert.equal(source.username, 'default');
         assert.equal(source.access.allowKeyspaceScan, false); assert.equal(source.database, 0);

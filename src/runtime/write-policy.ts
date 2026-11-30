@@ -1,10 +1,11 @@
 import type { SourceConfig } from '../config/v2.js';
 import { SafeError } from './errors.js';
-import { sourceAllows } from './tool-catalog.js';
+import { mongoCollectionPattern, mysqlIdentifierPattern, sourceAllows } from './tool-catalog.js';
+import { databaseKey, resolveDatabase } from './database-scope.js';
 
 type WriteTarget = { tool: string; sourceId: string; target: string };
 type VersionedWritePlan<E extends 'mysql' | 'mongodb'> = WriteTarget & {
-  engine: E; key: Record<string, unknown>; versionColumn: string;
+  engine: E; database?: string; key: Record<string, unknown>; versionColumn: string;
 } & (
   | { action: 'insert'; values: Record<string, unknown>; expectedVersion?: never }
   | { action: 'update'; values: Record<string, unknown>; expectedVersion: number }
@@ -14,7 +15,7 @@ export type MysqlWritePlan = VersionedWritePlan<'mysql'>;
 export type MongoWritePlan = VersionedWritePlan<'mongodb'>;
 export type RedisTtl = { mode: 'keep' } | { mode: 'clear' } | { mode: 'expire'; seconds: number };
 export type RedisExpectedTtl = { mode: 'persistent' } | { mode: 'expiring'; minMs: number; maxMs: number };
-export type RedisWritePlan = WriteTarget & { engine: 'redis' } & (
+export type RedisWritePlan = WriteTarget & { engine: 'redis'; database?: number } & (
   | { action: 'create'; value: string; ttl: Exclude<RedisTtl, { mode: 'keep' }>; expectedValue?: never; expectedTtl?: never }
   | { action: 'replace'; value: string; ttl: RedisTtl; expectedValue: string; expectedTtl: RedisExpectedTtl }
   | { action: 'delete'; value?: never; ttl?: never; expectedValue: string; expectedTtl: RedisExpectedTtl }
@@ -32,12 +33,19 @@ export interface WriteAdapter {
 }
 
 export function authorizeWrite(source: SourceConfig, tool: string, input: Record<string, unknown>): WritePlan {
-  if (source.access.tier !== 'read_write' || !source.access.writes || !sourceAllows(source, tool)) throw new SafeError('SCOPE_DENIED');
+  if (!source.writes || !sourceAllows(source, tool)) throw new SafeError('SCOPE_DENIED');
+  const database = resolveDatabase(source, input.database);
   const action = input.action as WritePlan['action'];
+  const permission = action === 'create' ? 'insert' : action === 'replace' ? 'update' : action;
+  if (!source.writes.actions.includes(permission) ||
+      source.writes.excludeDatabases?.some(entry => databaseKey(entry) === databaseKey(database))) throw new SafeError('SCOPE_DENIED');
   if (source.engine === 'redis') {
-    const key = input.key as string, writes = source.access.writes;
-    if (typeof key !== 'string' || !source.access.keyPrefixes.some(p => key.startsWith(p)) ||
-        !(action === 'create' ? writes.allowCreate : action === 'replace' ? writes.allowReplace : action === 'delete' && writes.allowDelete)) throw new SafeError('SCOPE_DENIED');
+    const key = input.key as string, writes = source.writes;
+    if (typeof key !== 'string' || !['create', 'replace', 'delete'].includes(action) ||
+        Buffer.from(key).toString('utf8') !== key || writes.excludeKeyPrefixes?.some(prefix => key.startsWith(prefix)) ||
+        (source.access.readScope === 'allowlist' && !source.access.keyPrefixes.some(prefix => key.startsWith(prefix)))) {
+      throw new SafeError('SCOPE_DENIED');
+    }
     const ttl = input.ttl as RedisTtl | undefined;
     if ((action === 'delete' && (input.value !== undefined || ttl !== undefined)) ||
         (action !== 'delete' && typeof input.value !== 'string') ||
@@ -48,7 +56,7 @@ export function authorizeWrite(source: SourceConfig, tool: string, input: Record
         (ttl.mode === 'expire' && (!ttl.seconds || ttl.seconds > writes.maxTtlSeconds)))) throw new SafeError('INVALID_ARGUMENT');
     if (action !== 'create' && (typeof input.expectedValue !== 'string' || !input.expectedTtl)) throw new SafeError('INVALID_ARGUMENT');
     for (const value of [input.value, input.expectedValue]) if (typeof value === 'string' && Buffer.byteLength(value) > Math.min(4096, source.budgets.maxItemBytes)) throw new SafeError('BUDGET_EXCEEDED');
-    const target = { engine: 'redis' as const, tool, sourceId: source.id, target: key };
+    const target = { engine: 'redis' as const, tool, sourceId: source.id, database: database as number, target: key };
     if (action === 'create' && typeof input.value === 'string' && ttl && ttl.mode !== 'keep') {
       return { ...target, action, value: input.value, ttl };
     }
@@ -59,18 +67,30 @@ export function authorizeWrite(source: SourceConfig, tool: string, input: Record
     }
     throw new SafeError('INVALID_ARGUMENT');
   }
-  const target = input[source.engine === 'mysql' ? 'table' : 'collection'] as string;
-  const policy = source.engine === 'mysql' ? source.access.writes.tables[target] : source.access.writes.collections[target];
-  if (!policy || !(action === 'insert' ? policy.allowInsert : action === 'update' ? policy.allowUpdate : action === 'delete' && policy.allowDelete)) throw new SafeError('SCOPE_DENIED');
-  const keys: string[] = 'keyColumns' in policy ? policy.keyColumns as string[] : ['_id'];
+  const target = input[source.engine === 'mysql' ? 'table' : 'collection'];
+  const pattern = source.engine === 'mysql' ? mysqlIdentifierPattern : mongoCollectionPattern;
+  const versionColumn = source.writes.versionColumn;
+  if (typeof target !== 'string' || !pattern.test(target) || !['insert', 'update', 'delete'].includes(action) ||
+      Object.entries(source.writes.excludeTables ?? {}).some(([db, tables]) => databaseKey(db) === databaseKey(database) &&
+        tables.some(table => table.toLowerCase() === target.toLowerCase()))) throw new SafeError('SCOPE_DENIED');
   const key = input.key as Record<string, unknown>;
-  if (!key || Object.keys(key).length !== keys.length || keys.some(k => !Object.hasOwn(key, k) || key[k] == null)) throw new SafeError('INVALID_ARGUMENT');
+  const keys = Object.keys(key ?? {});
+  if (!keys.length || keys.length > 8 || keys.some(name => !mysqlIdentifierPattern.test(name) || name === versionColumn || key[name] == null) ||
+      (source.engine === 'mongodb' && (keys.length !== 1 || keys[0] !== '_id'))) throw new SafeError('INVALID_ARGUMENT');
   const values = input.values as Record<string, unknown> | undefined;
-  if (action === 'delete' ? values !== undefined : !values || !Object.keys(values).length) throw new SafeError('INVALID_ARGUMENT');
-  if (values && Object.keys(values).some(k => !policy.writableColumns.includes(k))) throw new SafeError('SCOPE_DENIED');
+  const fields = Object.keys(values ?? {});
+  if (action === 'delete' ? values !== undefined : !fields.length || fields.length > 32) throw new SafeError('INVALID_ARGUMENT');
+  if (fields.some(name => !mysqlIdentifierPattern.test(name) || name === versionColumn || keys.includes(name) ||
+      (source.engine === 'mongodb' && !/^[A-Za-z_][A-Za-z0-9_]*$/.test(name)))) throw new SafeError('SCOPE_DENIED');
+  if (source.access.readScope === 'allowlist') {
+    const targets = source.engine === 'mysql' ? source.access.tables : source.access.collections;
+    const readable = source.engine === 'mysql' ? source.access.columns : source.access.fields;
+    if (!targets.includes(target) || !Object.hasOwn(readable, target) ||
+        [...keys, versionColumn, ...fields].some(name => !readable[target].includes(name))) throw new SafeError('SCOPE_DENIED');
+  }
   if (action !== 'insert' && (!Number.isSafeInteger(input.expectedVersion) || Number(input.expectedVersion) < 0)) throw new SafeError('INVALID_ARGUMENT');
   if (action === 'insert' && input.expectedVersion !== undefined) throw new SafeError('INVALID_ARGUMENT');
-  const identity = { tool, sourceId: source.id, target, key, versionColumn: policy.versionColumn };
+  const identity = { tool, sourceId: source.id, database: database as string, target, key, versionColumn };
   const changes = action === 'insert' && values ? { action, values } :
     action === 'update' && values ? { action, values, expectedVersion: input.expectedVersion as number } :
     action === 'delete' ? { action, expectedVersion: input.expectedVersion as number } : undefined;

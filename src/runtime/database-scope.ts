@@ -17,9 +17,24 @@ export function databaseExcluded(source: SourceConfig, database: Database): bool
   return source.excludeDatabases?.some(value => databaseKey(value) === key) ?? false;
 }
 
-export function redisDatabases(source: Extract<SourceConfig, { engine: 'redis' }>): number[] {
-  return [...new Set([source.database, ...(source.databaseScope === 'visible' ? source.databases ?? [] : [])])]
-    .filter(database => !databaseExcluded(source, database)).sort((a, b) => a - b);
+type RedisSource = Extract<SourceConfig, { engine: 'redis' }>;
+export const maxRedisDatabaseIndex = 15;
+
+export function redisDatabases(source: RedisSource): number[] {
+  const databases = source.databaseScope === 'visible'
+    ? source.databases ?? Array.from({ length: maxRedisDatabaseIndex + 1 }, (_, index) => index) : [];
+  return [...new Set([source.database, ...databases])].filter(database => !databaseExcluded(source, database)).sort((a, b) => a - b);
+}
+
+export function resolveDatabase(source: SourceConfig, requested: unknown): Database {
+  if (requested === undefined || requested === source.database) return source.database;
+  if (source.databaseScope !== 'visible') {
+    throw new SafeError('INVALID_ARGUMENT', { reason: 'database_selection_disabled', path: '$.database' });
+  }
+  if (source.engine === 'redis') {
+    if (typeof requested !== 'number' || !redisDatabases(source).includes(requested)) throw databaseDenied();
+  } else if (typeof requested !== 'string' || databaseExcluded(source, requested)) throw databaseDenied();
+  return requested;
 }
 
 export function databaseDenied(): SafeError {

@@ -7,7 +7,7 @@ import { SourceRegistry } from '../runtime/sources.js';
 
 const tables = ['first', 'second'];
 const config = parseV2Config({
-  version: 2, instance: { name: 'pagination', transport: 'stdio', environment: 'test' },
+  version: 4, instance: { name: 'pagination', environment: 'test' },
   sources: ['a', 'b'].map(id => ({
     id, engine: 'mysql', host: '127.0.0.1', database: 'test', username: 'reader', passwordRef: 'env:UNUSED_FIXTURE',
     tls: { mode: 'disabled' }, access: { tables },
@@ -80,7 +80,7 @@ test('response byte truncation resumes at the next unsent list row', async () =>
 
 test('single-result tools only mark actual response truncation', async () => {
   const scoped = parseV2Config({
-    version: 2, instance: { name: 'read-completion', transport: 'stdio', environment: 'test' },
+    version: 4, instance: { name: 'read-completion', environment: 'test' },
     sources: [
       { id: 'docs', engine: 'mongodb', database: 'test', connectionStringRef: 'env:UNUSED_FIXTURE',
         tls: { mode: 'disabled' }, access: {}, budgets: { maxRows: 1, maxItemBytes: 256 } },

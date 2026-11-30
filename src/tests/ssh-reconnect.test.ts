@@ -155,12 +155,12 @@ async function exercise(scenario: 'reset' | 'blackhole'): Promise<void> {
       passwordRef: 'env:DB_MCP_RECONNECT_REDIS_FIXTURE', tls: { mode: 'disabled' }, access: { keyPrefixes: ['fixture:'] },
       budgets: { connectTimeoutMs: 1000, queryTimeoutMs: 1500, maxConnections: 1, maxConcurrent: 1 } };
     const source = { ...redisSource, id: 'ssh_cache', ssh: { ...ssh.config, port: proxy.port }, ...(writable ? {
-      access: { ...redisSource.access, tier: 'read_write', writes: { allowCreate: true } },
+      access: { ...redisSource.access }, writes: { actions: ['insert'] },
     } : {}) };
-    const instance = { name: 'ssh-reconnect', transport: 'stdio', environment: 'test', ...(writable ? {
-      tier: 'read_write', journal: { directory },
+    const instance = { name: 'ssh-reconnect', environment: 'test', ...(writable ? {
+      journal: { directory },
     } : {}) };
-    await writeFile(filename, JSON.stringify({ version: 2, instance, sources: [source, { ...redisSource, id: 'direct_cache' }] }));
+    await writeFile(filename, JSON.stringify({ version: 4, instance, sources: [source, { ...redisSource, id: 'direct_cache' }] }));
 
     const transport = fixtureTransport(filename);
     const client = new Client({ name: 'ssh-reconnection-fixture', version: '1.0.0' });
@@ -232,10 +232,10 @@ test('real stdio serves a ready source while optional SSH authentication is stil
   const redis = await redisFixture(() => assert.fail('read-only fixture received a write'));
   const ssh = await sshFixture({ port: redis.port }, { stall: true });
   try {
-    const source = { engine: 'redis', host: local, port: redis.port, username: 'fixture-reader',
+    const source = { engine: 'redis', host: local, port: redis.port, username: 'fixture-reader', databaseScope: 'default',
       passwordRef: 'env:DB_MCP_RECONNECT_REDIS_FIXTURE', tls: { mode: 'disabled' }, access: { keyPrefixes: ['fixture:'] } };
-    const instance = { name: 'ssh-startup', transport: 'stdio', environment: 'test', budgets: { maxConnections: 2 } };
-    await writeFile(filename, JSON.stringify({ version: 2, instance, sources: [
+    const instance = { name: 'ssh-startup', environment: 'test', budgets: { maxConnections: 2 } };
+    await writeFile(filename, JSON.stringify({ version: 4, instance, sources: [
       { ...source, id: 'ssh_cache', required: false, ssh: ssh.config, budgets: { connectTimeoutMs: 30000 } },
       { ...source, id: 'direct_cache' },
     ] }));

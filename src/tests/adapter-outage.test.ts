@@ -46,11 +46,11 @@ async function redisFixture(type: (peer: Socket) => void) {
 }
 
 function redisConfig(port: number, queryTimeoutMs: number, tier: 'read_write' | 'read_only' = 'read_only') {
-  return parseV2Config({ version: 2, instance: { name: 'redis-outage', environment: 'test', transport: 'stdio', tier,
+  return parseV2Config({ version: 4, instance: { name: 'redis-outage', environment: 'test',
     ...(tier === 'read_write' ? { journal: { directory: '/tmp/db-mcp-redis-outage-fixture' } } : {}) }, sources: [{
     id: 'cache', engine: 'redis', host: '127.0.0.1', port, username: 'reader', passwordRef: 'env:UNUSED_FIXTURE',
     tls: { mode: 'disabled' }, budgets: { maxConcurrent: 1, maxConnections: 1, queryTimeoutMs },
-    access: { tier, keyPrefixes: ['fixture:'], ...(tier === 'read_write' ? { writes: { allowCreate: true } } : {}) },
+    access: { keyPrefixes: ['fixture:'] }, ...(tier === 'read_write' ? { writes: { actions: ['insert'] } } : {}),
   }] });
 }
 
@@ -136,7 +136,7 @@ test('MySQL cancellation and shutdown close stalled handshake transports', { tim
   await once(server, 'listening');
   const address = server.address();
   assert.ok(address && typeof address !== 'string');
-  const source = parseV2Config({ version: 2, instance: { name: 'mysql-outage', environment: 'test', transport: 'stdio' }, sources: [{
+  const source = parseV2Config({ version: 4, instance: { name: 'mysql-outage', environment: 'test' }, sources: [{
     id: 'mysql', engine: 'mysql', host: '127.0.0.1', port: address.port, database: 'test', username: 'reader',
     passwordRef: 'env:UNUSED_FIXTURE', tls: { mode: 'disabled' }, access: {}, budgets: { maxConnections: 1 },
   }] }).sources[0];
@@ -173,13 +173,9 @@ test('MySQL cancellation and shutdown close stalled handshake transports', { tim
 });
 
 test('MySQL preview distinguishes transport errors from rejected schema inspection', async () => {
-  const source = parseV2Config({ version: 2, instance: { name: 'mysql-outage', environment: 'test', transport: 'stdio',
-    tier: 'read_write', journal: { directory: '/tmp/db-mcp-mysql-outage-fixture' } }, sources: [{
+  const source = parseV2Config({ version: 4, instance: { name: 'mysql-outage', environment: 'test', journal: { directory: '/tmp/db-mcp-mysql-outage-fixture' } }, sources: [{
     id: 'mysql', engine: 'mysql', host: '127.0.0.1', database: 'test', username: 'writer', passwordRef: 'env:UNUSED_FIXTURE',
-    tls: { mode: 'disabled' }, access: { tier: 'read_write', tables: ['items'], columns: { items: ['id', 'version', 'name'] },
-      writes: { metadataGuard: 'mcp_write_metadata', tables: {
-        items: { keyColumns: ['id'], versionColumn: 'version', writableColumns: ['name'], allowInsert: true },
-      } } },
+    tls: { mode: 'disabled' }, access: { tables: ['items'], columns: { items: ['id', 'version', 'name'] } }, writes: { actions: ['insert'] },
   }] }).sources[0];
   assert.equal(source.engine, 'mysql');
   const plan: MysqlWritePlan = { tool: 'mysql_prepare_write', engine: 'mysql', sourceId: 'mysql', target: 'items',
@@ -198,4 +194,32 @@ test('MySQL preview distinguishes transport errors from rejected schema inspecti
     await assert.rejects(mysqlPreviewTransaction(connection, source, plan, new AbortController().signal), { code });
     assert.equal(destroyed, true);
   }
+});
+
+test('MySQL rejects cascading writes when caller casing differs from native metadata', async () => {
+  const source = parseV2Config({ version: 4, instance: {
+    name: 'mysql-write-casing', environment: 'test', journal: { directory: '/tmp/db-mcp-mysql-write-fixture' },
+  }, sources: [{
+    id: 'mysql', engine: 'mysql', host: '127.0.0.1', database: 'test', username: 'writer', passwordRef: 'env:UNUSED_FIXTURE',
+    tls: { mode: 'disabled' }, writes: { actions: ['delete'] },
+  }] }).sources[0];
+  assert.equal(source.engine, 'mysql');
+  const plan: MysqlWritePlan = { tool: 'mysql_prepare_write', engine: 'mysql', sourceId: 'mysql', database: 'Other', target: 'Items',
+    action: 'delete', key: { id: 1 }, versionColumn: 'version', expectedVersion: 0 };
+  const metadata = [
+    [{ ENGINE: 'InnoDB', TABLE_TYPE: 'BASE TABLE' }],
+    ['id', 'version'].map(COLUMN_NAME => ({ COLUMN_NAME, DATA_TYPE: 'int', IS_NULLABLE: 'NO', EXTRA: '' })),
+    [{ INDEX_NAME: 'PRIMARY', COLUMN_NAME: 'id', NON_UNIQUE: 0 }],
+    [{ TABLE_SCHEMA: 'other', TABLE_NAME: 'child', COLUMN_NAME: 'item_id',
+      REFERENCED_TABLE_SCHEMA: 'other', REFERENCED_TABLE_NAME: 'items', REFERENCED_COLUMN_NAME: 'id', DELETE_RULE: 'CASCADE' }],
+    [],
+    {},
+  ];
+  let selected = false;
+  const connection = { promise: () => ({
+    query: async (sql: string) => sql.startsWith('CALL') ? [metadata] : [],
+    execute: async () => { selected = true; return [[{ current_version: 0 }]]; },
+  }), destroy: () => {} } as unknown as Connection;
+  await assert.rejects(mysqlPreviewTransaction(connection, source, plan, new AbortController().signal), { code: 'SCHEMA_UNSAFE' });
+  assert.equal(selected, false);
 });

@@ -12,7 +12,7 @@ export class ListProgress {
   constructor(readonly next: ListPosition, readonly reason: 'row_limit' | 'scan_pages') {}
 }
 
-const listTools = new Set(['list_databases', 'mysql_list_tables', 'mysql_describe_table', 'mongodb_list_collections', 'redis_keys']);
+const listTools = new Set(['list_databases', 'mysql_list_tables', 'mysql_describe_table', 'mysql_list_indexes', 'mongodb_list_collections', 'redis_keys']);
 export const supportsPagination = (tool: string): boolean => listTools.has(tool);
 
 export class ListCursors {

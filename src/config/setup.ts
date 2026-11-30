@@ -48,7 +48,7 @@ const collection = (value: string) => /^[A-Za-z0-9_.-]{1,128}$/.test(value) && !
 const prefix = (value: string) => value.length > 0 && value.length <= 128 && !/[\x00-\x1f*?\[\]\\]/.test(value);
 const passwordValid = (value: string) => value.length > 0 && Buffer.byteLength(value) <= 65536 && !/[\0\r\n]/.test(value);
 
-// The wizard only translates answers into the existing v2 contract; it cannot grant writes.
+// The wizard translates answers into a read-only configuration.
 export function createSetupConfig(answers: SetupAnswers, secretPath: string): {
   config: V2Config; input: unknown; secret: string; sshSecrets: Array<{ filename: string; value: string }>;
 } {
@@ -113,8 +113,8 @@ export function createSetupConfig(answers: SetupAnswers, secretPath: string): {
       } else throw new Error();
     }
     if (Buffer.byteLength(secret) > 65536) throw new Error();
-    const input = { version: 2,
-      instance: { name: 'db-mcp-read', transport: 'stdio', environment: answers.localDevelopment ? 'development' : 'production' }, sources: [source] };
+    const input = { version: 4,
+      instance: { name: 'db-mcp-read', environment: answers.localDevelopment ? 'development' : 'production' }, sources: [source] };
     const config = parseV2Config(input);
     const parsedSource = config.sources[0];
     if (parsedSource.engine === 'mongodb') validateMongoURI(secret, parsedSource, config);
@@ -350,15 +350,15 @@ export async function runSetup(prompt: SetupPrompt, directory: string, entrypoin
     const port = Number(await ask('端口', value => /^\d+$/.test(value) && Number(value) >= 1 && Number(value) <= 65535,
       '端口须为 1 到 65535 的整数。', { defaultValue: engine === 'mysql' ? '3306' : engine === 'redis' ? '6379' : '27017' }));
     let database: string | undefined, redisDatabase: number | undefined;
-    if (engine === 'redis') redisDatabase = Number(await ask('Redis 库编号', value => /^\d+$/.test(value) && Number(value) <= 15, '请输入 0 到 15。', { defaultValue: '0' }));
-    else database = await ask('数据库名', value => (engine === 'mysql' ? mysqlDatabasePattern : mongoDatabasePattern).test(value), '请填写数据库名，不是连接 URI。');
+    if (engine === 'redis') redisDatabase = Number(await ask('Redis 默认库编号', value => /^\d+$/.test(value) && Number(value) <= 15, '请输入 0 到 15。', { defaultValue: '0' }));
+    else database = await ask('默认数据库名', value => (engine === 'mysql' ? mysqlDatabasePattern : mongoDatabasePattern).test(value), '请填写数据库名，不是连接 URI。');
     const username = await ask(engine === 'redis' ? 'Redis 用户名（已有默认账号可直接回车）' : '专用数据库账号（请向管理员索取，不使用 root）',
       value => value.length > 0 && value.length <= 128 && !/[\x00-\x1f\x7f]/.test(value) && value.toLowerCase() !== 'root',
       '请填写有效账号；不支持 root。Redis 只读连接可使用 default。', engine === 'redis' ? { defaultValue: 'default' } : undefined);
     const password = await ask('密码（隐藏输入，保留首尾空格）', passwordValid, '密码不能为空、含 NUL/换行或超过 64 KiB。', { secret: true });
-    prompt.write('读取范围默认覆盖当前已配置数据库内账号可见的全部内容，可能包含敏感数据；不是整台服务器，也不会开放写入。需要缩小范围时请选择 2 指定名单。Redis 仍不会自动扫描 key。\n');
-    const readScope = (await ask('读取范围：1 已配置数据库内全部可读 / 2 指定名单', value => ['1', '2'].includes(value),
-      '请输入 1 或 2；全部可读可能让模型读取该库中的敏感数据。', { defaultValue: '1' })) === '1' ? 'database' : 'allowlist';
+    prompt.write('新配置可选择账号有权访问的库。需要只开放默认库时，在配置中设置 databaseScope 为 default。默认读取所选库内账号可见的全部内容，可能包含敏感数据；需要缩小范围时请选择 2 指定名单。Redis 仍不会自动扫描 key。\n');
+    const readScope = (await ask('库内读取范围：1 全部可读 / 2 指定名单', value => ['1', '2'].includes(value),
+      '请输入 1 或 2。', { defaultValue: '1' })) === '1' ? 'database' : 'allowlist';
     const list = (value: string) => [...new Set(value.split(',').map(item => item.trim()).filter(Boolean))];
     let objects: SetupAnswers['objects'], keyPrefixes: string[] | undefined;
     if (readScope === 'allowlist' && engine === 'redis') {

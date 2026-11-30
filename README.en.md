@@ -1,4 +1,4 @@
-# db-mcp 2.0
+# db-mcp 3.0
 
 [中文](README.md) · [Annotated configuration](docs/CONFIGURATION.md) · [SSH tunnels](docs/SSH.md) · [Deployment security](docs/SECURITY.md) · [Controlled writes and recovery](docs/WRITES.md) · [Validation](docs/VALIDATION.md)
 
@@ -8,7 +8,9 @@ All three databases support SSH tunnels. On macOS or Linux, supply a bastion IP,
 
 ## Run with npm
 
-Install Node.js 22 or later and npm. Reuse an existing v2 `config.json`, create one in standard JSON using the [annotated three-engine example](docs/CONFIGURATION.md#三库只读示例), or run `npx --yes @wannanbigpig/db-mcp@2.0.0 --setup` in an interactive terminal to generate a read-only profile. If you use the wizard, copy the path it prints for `config.json` into the MCP entry below.
+GitHub Release v3.0.0 uses configuration v4. Follow the [source setup](#setup) and [migration steps](docs/CONFIGURATION.md#从-v2-或-v3-配置迁移) to use it.
+
+Install Node.js 22 or later and npm. These examples pin the npm release to 2.0.0, which uses a `version: 2` configuration. Use the [2.0.0 three-engine example](https://github.com/wannanbigpig/db-mcp/blob/v2.0.0/docs/CONFIGURATION.md#三库只读示例) or run `npx --yes @wannanbigpig/db-mcp@2.0.0 --setup` in an interactive terminal. Use the local `config.json` path in the MCP entry below.
 
 Merge this `db-mcp` entry into your client configuration and replace the last argument with your absolute configuration path.
 
@@ -23,7 +25,7 @@ Merge this `db-mcp` entry into your client configuration and replace the last ar
 }
 ```
 
-Declare each connection once in `sources`. Set the default database with `database`, which defaults to DB 0 for Redis. Set `tls.mode` per source and use `access: {}` for default read-only access. On macOS and Linux, you can keep MySQL/Redis passwords and the MongoDB connection string in the same private config file. Use `chmod 600 /absolute/path/db-mcp/config.json` for inline credentials. See the [configuration reference](docs/CONFIGURATION.md) for secret references, SSH and database selection.
+Declare each connection once in `sources`. Set the default database with `database`, which defaults to DB 0 for Redis. Set `tls.mode` per source and use `access: {}` for default read-only access. On macOS and Linux, you can keep MySQL/Redis passwords and the MongoDB connection string in the same private config file. Use `chmod 600 /absolute/path/db-mcp/config.json` for inline credentials. See the [configuration reference](https://github.com/wannanbigpig/db-mcp/blob/v2.0.0/docs/CONFIGURATION.md) for secret references, SSH and database selection.
 
 Run the offline config check below. After `CONFIG_VALID`, reload the MCP client, call `list_sources` and try a read against a ready source.
 
@@ -33,7 +35,7 @@ npx --yes @wannanbigpig/db-mcp@2.0.0 --config /absolute/path/db-mcp/config.json 
 
 ## Beginner quick start (recommended)
 
-Run the wizard from source in an interactive macOS or Linux terminal. Install Node.js >= 22 and npm, then download this repository. Prepare the database host, port, database name and account. By default, reads cover everything visible to that account within the configured database, without listing tables, fields or key prefixes first. Prepare an allowlist only if you need narrower scope. Ask your database administrator about connection details if unsure; **never paste passwords into chat**.
+Run the wizard from source in an interactive macOS or Linux terminal. Install Node.js >= 22 and npm, then download this repository. Prepare the database host, port, default database and account. Prepare an allowlist if you need narrower access within each database.
 
 ### 1. Run the read-only setup wizard
 
@@ -46,7 +48,7 @@ npm ci --ignore-scripts
 npm run setup
 ```
 
-The wizard asks for MySQL/Redis/MongoDB, environment and connection details, then read scope after the password. Press Enter for default option `1`: all supported reads within the current fixed database. Choose `2` to enter MySQL/MongoDB tables/collections and fields or Redis literal prefixes. **Database-wide reads can expose sensitive data to the model; choose an allowlist, redacted views or a dedicated reader account when needed.** Redis usernames can default to an existing `default` account; MCP stays read-only and key scanning remains disabled by default.
+The wizard asks for the engine, environment, connection details and default database. It generates a `version: 4` configuration, allowing selection among databases the account can access. Press Enter for option `1` to read what the account can read in the selected database. Choose `2` for a table, collection, field or Redis key prefix allowlist. **Database-wide reads can expose sensitive data to the model.** Redis can use an existing `default` account, with key scanning disabled by default.
 
 The wizard defaults to a `production` profile with identity-verified TLS. Provide an absolute CA path for a private CA and optionally specify MongoDB `authSource`. The wizard's local development option uses plaintext on loopback. For an existing read-only configuration, edit each source's `tls.mode` directly.
 
@@ -66,11 +68,11 @@ In your MCP client, call `list_sources` and choose a source marked `ready`. Try 
 
 ## Security contract
 
-- Administrators configure sources before startup. Tools use `sourceId` to select a connection. Read-only multi-database sources can also accept `database`. Connection settings and credentials live in the configuration.
-- Supply a v2 config explicitly. Database credentials can be stored in a private config or supplied through env/file references.
+- Administrators configure sources before startup. Tools use `sourceId` to select a connection. Multi-database sources can also accept `database`. Connection settings and credentials live in the configuration.
+- Supply the config path explicitly. Database credentials can be stored in a private config or supplied through env/file references.
 - Instance/source/tool/object/field/key policies are intersected on every call, including direct calls to hidden tools.
-- Without a read allowlist, `access.readScope` defaults to `database`. Read access follows native grants for the selected database. Other databases require an explicit multi-database setting.
-- Omitted `instance.tier` and `source.access.tier` independently default to `read_only`, even for write-capable database accounts. Writes require an explicit non-production `read_write` instance and source, journal, write policy and the particular action opt-in; create/update/delete do not grant one another.
+- Without a read allowlist, `access.readScope` defaults to `database`. Read access follows native grants for the selected database. By default, the source can select databases the account can read.
+- Sources are read-only by default. In development or test, configure a journal and use `writes.actions` to enable individual write actions.
 - Set `tls.mode` per source. `verify_identity` verifies the certificate and host identity. Read-only sources can explicitly use `disabled` to connect to a plaintext port. Write-enabled sources can disable TLS only on loopback in development or test.
 - No raw SQL, dynamic connections, runtime privilege elevation or model-supplied scripts. Read-only profiles have no write tools; non-production write profiles still require native least privilege.
 - Requests, queues, deadlines, item counts and bytes are bounded. Truncated results are explicitly incomplete.
@@ -80,16 +82,9 @@ Secret references prevent credentials from entering tool arguments; they **do no
 
 ## Read/write authorization
 
-Application authorization is the first gate; native database least privilege is a second defense. Account grants, client confirmation and `readOnlyHint` do not authorize MCP writes. Tool arguments cannot change the frozen startup policy.
+Omit `writes` for read-only access. Set `writes.actions` to the desired actions from `insert`, `update`, and `delete`. Redis uses the same configuration vocabulary, with `create` and `replace` as its tool arguments for inserts and updates.
 
-| Configuration | MCP capability |
-| --- | --- |
-| Instance/source tiers omitted or both `read_only`, without contradictory write configuration | Scoped reads, metadata and runtime status only; direct write-tool calls are still denied |
-| Explicit `read_write` instance with a valid journal, but omitted/`read_only` source tier | That source remains read-only; it does not inherit instance write capability |
-| Both tiers explicitly `read_write`, non-production, complete policy, update allowed only | Authorized updates only; inserts and deletes remain denied |
-| `writes` on a read-only source, `journal` on a read-only instance, or missing/invalid write prerequisites | Startup rejected; no silent elevation or ignored contradiction |
-
-Writes require all of: an explicit development/test `read_write` instance, a valid independent journal, an explicit `read_write` source, complete object/field/target/condition policy, action opt-in and tool authorization. MySQL/MongoDB use `allowInsert` / `allowUpdate` / `allowDelete`; Redis uses `allowCreate` / `allowReplace` / `allowDelete`. Every flag defaults to `false`. **Complete opt-in does not require enabling all CRUD actions**; there is no universal `full_access`/admin mode. Write profiles require Unix UID/filesystem-permission semantics.
+Configure each connection once. Native grants, any configured read allowlist, write exclusions, and engine safety checks also apply. Source-level `excludeDatabases` blocks reads and writes. `writes.excludeDatabases` blocks writes to entire databases. `writes.excludeTables` names tables or collections by database, and `writes.excludeKeyPrefixes` blocks Redis keys by prefix. [Complete insert-and-update example](examples/config.write.example.json)
 
 ## Setup
 
@@ -150,17 +145,19 @@ In a graphical stdio setup form, enter `node` as the command and add each argume
 
 ## Sources and tools
 
-Put the connection settings in one read-only source and use `database` for its default database. Set `databaseScope` to `visible` to enable more databases. MySQL and MongoDB discover database names visible to the account. MySQL database names can contain hyphens, such as `reporting-archive`. In Redis, add numeric `databases` entries for additional indexes.
+Put the connection settings in one source and use `database` for its default database. By default, sources can discover databases the account can read. Set `databaseScope` to `default` to use just the default database. Redis probes indexes 0–15 using the configured account. An explicit `databases` array still limits additional Redis indexes.
 
-`excludeDatabases` is optional. It accepts database names or Redis indexes, filters discovery and denies direct selection. The default database cannot be excluded. Use `list_databases` to find available options and pass `database` to a read tool with the same `sourceId`. Omit it to use the default. Keep the same database for page and Redis fragment continuations. Database grants and the source's existing table, collection, field and key restrictions apply in every selected database. MongoDB keeps the configured connection string and authentication database. Redis reserves one connection per enabled database and opens alternate connections on demand.
+`excludeDatabases` is optional. It accepts database names or Redis indexes, filters discovery and denies direct selection. The default database must remain allowed. Use `list_databases` to find available options and pass `database` to a read or write tool with the same `sourceId`. Omit it to use the default. Keep the same database for page and Redis fragment continuations. Database grants and existing table, collection, field and key restrictions apply in every selected database.
 
-`access.readScope` accepts `database` or `allowlist`. When omitted without any range properties, it defaults to `database`. Existing `tables` / `columns`, `collections` / `fields` or `keyPrefixes` properties infer `allowlist`; even empty lists must pass allowlist validation rather than silently widening access. Explicit `database` conflicts with nonempty allowlists and is read-only only; write sources require an explicit allowlist policy.
+The current source build requires `version: 4`. [Configuration migration](docs/CONFIGURATION.md#从-v2-或-v3-配置迁移)
+
+`access.readScope` accepts `database` or `allowlist`. When omitted without any range properties, it defaults to `database`. Existing `tables` / `columns`, `collections` / `fields` or `keyPrefixes` properties infer `allowlist`; even empty lists must pass allowlist validation rather than silently widening access. Explicit `database` conflicts with a nonempty read allowlist. Any configured read allowlist also restricts writes.
 
 With `access.readScope: "database"`, queries follow native grants and query/byte budgets in the selected database. MySQL and MongoDB can read visible tables, collections and fields. Redis allows known-key reads, and scanning requires a separate opt-in.
 
 MySQL sources declare the host, database, username, TLS settings, and either `password` or `passwordRef`. The port defaults to 3306. Allowlist profiles also declare `access.tables` and optional `access.columns`. Use reviewed redacted views and a dedicated reader account. Omitted columns in allowlist mode authorize all columns of that table. MySQL `tls.mode: verify_identity` requires a certificate-matching DNS hostname.
 
-Redis read-only sources can omit `username` to use `default`, or name an existing dedicated ACL user. Write sources require a non-default dedicated user and complete write authorization. The default `database` index is `0`. Read-only multi-database sources can select the configured additional indexes. `allowKeyspaceScan` defaults to `false`, including database-wide read profiles. Allowlist profiles use literal `access.keyPrefixes`. Native Redis ACL key patterns do not isolate SCAN responses, and application filtering does not provide database-side tenant metadata isolation.
+Redis read-only sources can omit `username` to use `default`, or name an existing dedicated ACL user. Write sources require a non-default dedicated user and complete write authorization. The default `database` index is `0`. `allowKeyspaceScan` defaults to `false`, including database-wide read profiles. Allowlist profiles use literal `access.keyPrefixes`. Native Redis ACL key patterns do not isolate SCAN responses, and application filtering does not provide database-side tenant metadata isolation.
 
 MongoDB sources require `database` and either `connectionString` or `connectionStringRef`. Allowlist mode requires explicit fields for every authorized collection. A URI must contain nonempty credentials and the matching database path. The connection targets one fixed host and rejects SRV, discovery and automatic failover. Accepted URI options are `authSource`, `replicaSet` and `directConnection=true`. URI settings for TLS, retries and the connection pool are rejected. Authorizing a parent field also authorizes its nested content. Use redacted views for stronger boundaries.
 
@@ -172,6 +169,8 @@ Every source defaults to `required: true`, so an initial connection failure prev
 | `list_databases` | Paginated database choices for an enabled multi-database source |
 | `mysql_list_tables` | Paginated table and view names within the selected database and any configured allowlist |
 | `mysql_select`, `mysql_describe_table` | Reads in the selected database with parameterized equality/NULL filters and permitted sorts, or paginated scoped column metadata |
+| `mysql_list_indexes` | Paginated index metadata with column order, uniqueness, index type, and estimated cardinality |
+| `mysql_explain` | Estimated plan for a structured `mysql_select` query against an authorized base table |
 | `redis_get`, `redis_get_range` | Bounded GETRANGE fragments, base64 encoded; never unbounded GET |
 | `redis_type`, `redis_memory_usage` | Exact scoped key; fixed MEMORY SAMPLES 5 |
 | `redis_keys` | Paginated scan with explicit opt-in and a configured literal prefix in allowlist mode or an empty prefix in database mode |
@@ -180,13 +179,15 @@ Every source defaults to `required: true`, so an initial connection failure prev
 | `mysql_prepare_write`, `mongodb_prepare_write`, `redis_prepare_write` | Explicit non-production write profile only; complete verified primary key / `_id` / exact key, version/value/TTL conditions |
 | `commit_write`, `operation_status` | Execute the bound operation ID once / query durable status; unknown is never replayed; previews are not human approval |
 
-Use `list_sources` to choose a source by its `purpose`, `status`, and `enabledTools`. Each source reports its `readScope` and per-request `maxRows`. The `sourceId` choices in `tools/list` reflect configured access. Sources with `redis_keys` enabled report `scanPrefixes`. Choose a listed prefix in allowlist mode, or omit `prefix` or pass the empty string in database mode.
+Use `list_sources` to choose a source by its `purpose`, `status`, and `enabledTools`. Each source reports its `readScope` and per-request `maxRows`. Writable sources report `writeActions`. The `sourceId` choices in `tools/list` reflect configured access. Sources with `redis_keys` enabled report `scanPrefixes`. Choose a listed prefix in allowlist mode, or omit `prefix` or pass the empty string in database mode.
 
 Example `mysql_select`:
 
 ```json
 { "sourceId": "reports", "table": "v_report_safe", "columns": ["id", "name"], "where": { "id": 1 }, "limit": 10 }
 ```
+
+`mysql_explain` takes the same arguments, with `limit` applied to the analyzed query. It uses `EXPLAIN FORMAT=TRADITIONAL` and returns the access type and estimated rows. Unrestricted column scope also exposes index choices and optimizer notes. With a column allowlist, the plan omits index and partition details, and `mysql_list_indexes` lists only indexes whose key columns are all allowed. Both tools honor `access.allowedTools`. [MySQL EXPLAIN reference](https://dev.mysql.com/doc/refman/8.4/en/explain.html)
 
 Example `mongodb_find`:
 
@@ -196,7 +197,7 @@ Example `mongodb_find`:
 
 Data-reading tools return `rows` and `truncated` in MCP text content. Budget truncation adds `reason`. Multi-row queries without pagination mark results truncated when they reach the row limit. A successful single result from `mongodb_find_one` or an exact Redis read completes the row stream. Byte limits can still truncate the result. Global status and write tools have their own response contracts.
 
-`mysql_list_tables`, `mysql_describe_table`, `mongodb_list_collections`, and `redis_keys` accept optional `limit` and `cursor` arguments. Omit `cursor` on the first request, then pass the returned `nextCursor` to the same tool with the same `sourceId` and table or Redis prefix. Stop when the response has no `nextCursor`. Redis returns `reason: "scan_pages"` and a cursor on reaching the per-request `maxScanPages`, even when that page has no rows.
+`mysql_list_tables`, `mysql_describe_table`, `mysql_list_indexes`, `mongodb_list_collections`, and `redis_keys` accept optional `limit` and `cursor` arguments. Omit `cursor` on the first request, then pass the returned `nextCursor` to the same tool with the same `sourceId`, database, and table or Redis prefix. Stop when the response has no `nextCursor`. Redis returns `reason: "scan_pages"` and a cursor on reaching the per-request `maxScanPages`, even when that page has no rows.
 
 Cursors are valid within the running service process. Each request still enforces authorization and the existing time, count, and byte budgets. MySQL uses stable ordering, MongoDB follows the server's enumeration order, and Redis resumes from a native SCAN position. Concurrent database changes can cause repeated or missing items across pages. Deep MongoDB pages stream past the preceding entries within the request deadline.
 
@@ -214,7 +215,7 @@ Tool errors retain `isError: true` and text JSON with `code`, `message`, and `re
 
 ## Controlled development/test writes
 
-Use a separate instance, account and genuinely isolated database with [config.write.example.json](examples/config.write.example.json) and the [write guide](docs/WRITES.md). Do not label production as test to bypass restrictions, or assume changing two tiers to `read_write` is deployment-ready.
+Use a separate instance, account and genuinely isolated database with [config.write.example.json](examples/config.write.example.json) and the [write guide](docs/WRITES.md). Write operations are available in development and test environments.
 
 Administrators must pre-create the journal directory outside the repository: a real directory owned by the current UID, mode 0700 or stricter, with a trusted path and reliable rename/fsync semantics. Do not use unverified shared/NFS storage; `--check` neither creates nor verifies this directory.
 
@@ -231,7 +232,7 @@ No generic rollback, cross-database transactions, cross-instance deduplication o
 
 Per-source defaults: maxRows 200, maxResponseBytes 65536, maxItemBytes 16384, maxRequestBytes 32768, maxConcurrent 2, maxQueued 20, maxConnections 2, connectTimeoutMs 10000, queueTimeoutMs 2000, queryTimeoutMs 5000, maxScanPages 50.
 
-Instance defaults: maxSources 4, maxConcurrent 4, maxQueued 40, maxConnections 8, maxRequestBytes 65536. Connection accounting reserves MySQL concurrent connections, one Redis connection per source (plus maxConcurrent dedicated write sockets for writers), and MongoDB pool connections plus two monitors per fixed host. MySQL discards each connection after an operation instead of pooling unread/session-contaminated results; measure connection overhead before deployment.
+Instance defaults are maxSources 4, maxConcurrent 4, maxQueued 40 and maxRequestBytes 65536. The default maxConnections is 9. Redis reserves one default connection. Sources that allow multiple databases or writes reserve additional capacity for concurrent request-owned connections. MongoDB reserves its pool plus two monitors per fixed host.
 
 Queue waiting counts toward total deadlines. Cancelled queued jobs never run; actual application cleanup retains capacity. Cancellation is not guaranteed to stop database computation immediately. For reads, MySQL uses read-only transactions, streamed native prepared execution and server MAX_EXECUTION_TIME; MongoDB uses batchSize 1/maxTimeMS/cursor cleanup/no read/write retries; Redis disables offline queuing/reconnect and caps its internal queue. Controlled writes use the separate transactions/atomic operations described above, never DML in a read-only transaction.
 
@@ -244,7 +245,7 @@ The transport closes when stdout backlog reaches 2 MiB. stderr audit is bounded 
 ## Migration from 1.x
 
 1. Provision narrow native read-only accounts. Rotate historical credentials if they entered Git/chat.
-2. Configure v2 sources with dedicated database accounts. Use a private local file for inline credentials, or use env/file references.
+2. Configure sources with dedicated database accounts. Use a private local file for inline credentials, or use env/file references.
 3. Update client launch arguments and mandatory `sourceId`; replace raw SQL with structured selects, MongoDB operator filters with equality, and Redis GET with fragment handling.
 4. Remove dependencies on connect/disconnect, legacy write tools, security-mode switching and unbounded hashes/rankings/aggregation. There are no compatibility aliases. Required development/test writes use a separately deployed controlled profile, not the old dynamic interfaces.
 5. Run configuration checks and isolated TLS/grant/contract tests before administrator deployment. Stop on failure; do not restore unsafe defaults as a rollback.

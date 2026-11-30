@@ -14,7 +14,7 @@ import { MongoReadAdapter, MysqlReadAdapter, RedisReadAdapter } from '../runtime
 function source(engine: 'mysql', readScope: 'database' | 'allowlist'): Extract<SourceConfig, { engine: 'mysql' }>;
 function source(engine: 'mongodb', readScope: 'database' | 'allowlist'): Extract<SourceConfig, { engine: 'mongodb' }>;
 function source(engine: 'mysql' | 'mongodb', readScope: 'database' | 'allowlist'): SourceConfig {
-  const config = parseV2Config({ version: 2, instance: { name: 'adapter-test', transport: 'stdio', environment: 'test' }, sources: [
+  const config = parseV2Config({ version: 4, instance: { name: 'adapter-test', environment: 'test' }, sources: [
     engine === 'mysql' ? { id: 'mysql', engine, host: 'localhost', database: 'test', username: 'reader', passwordRef: 'env:TEST_SECRET', tls: { mode: 'disabled' },
       access: { tables: ['reports'], columns: { reports: ['name'] } } } :
       { id: 'mongodb', engine, database: 'test', connectionStringRef: 'env:TEST_URI', tls: { mode: 'disabled' },
@@ -145,7 +145,7 @@ test('MongoDB collection listing cancellation closes its cursor before requestin
 });
 
 test('Redis read-only default identity uses password-only authentication while named users stay explicit', async () => {
-  const configured = parseV2Config({ version: 2, instance: { name: 'redis-auth', transport: 'stdio', environment: 'test' }, sources: [{
+  const configured = parseV2Config({ version: 4, instance: { name: 'redis-auth', environment: 'test' }, sources: [{
     id: 'redis', engine: 'redis', host: 'localhost', username: 'reader', passwordRef: 'env:TEST_SECRET', tls: { mode: 'disabled' }, access: { keyPrefixes: ['reports:'] },
   }] }).sources[0];
   if (configured.engine !== 'redis') throw new Error();
@@ -180,7 +180,7 @@ test('Redis WRONGTYPE keeps the source ready, while a terminal socket error mark
   });
   server.listen(0, '127.0.0.1');
   await once(server, 'listening');
-  const config = parseV2Config({ version: 2, instance: { name: 'redis-state', transport: 'stdio', environment: 'test' }, sources: [{
+  const config = parseV2Config({ version: 4, instance: { name: 'redis-state', environment: 'test' }, sources: [{
     id: 'cache', engine: 'redis', host: '127.0.0.1', port: (server.address() as { port: number }).port,
     passwordRef: 'env:TEST_SECRET', tls: { mode: 'disabled' }, access: {},
   }] });
@@ -208,7 +208,8 @@ test('Redis WRONGTYPE keeps the source ready, while a terminal socket error mark
     const status = await dispatcher.call('list_sources', {});
     assert.deepEqual(JSON.parse(status.content[0].text).sources, [
       { id: 'cache', engine: 'redis', purpose: '', status: 'unavailable', errorCode: 'SOURCE_UNAVAILABLE',
-        readScope: 'database', maxRows: 200, enabledTools: ['redis_get', 'redis_get_range', 'redis_type', 'redis_memory_usage'] },
+        readScope: 'database', maxRows: 200, databaseScope: 'visible', defaultDatabase: 0,
+        enabledTools: ['list_databases', 'redis_get', 'redis_get_range', 'redis_type', 'redis_memory_usage'] },
     ]);
     const disconnected = await dispatcher.call('redis_type', args);
     assert.equal(JSON.parse(disconnected.content[0].text).error.code, 'SOURCE_UNAVAILABLE');
@@ -262,7 +263,7 @@ test('MongoDB reads preserve BSON values and types through the JSON response bou
 
 test('MongoDB rejects a BSON Date the driver cannot represent and closes the cursor', async () => {
   const configured = source('mongodb', 'database');
-  const config = parseV2Config({ version: 2, instance: { name: 'bson-date', transport: 'stdio', environment: 'test' },
+  const config = parseV2Config({ version: 4, instance: { name: 'bson-date', environment: 'test' },
     sources: [configured] });
   const adapter = new MongoReadAdapter(configured, 'mongodb://reader:fixture-only@localhost:27017/test');
   const binary = Buffer.from(BSON.serialize({ date: new Date(0) }));
@@ -286,7 +287,7 @@ test('MongoDB rejects a BSON Date the driver cannot represent and closes the cur
 
 test('MongoDB item budgets include Extended JSON type wrappers before returning data', async () => {
   const configured = source('mongodb', 'database');
-  const config = parseV2Config({ version: 2, instance: { name: 'bson-budget', transport: 'stdio', environment: 'test' },
+  const config = parseV2Config({ version: 4, instance: { name: 'bson-budget', environment: 'test' },
     sources: [{ ...configured, budgets: { ...configured.budgets, maxItemBytes: 256 } }],
   });
   const adapter = new MongoReadAdapter(configured, 'mongodb://reader:fixture-only@localhost:27017/test');

@@ -17,7 +17,7 @@ export class Operations {
 
   private allowed(sourceId: string, operationId?: string) {
     const source = this.registry.get(sourceId);
-    if (source.config.access.tier !== 'read_write') throw new SafeError('SCOPE_DENIED');
+    if (!source.config.writes) throw new SafeError('SCOPE_DENIED');
     const record = operationId ? this.journal.get(operationId) : undefined;
     if (operationId && (!record || record.sourceId !== sourceId || !sourceAllows(source.config, record.tool))) throw new SafeError('OPERATION_NOT_FOUND');
     return { source, record };

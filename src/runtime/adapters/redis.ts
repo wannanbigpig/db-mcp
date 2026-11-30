@@ -7,20 +7,25 @@ import { SafeError, type ErrorCode } from '../errors.js';
 import { ListProgress, ListRow, type ListPosition } from '../pagination.js';
 import { databaseDenied, databasePage, redisDatabases } from '../database-scope.js';
 import { formatRedisReadKey, maxRedisReadKeyBytes } from '../redis-key.js';
-import type { RedisWritePlan, WriteAdapter, WriteOutcome } from '../write-policy.js';
+import type { RedisWritePlan, WriteAdapter, WriteOutcome, WritePreview } from '../write-policy.js';
 import type { TunnelEndpoint } from '../ssh-tunnel.js';
 import { abortable, check, type EngineSource } from './shared.js';
 
+function isDatabaseSelectionDenied(error: unknown): boolean {
+  return error instanceof ErrorReply && /^(?:NOPERM\b|ERR .*(?:DB index|invalid database|SELECT.*not allowed))/i.test(error.message);
+}
+
 export class RedisReadAdapter implements ReadAdapter {
   private readonly client;
-  private readonly databaseClients = new Map<number, { client: ReturnType<typeof createClient>; ready: Promise<ReturnType<typeof createClient>> }>();
-  private readonly writingClients = new Set<ReturnType<typeof createClient>>();
+  private readonly databases: number[];
+  private readonly dedicatedClients = new Set<ReturnType<typeof createClient>>();
   private closed = false;
   private connectionLost = false;
   private unavailable?: (code: ErrorCode) => void;
   readonly writer?: WriteAdapter;
   constructor(private readonly source: EngineSource<'redis'>, password: string, ca?: Buffer, endpoint?: TunnelEndpoint) {
-    const options: RedisClientOptions = { username: source.access.tier === 'read_only' && source.username === 'default' ? undefined : source.username, password, database: source.database,
+    this.databases = redisDatabases(source);
+    const options: RedisClientOptions = { username: !source.writes && source.username === 'default' ? undefined : source.username, password, database: source.database,
       disableOfflineQueue: true, disableClientInfo: true,
       // AUTH + optional SELECT share the driver's initialization queue; reserve both without widening ACL.
       commandsQueueMaxLength: Math.max(2, source.budgets.maxConcurrent),
@@ -39,43 +44,34 @@ export class RedisReadAdapter implements ReadAdapter {
       this.unavailable?.('SOURCE_UNAVAILABLE');
     };
     this.client.on('error', notifyClosed).on('end', notifyClosed);
-    if (source.access.tier === 'read_write') this.writer = {
+    if (source.writes) this.writer = {
       preview: async (plan, signal) => {
         if (plan.engine !== 'redis') throw new SafeError('SCOPE_DENIED');
+        const database = plan.database ?? source.database;
+        if (database === source.database) return this.previewWrite(this.client, plan, signal);
         check(signal);
-        const type = await this.sharedCommand(() => this.client.type(plan.target));
-        check(signal);
-        if (type !== 'none' && type !== 'string') throw new SafeError('VERSION_CONFLICT');
-        let matches = plan.action === 'create' && type === 'none';
-        if (plan.action !== 'create' && type === 'string') {
-          const length = await this.sharedCommand(() => this.client.strLen(plan.target));
+        const client = this.dedicatedClient();
+        try {
+          await this.sharedCommand(() => client.connect(), client);
           check(signal);
-          if (length > Math.min(4096, source.budgets.maxItemBytes)) throw new SafeError('BUDGET_EXCEEDED');
-          // STRLEN and retrieval can race with another writer. Keep the retrieval itself
-          // bounded too, and compare raw bytes rather than lossy UTF-8 decoding.
-          const value = Buffer.from(await this.sharedCommand(() => this.client.getRange(commandOptions({ returnBuffers: true }),
-            plan.target, 0, Math.min(4096, source.budgets.maxItemBytes))));
-          check(signal);
-          if (value.length > Math.min(4096, source.budgets.maxItemBytes)) throw new SafeError('BUDGET_EXCEEDED');
-          const ttl = await this.sharedCommand(() => this.client.pTTL(plan.target));
-          check(signal);
-          matches = value.equals(Buffer.from(plan.expectedValue)) && (plan.expectedTtl.mode === 'persistent' ? ttl === -1 : ttl >= plan.expectedTtl.minMs && ttl <= plan.expectedTtl.maxMs);
-        }
-        check(signal);
-        return { fingerprint: 'redis-string-cas-v1', condition: matches ? 'match' : type === 'none' ? 'missing' : 'conflict' };
+          await this.selectDatabase(client, database);
+          return await this.previewWrite(client, plan, signal);
+        } finally { await this.closeDedicated(client); }
       },
       write: async (plan, _fingerprint, signal, hooks) => {
         if (plan.engine !== 'redis') throw new SafeError('SCOPE_DENIED');
         if (this.closed) throw new SafeError('SERVER_CLOSED');
         check(signal);
         // Dedicated socket: no other caller's queued command, no reconnect or offline replay.
-        const client = createClient(options); this.writingClients.add(client); client.on('error', () => {});
+        const client = this.dedicatedClient();
         let sent = false;
         const abort = () => { if (client.isOpen) void client.disconnect().catch(() => {}); };
         signal.addEventListener('abort', abort, { once: true });
         try {
           await abortable(client.connect(), signal); check(signal);
-          hooks.sent(); sent = true;
+          const database = plan.database ?? source.database;
+          if (database !== 0 || database !== source.database) await this.selectDatabase(client, database);
+          check(signal); hooks.sent(); sent = true;
           const reply = await abortable(client.sendCommand(redisWriteArguments(plan, Math.min(4096, source.budgets.maxItemBytes))), signal) as string[];
           if (!Array.isArray(reply) || reply.length !== 1) return { state: 'unknown_outcome', code: 'WRITE_OUTCOME_UNKNOWN' };
           if (reply[0] === 'conflict') return { state: 'failed', code: 'VERSION_CONFLICT', directAffected: 0 };
@@ -92,7 +88,7 @@ export class RedisReadAdapter implements ReadAdapter {
           return { state: sent ? 'unknown_outcome' : 'not_started',
             code: sent ? 'WRITE_OUTCOME_UNKNOWN' : error instanceof SafeError ? error.code : 'SOURCE_UNAVAILABLE' };
         }
-        finally { signal.removeEventListener('abort', abort); if (client.isOpen) await client.disconnect().catch(() => {}); this.writingClients.delete(client); }
+        finally { signal.removeEventListener('abort', abort); await this.closeDedicated(client); }
       },
     };
   }
@@ -106,9 +102,9 @@ export class RedisReadAdapter implements ReadAdapter {
   }
   async close(): Promise<void> {
     this.closed = true;
-    const clients = [this.client, ...this.writingClients, ...[...this.databaseClients.values()].map(entry => entry.client)];
+    const clients = [this.client, ...this.dedicatedClients];
     await Promise.all(clients.map(async client => { if (client.isOpen) await client.disconnect().catch(() => {}); }));
-    this.databaseClients.clear();
+    this.dedicatedClients.clear();
   }
 
   private async sharedCommand<T>(command: () => Promise<T>, client = this.client): Promise<T> {
@@ -128,40 +124,83 @@ export class RedisReadAdapter implements ReadAdapter {
     } finally { clearTimeout(deadline); }
   }
 
-  private clientForDatabase(database: number): Promise<ReturnType<typeof createClient>> {
+  private dedicatedClient() {
     if (this.closed) throw new SafeError('SERVER_CLOSED');
-    if (database === this.source.database) return Promise.resolve(this.client);
-    const current = this.databaseClients.get(database);
-    if (current?.client.isOpen) return current.ready;
+    const client = this.client.duplicate({ database: 0 });
+    this.dedicatedClients.add(client);
+    client.on('error', () => {});
+    return client;
+  }
 
-    // SELECT changes the session, so each alternate database owns its socket.
-    // A failure on this socket must not retire the default database.
-    const client = this.client.duplicate({ database });
-    const discard = () => {
-      if (this.databaseClients.get(database)?.client === client) this.databaseClients.delete(database);
-    };
-    client.on('error', () => { if (!client.isOpen) discard(); }).on('end', discard);
-    const ready = this.sharedCommand(() => client.connect(), client).then(() => client, async error => {
-      if (client.isOpen) await client.disconnect().catch(() => {});
-      discard();
-      if (error instanceof ErrorReply && /^(?:NOPERM\b|ERR .*(?:DB index|invalid database|SELECT.*not allowed))/i.test(error.message)) {
-        throw databaseDenied();
-      }
-      throw error;
-    });
-    this.databaseClients.set(database, { client, ready });
-    return ready;
+  private async closeDedicated(client: ReturnType<typeof createClient>): Promise<void> {
+    if (client.isOpen) await client.disconnect().catch(() => {});
+    this.dedicatedClients.delete(client);
+  }
+
+  private async previewWrite(client: ReturnType<typeof createClient>, plan: RedisWritePlan, signal: AbortSignal): Promise<WritePreview> {
+    check(signal);
+    const type = await this.sharedCommand(() => client.type(plan.target), client);
+    check(signal);
+    if (type !== 'none' && type !== 'string') throw new SafeError('VERSION_CONFLICT');
+    let matches = plan.action === 'create' && type === 'none';
+    if (plan.action !== 'create' && type === 'string') {
+      const length = await this.sharedCommand(() => client.strLen(plan.target), client);
+      check(signal);
+      if (length > Math.min(4096, this.source.budgets.maxItemBytes)) throw new SafeError('BUDGET_EXCEEDED');
+      // STRLEN and retrieval can race with another writer. Keep the retrieval itself
+      // bounded too, and compare raw bytes rather than lossy UTF-8 decoding.
+      const value = Buffer.from(await this.sharedCommand(() => client.getRange(commandOptions({ returnBuffers: true }),
+        plan.target, 0, Math.min(4096, this.source.budgets.maxItemBytes)), client));
+      check(signal);
+      if (value.length > Math.min(4096, this.source.budgets.maxItemBytes)) throw new SafeError('BUDGET_EXCEEDED');
+      const ttl = await this.sharedCommand(() => client.pTTL(plan.target), client);
+      check(signal);
+      matches = value.equals(Buffer.from(plan.expectedValue)) && (plan.expectedTtl.mode === 'persistent' ? ttl === -1 : ttl >= plan.expectedTtl.minMs && ttl <= plan.expectedTtl.maxMs);
+    }
+    check(signal);
+    return { fingerprint: 'redis-string-cas-v1', condition: matches ? 'match' : type === 'none' ? 'missing' : 'conflict' };
   }
 
   async *read(plan: ReadPlan, signal: AbortSignal): AsyncIterable<unknown> {
+    check(signal);
+    if (this.closed) throw new SafeError('SERVER_CLOSED');
+    const database = typeof plan.database === 'number' ? plan.database : this.source.database;
+    const listing = plan.tool === 'list_databases';
+    const dedicated = listing ? this.databases.length > 1 : database !== this.source.database;
+    if (!dedicated) {
+      yield* this.readOnClient(plan, signal, this.client);
+      return;
+    }
+
+    // SELECT is session-local. Probe and read through a request-owned connection.
+    const client = this.dedicatedClient();
+    try {
+      await this.sharedCommand(() => client.connect(), client);
+      check(signal);
+      if (!listing) await this.selectDatabase(client, database);
+      yield* this.readOnClient(plan, signal, client);
+    } finally { await this.closeDedicated(client); }
+  }
+
+  private async selectDatabase(client: ReturnType<typeof createClient>, database: number): Promise<void> {
+    try { await this.sharedCommand(() => client.select(database), client); }
+    catch (error) {
+      if (isDatabaseSelectionDenied(error)) throw databaseDenied();
+      throw error;
+    }
+  }
+
+  private async *readOnClient(plan: ReadPlan, signal: AbortSignal, client: ReturnType<typeof createClient>): AsyncIterable<unknown> {
     check(signal);
     if (plan.tool === 'list_databases') {
       const offset = plan.position ?? 0;
       if (typeof offset !== 'number') throw new SafeError('INVALID_ARGUMENT');
       const valid: number[] = [];
-      for (const database of redisDatabases(this.source)) {
-        try { await this.clientForDatabase(database); }
-        catch (error) { if (!(error instanceof SafeError) || error.code !== 'SCOPE_DENIED') throw error; continue; }
+      for (const database of this.databases) {
+        check(signal);
+        try {
+          if (database !== this.source.database) await this.selectDatabase(client, database);
+        } catch (error) { if (!(error instanceof SafeError) || error.code !== 'SCOPE_DENIED') throw error; continue; }
         check(signal);
         valid.push(database);
         if (valid.length >= offset + plan.limit + 1) break;
@@ -169,8 +208,6 @@ export class RedisReadAdapter implements ReadAdapter {
       yield* databasePage(valid, offset, plan.limit);
       return;
     }
-    const client = await this.clientForDatabase(typeof plan.database === 'number' ? plan.database : this.source.database);
-    check(signal);
     const send = <T>(command: () => Promise<T>) => this.sharedCommand(command, client);
     if (plan.tool === 'redis_keys') {
       const prefix = Buffer.from(plan.prefix!);

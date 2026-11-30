@@ -18,12 +18,9 @@ import { catalog, definitions } from '../runtime/tool-catalog.js';
 import { versionOf } from '../runtime/adapters/shared.js';
 
 const configuration = (directory: string, environment = 'test') => ({
-  version: 2, instance: { name: 'writer', transport: 'stdio', environment, tier: 'read_write',
-    journal: { directory } }, sources: [{ id: 'mysql', engine: 'mysql', host: 'localhost', database: 'test',
+  version: 4, instance: { name: 'writer', environment, journal: { directory } }, sources: [{ id: 'mysql', engine: 'mysql', host: 'localhost', database: 'test',
     username: 'writer', passwordRef: 'env:TEST_PASSWORD', tls: { mode: 'disabled' },
-    access: { tier: 'read_write', tables: ['items'], columns: { items: ['tenant', 'id', 'version', 'name'] },
-      writes: { metadataGuard: 'mcp_write_metadata', tables: { items: { keyColumns: ['tenant', 'id'],
-        versionColumn: 'version', writableColumns: ['name'], allowInsert: true, allowUpdate: true } } } } }],
+    access: { tables: ['items'], columns: { items: ['tenant', 'id', 'version', 'name'] } }, writes: { actions: ['insert', 'update'] } }],
 });
 
 test('durable write previews are additive, non-idempotent tools for all three engines', () => {
@@ -31,10 +28,9 @@ test('durable write previews are additive, non-idempotent tools for all three en
   const config = parseV2Config({ ...base, instance: { ...base.instance, budgets: { maxConnections: 16 } }, sources: [
     base.sources[0],
     { id: 'redis', engine: 'redis', host: 'localhost', username: 'writer', passwordRef: 'env:UNUSED_FIXTURE', tls: { mode: 'disabled' },
-      access: { tier: 'read_write', keyPrefixes: ['dev:'], writes: { allowCreate: true } } },
+      access: { keyPrefixes: ['dev:'] }, writes: { actions: ['insert'] } },
     { id: 'mongodb', engine: 'mongodb', database: 'test', connectionStringRef: 'env:UNUSED_FIXTURE', tls: { mode: 'disabled' },
-      access: { tier: 'read_write', collections: ['items'], fields: { items: ['_id', 'version', 'name'] },
-        writes: { collections: { items: { versionColumn: 'version', writableColumns: ['name'], allowUpdate: true } } } } },
+      access: { collections: ['items'], fields: { items: ['_id', 'version', 'name'] } }, writes: { actions: ['update'] } },
   ] });
   const tools = catalog(config.sources);
   for (const engine of ['mysql', 'redis', 'mongodb']) assert.deepEqual(tools.find(tool => tool.name === engine + '_prepare_write')?.annotations,
@@ -53,11 +49,11 @@ test('write profile is non-production, explicit, precise and never grants delete
   const missingJournal = configuration('/tmp/db-mcp-journal-test');
   Reflect.deleteProperty(missingJournal.instance, 'journal'); assert.throws(() => parseV2Config(missingJournal));
   const unsafeName = configuration('/tmp/db-mcp-journal-test');
-  unsafeName.sources[0].access.writes.tables.items.versionColumn = 'constructor'; assert.throws(() => parseV2Config(unsafeName));
+  Object.assign(unsafeName.sources[0].writes, { versionColumn: 'constructor' }); assert.throws(() => parseV2Config(unsafeName));
   const source = config.sources[0];
   const args = { sourceId: 'mysql', table: 'items', action: 'update', key: { tenant: 1, id: 2 }, expectedVersion: 0, values: { name: 'next' } };
   assert.equal(authorizeWrite(source, 'mysql_prepare_write', args).action, 'update');
-  for (const change of [{ key: { id: 2 } }, { key: { tenant: null, id: 2 } }, { action: 'delete', values: undefined },
+  for (const change of [{ key: { tenant: null, id: 2 } }, { action: 'delete', values: undefined },
     { values: { version: 9 } }, { table: 'hidden' }, { values: { name: 'next', id: 3 } }]) {
     assert.throws(() => authorizeWrite(source, 'mysql_prepare_write', { ...args, ...change }));
   }
@@ -67,7 +63,7 @@ test('write-enabled sources still require TLS for non-loopback targets', () => {
   const input = configuration('/tmp/db-mcp-remote-writer-test');
   const mysql = { ...input.sources[0], host: 'remote.example' };
   const redis = { id: 'redis', engine: 'redis', host: 'remote.example', username: 'writer', passwordRef: 'env:TEST_PASSWORD',
-    tls: { mode: 'disabled' }, access: { tier: 'read_write', keyPrefixes: ['dev:'], writes: { allowCreate: true } } };
+    tls: { mode: 'disabled' }, access: { keyPrefixes: ['dev:'] }, writes: { actions: ['insert'] } };
   for (const source of [mysql, redis]) {
     assert.throws(() => parseV2Config({ ...input, sources: [source] }), {
       diagnostics: [{ path: '$.sources[0].tls.mode', reason: 'TLS_REQUIRED' }],
@@ -75,8 +71,7 @@ test('write-enabled sources still require TLS for non-loopback targets', () => {
   }
   const config = parseV2Config({ ...input, sources: [{
     id: 'mongodb', engine: 'mongodb', database: 'test', connectionStringRef: 'env:TEST_URI', tls: { mode: 'disabled' },
-    access: { tier: 'read_write', collections: ['items'], fields: { items: ['_id', 'version', 'name'] },
-      writes: { collections: { items: { versionColumn: 'version', writableColumns: ['name'], allowUpdate: true } } } },
+    access: { collections: ['items'], fields: { items: ['_id', 'version', 'name'] } }, writes: { actions: ['update'] },
   }] });
   const source = config.sources[0];
   assert.equal(source.engine, 'mongodb');
@@ -85,8 +80,7 @@ test('write-enabled sources still require TLS for non-loopback targets', () => {
 
 test('the maximum safe integer version is valid for compare-and-delete', () => {
   const input = configuration('/tmp/db-mcp-max-version-test');
-  const table = input.sources[0].access.writes.tables.items;
-  Object.assign(table, { allowDelete: true });
+  input.sources[0].writes.actions.push('delete');
   const source = parseV2Config(input).sources[0];
   const tool = definitions.find(definition => definition.name === 'mysql_prepare_write')!;
   const request = { sourceId: 'mysql', table: 'items', action: 'delete', key: { tenant: 1, id: 2 }, expectedVersion: Number.MAX_SAFE_INTEGER };
@@ -99,32 +93,28 @@ test('the maximum safe integer version is valid for compare-and-delete', () => {
   assert.throws(() => versionOf('9007199254740992'), { code: 'SCHEMA_UNSAFE' });
 });
 
-test('incomplete write opt-in and contradictory read-only configuration fail closed', () => {
+test('writes require a journal and exactly one explicit action list', () => {
   for (const change of [
-    (input: ReturnType<typeof configuration>) => Reflect.deleteProperty(input.instance, 'tier'),
-    (input: ReturnType<typeof configuration>) => Reflect.deleteProperty(input.sources[0].access, 'tier'),
     (input: ReturnType<typeof configuration>) => Reflect.deleteProperty(input.instance, 'journal'),
-    (input: ReturnType<typeof configuration>) => Reflect.deleteProperty(input.sources[0].access, 'writes'),
-    (input: ReturnType<typeof configuration>) => { input.instance.tier = 'read_only'; },
-    (input: ReturnType<typeof configuration>) => { input.sources[0].access.tier = 'read_only'; },
-    (input: ReturnType<typeof configuration>) => { input.instance.tier = 'read_only'; Reflect.deleteProperty(input.instance, 'journal'); },
-    (input: ReturnType<typeof configuration>) => { Reflect.deleteProperty(input.instance, 'tier'); Reflect.deleteProperty(input.instance, 'journal'); },
+    (input: ReturnType<typeof configuration>) => Reflect.deleteProperty(input.sources[0], 'writes'),
+    (input: ReturnType<typeof configuration>) => { input.sources[0].writes.actions = []; },
+    (input: ReturnType<typeof configuration>) => { input.sources[0].writes.actions.push('update'); },
+    (input: ReturnType<typeof configuration>) => Object.assign(input.sources[0].access, { tier: 'read_write' }),
   ]) {
     const input = configuration('/tmp/db-mcp-explicit-write-test'); change(input);
     assert.throws(() => parseV2Config(input), { code: 'INVALID_CONFIG' });
   }
 });
 
-for (const explicit of [true, false]) test('read-write instance cannot write through a ' +
-  (explicit ? 'read-only' : 'default read-only') + ' source even when the adapter can write', async () => {
+test('a writable instance denies writes through another source that omits writes', async () => {
   const dir = await mkdtemp(path.join(tmpdir(), 'db-mcp-app-read-only-'));
-  const input = configuration(dir); Reflect.deleteProperty(input.sources[0].access, 'writes');
-  if (explicit) input.sources[0].access.tier = 'read_only';
-  else Reflect.deleteProperty(input.sources[0].access, 'tier');
+  const input = configuration(dir);
+  input.sources.push({ ...input.sources[0], id: 'writer-other' });
+  Reflect.deleteProperty(input.sources[0], 'writes');
   let registry: SourceRegistry | undefined, operations: Operations | undefined;
   let previews = 0, writes = 0, reads = 0;
   try {
-    const config = parseV2Config(input); assert.equal(config.instance.tier, 'read_write'); assert.equal(config.sources[0].access.tier, 'read_only');
+    const config = parseV2Config(input); assert.ok(config.instance.journal); assert.equal(config.sources[0].writes, undefined);
     registry = new SourceRegistry(config, async () => ({ connect: async () => {}, close: async () => {},
       read: async function* () { reads++; yield { id: 2, name: 'visible' }; },
       writer: { preview: async () => { previews++; return { fingerprint: 'fixed', condition: 'match' }; },
@@ -142,10 +132,10 @@ for (const explicit of [true, false]) test('read-write instance cannot write thr
     await assert.rejects(operations.prepare('mysql_prepare_write', args, signal), { code: 'SCOPE_DENIED' });
     assert.throws(() => operations!.commit('mysql', record.operationId, signal), { code: 'SCOPE_DENIED' });
     assert.throws(() => operations!.status('mysql', record.operationId), { code: 'SCOPE_DENIED' });
-    const names = dispatcher.tools().map(tool => tool.name);
+    const advertised = dispatcher.tools().find(tool => tool.name === 'mysql_prepare_write');
+    assert.deepEqual((advertised?.inputSchema.properties?.sourceId as { enum: string[] }).enum, ['writer-other']);
     for (const [name, params] of [['mysql_prepare_write', args], ['commit_write', { sourceId: 'mysql', operationId: record.operationId }],
       ['operation_status', { sourceId: 'mysql', operationId: record.operationId }]] as const) {
-      assert.equal(names.includes(name), false);
       const denied = await dispatcher.call(name, params); assert.equal(denied.isError, true);
       assert.equal(JSON.parse(denied.content[0].text).error.code, 'SCOPE_DENIED');
     }
@@ -163,15 +153,12 @@ test('each engine independently opts into one write action without granting the 
     const actions = engine === 'redis' ? ['create','replace','delete'] as const : ['insert','update','delete'] as const;
     for (const enabled of actions) {
       const common = configuration('/tmp/db-mcp-action-test');
-      const objectPolicy = { versionColumn: 'version', writableColumns: ['name'],
-        [enabled === 'insert' ? 'allowInsert' : enabled === 'update' ? 'allowUpdate' : 'allowDelete']: true };
-      const source = engine === 'mysql' ? { ...common.sources[0], access: { ...common.sources[0].access,
-        writes: { metadataGuard: 'mcp_write_metadata', tables: { items: { ...objectPolicy, keyColumns: ['tenant','id'] } } } } } :
-        engine === 'mongodb' ? { id: 'mongo', engine, database: 'test', connectionStringRef: 'env:TEST_MONGO_URI', tls: { mode: 'disabled' },
-          access: { tier: 'read_write', collections: ['items'], fields: { items: ['_id','version','name'] }, writes: { collections: { items: objectPolicy } } } } :
-          { id: 'cache', engine, host: 'localhost', username: 'writer', passwordRef: 'env:TEST_PASSWORD', tls: { mode: 'disabled' },
-            access: { tier: 'read_write', keyPrefixes: ['dev:'],
-              writes: { [enabled === 'create' ? 'allowCreate' : enabled === 'replace' ? 'allowReplace' : 'allowDelete']: true } } };
+      const writes = { actions: [enabled === 'create' ? 'insert' : enabled === 'replace' ? 'update' : enabled] };
+      const source = engine === 'mysql' ? { ...common.sources[0], writes } :
+        engine === 'mongodb' ? { id: 'mongo', engine, database: 'test', connectionStringRef: 'env:TEST_MONGO_URI',
+          tls: { mode: 'disabled' }, writes } :
+          { id: 'cache', engine, host: 'localhost', username: 'writer', passwordRef: 'env:TEST_PASSWORD',
+            tls: { mode: 'disabled' }, writes };
       const parsed = parseV2Config({ ...common, sources: [source] }).sources[0];
       const tool = engine + '_prepare_write';
       for (const action of actions) {
@@ -189,9 +176,9 @@ test('each engine independently opts into one write action without granting the 
 });
 
 test('Redis preview never uses unbounded GET after a racy STRLEN observation', async () => {
-  const source = parseV2Config({ version: 2, instance: { name: 'writer', transport: 'stdio', environment: 'test', tier: 'read_write', journal: { directory: '/tmp/db-mcp-test' } }, sources: [
+  const source = parseV2Config({ version: 4, instance: { name: 'writer', environment: 'test', journal: { directory: '/tmp/db-mcp-test' } }, sources: [
     { id: 'cache', engine: 'redis', host: 'localhost', username: 'writer', passwordRef: 'env:TEST_PASSWORD', tls: { mode: 'disabled' },
-      access: { tier: 'read_write', keyPrefixes: ['dev:'], writes: { allowReplace: true } } },
+      access: { keyPrefixes: ['dev:'] }, writes: { actions: ['update'] } },
   ] }).sources[0];
   assert.equal(source.engine, 'redis'); if (source.engine !== 'redis') return;
   const adapter = new RedisReadAdapter(source, 'disposable-not-connected');

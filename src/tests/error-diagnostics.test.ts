@@ -7,7 +7,7 @@ import { clientErrorDetails, SafeError } from '../runtime/errors.js';
 import { SourceRegistry, type ReadAdapter } from '../runtime/sources.js';
 
 async function fixture(read: ReadAdapter['read'], budgets: Record<string, number> = {}) {
-  const config = parseV2Config({ version: 2, instance: { name: 'diagnostics', transport: 'stdio', environment: 'test' }, sources: [{
+  const config = parseV2Config({ version: 4, instance: { name: 'diagnostics', environment: 'test' }, sources: [{
     id: 'mysql', engine: 'mysql', host: 'localhost', database: 'reports', username: 'reader', passwordRef: 'env:FIXTURE_PASSWORD',
     tls: { mode: 'disabled' }, access: {}, budgets,
   }] });

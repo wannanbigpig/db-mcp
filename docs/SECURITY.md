@@ -33,24 +33,24 @@
 
 ## 应用权限先于数据库权限
 
-实例 `instance.tier` 和每个 source `access.tier` 分别缺省为 `read_only`，并在启动解析后冻结。数据库账号拥有 INSERT/UPDATE/DELETE、SET/DEL 或 MongoDB 写角色，**不会自动给 MCP 开启写权限**。只读 source 不构造 writer，不列出写工具；直接伪造写工具调用也由 Dispatcher/Operations/写策略校验在 DML 之前拒绝，不等待数据库报权限错误。客户端工具参数、旧 `DB_MCP_SECURITY_MODE=full_access` 或查询结果不能更改模式。
-
-应用写授权是必要条件的交集：非生产实例显式 `read_write` + 有效 journal + 该 source 显式 `read_write` + 完整对象/字段/定位/版本或值条件策略 + 对应动作显式允许 + engine 工具允许范围。少一层都不获得写能力；`read_write` 不代表任意 SQL、DDL、管理或全部操作。新增、更新、删除默认各自关闭，按需开启，不为“全部权限”同时打开不需要的删除能力。
+每个数据源默认只读。配置中的 `writes.actions` 决定源开放的写动作，启动后冻结。直接调用未开放的动作或指向黑名单目标会在数据库操作前被拒绝。数据库账号的原生授权仍独立生效。启用写入要求开发或测试环境、有效 journal 以及引擎的定位和并发条件。
 
 ### 默认读取范围
 
-只读 source 未设置对象、字段或 key 前缀范围时，`access.readScope` 默认为 `database`，允许读取所选库中账号可见的数据。默认只开放配置中的数据库。显式开启 `databaseScope: "visible"` 后，可选择账号可见且未被排除的 MySQL/MongoDB 库，或已配置的 Redis 逻辑库编号。读取仍受原生授权和响应、时间、并发预算限制。视图和函数可能间接访问其他数据库，需由管理员审查。
+没有表、字段或 key 前缀名单时，`access.readScope` 默认是 `database`。单个连接默认开放账号可读且未被排除的库。设置 `databaseScope: "default"` 可只开放配置的默认库。视图和函数可能间接访问其他数据库，需由管理员审查。
 
-旧配置已有 `tables`/`columns`、`collections`/`fields` 或 `keyPrefixes` 时，省略 `readScope` 仍推导为 `allowlist`，不自动扩大范围；显式空名单依然失败。`database` 与非空限制名单冲突时拒绝启动。需要最小披露时设置 `readScope:"allowlist"` 和具体范围；MySQL 未配置该表的 columns 时允许其全部列，MongoDB 则要求逐集合声明 fields。`read_write` source 必须使用明确白名单，不能沿用全库读取模式。
+有 `tables` / `columns`、`collections` / `fields` 或 `keyPrefixes` 时，省略 `readScope` 会推导为 `allowlist`。空名单或读取模式冲突会拒绝启动。MySQL 未为指定表配置列名单时允许读取该表的全部列，MongoDB 要求为每个集合声明字段。
 
-`allowKeyspaceScan` 默认关闭。显式开启后，database 范围的 `redis_keys` 使用空 prefix，有界扫描所选库。MySQL `mysql_list_tables` 和 MongoDB `mongodb_list_collections` 列出所选库中的表或集合，名单模式进一步限制结果。
+`allowKeyspaceScan` 默认关闭。启用后，`redis_keys` 可在所选库按读取范围执行有界扫描。MySQL 和 MongoDB 的列表工具会应用配置的读取名单。
 
 | 配置情况 | 应用行为 |
 | --- | --- |
-| 实例/source 都省略 tier，或都为 read_only | 仅授权范围内读取/元数据/状态；写工具无入口，强行调用仍拒绝 |
-| 实例 read_write，但 source 省略 tier/为 read_only 且不带写策略 | 该 source 仍只读，不继承实例的写能力 |
-| 两层显式 read_write、完整写策略，只开启更新 | 只允许授权更新；新增/删除仍拒绝 |
-| 只读/缺省 source 带 writes，或只读/缺省 instance 带 journal，source 权限高于实例，或写前置配置缺失 | 拒绝启动，不静默升级或忽略矛盾配置 |
+| 数据源省略 `writes` | 该源只读，即使账号有写权限 |
+| `writes.actions: ["update"]` | 开放受控更新 |
+| `writes.actions: ["insert", "update"]` | 开放受控新增和更新 |
+| 源级 `excludeDatabases` 命中 | 库从发现结果隐藏，直接读写也被拒绝 |
+| `writes.excludeDatabases`、`writes.excludeTables` 或 `writes.excludeKeyPrefixes` 命中 | 拒绝该目标的所有写动作 |
+| 生产实例启用写入，或写入源缺少 journal | 拒绝启动 |
 
 `allowedTools` 是 engine 工具/写流程的收窄，不是提权开关。允许 `*_prepare_write` 时，对其登记操作可调用 commit/status；不能用它表达“允许准备但永远禁止提交”。全局 commit/status 不作为 source 白名单项；记录绑定的 source 与 prepare 工具在操作时重新授权。
 
@@ -58,7 +58,7 @@
 
 ## 原生只读权限（第二道防线）
 
-运行时的固定结构化工具和 read_only 声明**不是原生账号权限证明**。启动只进行连接和非破坏性 ping/SELECT 1，不自动赋权，不自动执行写探测。管理员必须维护下列验证证据，并在权限/视图/函数定义变化后重新检查。
+原生账号权限由数据库独立管理和验证。启动只进行连接和非破坏性 ping/SELECT 1，不自动赋权，不自动执行写探测。管理员必须维护下列验证证据，并在权限/视图/函数定义变化后重新检查。
 
 ### MySQL
 
@@ -79,7 +79,7 @@ MySQL JSON 列保留为数据库返回的 JSON 文本字符串，避免高精度
 
 ### Redis
 
-推荐专用 ACL user，不授 `+@all` 再减危险命令。为兼容旧密码认证，只读 source 可省略 username（默认为 `default`，发送旧式密码认证）；这不证明原生账号只读，更不授予 MCP 写能力。`read_write` 拒绝 `default`，仍要求专用身份。固定读取命令允许表：
+推荐专用 ACL user，不授 `+@all` 再减危险命令。为兼容旧密码认证，只读 source 可省略 username（默认为 `default`，发送旧式密码认证）；这不证明原生账号只读，更不授予 MCP 写能力。启用写入时须使用非 `default` 的专用 ACL 用户。固定读取命令允许表：
 
 ```text
 user mcp_reader on #<strong-password-sha256> ~reports:* -@all +ping +getrange +type +memory|usage

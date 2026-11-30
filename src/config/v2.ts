@@ -5,7 +5,7 @@ import { isIP } from 'node:net';
 import { z } from 'zod';
 import { SafeError } from '../runtime/errors.js';
 import { definitions } from '../runtime/tool-catalog.js';
-import { databaseExcluded, databaseKey, mongoDatabasePattern, mysqlDatabasePattern, redisDatabases } from '../runtime/database-scope.js';
+import { databaseExcluded, databaseKey, maxRedisDatabaseIndex, mongoDatabasePattern, mysqlDatabasePattern, redisDatabases } from '../runtime/database-scope.js';
 
 const identifier = z.string().regex(/^[A-Za-z0-9_$]+$/).max(128)
   .refine(value => !['__proto__', 'constructor', 'prototype'].includes(value));
@@ -49,8 +49,6 @@ const budgets = z.object({
   queryTimeoutMs: integer(30000, 5000), maxScanPages: integer(1000, 50),
 }).strict().prefault({});
 const tools = z.array(z.string().max(64)).max(32).optional();
-// Account grants never opt the application into writes. Each level must opt in explicitly.
-const tier = z.enum(['read_only', 'read_write']).default('read_only');
 // Scope inference runs before parsing so the input schema remains useful to editors.
 function readAccess<T extends z.ZodRawShape>(shape: T) {
   return z.object({ ...shape, readScope: z.enum(['database', 'allowlist']).default('database') }).strict();
@@ -68,10 +66,11 @@ function normalizeReadScopes(input: unknown): unknown {
       rangeFields.some(field => Object.hasOwn(access, field)) ? 'allowlist' : 'database' : access.readScope } };
   }) };
 }
-const writeObject = z.object({
-  versionColumn: identifier, writableColumns: z.array(identifier).min(1).max(32),
-  allowInsert: z.boolean().default(false), allowUpdate: z.boolean().default(false), allowDelete: z.boolean().default(false),
-}).strict();
+const writeActions = z.array(z.enum(['insert', 'update', 'delete'])).min(1).max(3)
+  .refine(actions => new Set(actions).size === actions.length);
+const versionedWrites = { actions: writeActions, versionColumn: identifier.default('version') };
+const keyPrefix = z.string().min(1).max(128)
+  .refine(v => !/[\x00-\x1f*?\[\]\\]/.test(v) && Buffer.from(v).toString('utf8') === v);
 const journal = z.object({ directory: absolutePath, maxOperations: integer(10000, 1000),
   retentionDays: integer(90, 7), previewTtlMs: integer(300000, 60000, 1000), maxPrepared: integer(100, 20) }).strict();
 const base = {
@@ -79,42 +78,46 @@ const base = {
   required: z.boolean().default(true), purpose: z.string().max(200).default(''),
   tls, budgets, ssh: ssh.optional(), databaseScope: z.enum(['default', 'visible']).optional(),
 };
-const redisDatabase = z.number().int().min(0).max(15);
+const redisDatabase = z.number().int().min(0).max(maxRedisDatabaseIndex);
 const mongoDatabase = z.string().regex(mongoDatabasePattern);
+const mysqlDatabase = z.string().regex(mysqlDatabasePattern);
+const mongoCollection = z.string().regex(/^[A-Za-z0-9_.-]+$/).max(128);
 const mysql = z.object({
   ...base, engine: z.literal('mysql'), host: z.string().min(1).max(253), port: integer(65535, 3306),
   database: z.string().regex(mysqlDatabasePattern), username: z.string().min(1).max(128).refine(v => v.toLowerCase() !== 'root'), ...databasePassword,
   excludeDatabases: z.array(z.string().regex(mysqlDatabasePattern)).max(128).optional(),
-  access: readAccess({ tier, tables: z.array(identifier).max(128).default([]),
+  writes: z.object({ ...versionedWrites, metadataGuard: identifier.default('mcp_write_metadata'),
+    excludeDatabases: z.array(mysqlDatabase).max(128).optional(),
+    excludeTables: z.record(mysqlDatabase, z.array(identifier).max(128)).optional() }).strict().optional(),
+  access: readAccess({ tables: z.array(identifier).max(128).default([]),
     columns: z.record(z.string(), z.array(identifier).min(1).max(128)).default({}),
-    rawSql: z.literal(false).default(false), allowedTools: tools,
-    writes: z.object({ metadataGuard: identifier, tables: z.record(z.string(), writeObject.extend({ keyColumns: z.array(identifier).min(1).max(8) })) }).strict().optional() }),
+    rawSql: z.literal(false).default(false), allowedTools: tools }).prefault({}),
 }).strict();
 const redis = z.object({
   ...base, engine: z.literal('redis'), host: z.string().min(1).max(253), port: integer(65535, 6379),
   username: z.string().min(1).max(128).default('default'), ...databasePassword,
   database: redisDatabase.default(0), databases: z.array(redisDatabase).max(16).optional(),
   excludeDatabases: z.array(redisDatabase).max(16).optional(),
-  access: readAccess({ tier, keyPrefixes: z.array(z.string().min(1).max(128)
-    .refine(v => !/[\x00-\x1f*?\[\]\\]/.test(v) && Buffer.from(v).toString('utf8') === v)).max(16).default([]),
-    allowKeyspaceScan: z.boolean().default(false), allowedTools: tools,
-    writes: z.object({ allowCreate: z.boolean().default(false), allowReplace: z.boolean().default(false),
-      allowDelete: z.boolean().default(false), maxTtlSeconds: integer(604800, 86400) }).strict().optional() }),
+  writes: z.object({ actions: writeActions, excludeDatabases: z.array(redisDatabase).max(16).optional(),
+    excludeKeyPrefixes: z.array(keyPrefix).max(128).optional(), maxTtlSeconds: integer(604800, 86400) }).strict().optional(),
+  access: readAccess({ keyPrefixes: z.array(keyPrefix).max(16).default([]),
+    allowKeyspaceScan: z.boolean().default(false), allowedTools: tools }).prefault({}),
 }).strict();
 const mongodb = z.object({
   ...base, engine: z.literal('mongodb'), database: mongoDatabase,
   excludeDatabases: z.array(mongoDatabase).max(128).optional(),
   connectionString: inlineSecret.optional(), connectionStringRef: secretRef.optional(), requireIndexedReads: z.boolean().default(false),
-  access: readAccess({ tier, collections: z.array(z.string().regex(/^[A-Za-z0-9_.-]+$/).max(128)).max(128).default([]),
-    fields: z.record(z.string(), z.array(field).min(1).max(128)).default({}), allowedTools: tools,
-    writes: z.object({ collections: z.record(z.string(), writeObject) }).strict().optional() }),
+  writes: z.object({ ...versionedWrites, excludeDatabases: z.array(mongoDatabase).max(128).optional(),
+    excludeTables: z.record(mongoDatabase, z.array(mongoCollection).max(128)).optional() }).strict().optional(),
+  access: readAccess({ collections: z.array(mongoCollection).max(128).default([]),
+    fields: z.record(z.string(), z.array(field).min(1).max(128)).default({}), allowedTools: tools }).prefault({}),
 }).strict();
 const schema = z.object({
-  $schema: z.string().max(4096).optional(), version: z.literal(2),
-  instance: z.object({ name: z.string().min(1).max(64), transport: z.literal('stdio'),
-    environment: z.enum(['production', 'development', 'test']), tier, journal: journal.optional(),
+  $schema: z.string().max(4096).optional(), version: z.literal(4),
+  instance: z.object({ name: z.string().min(1).max(64),
+    environment: z.enum(['production', 'development', 'test']), journal: journal.optional(),
     budgets: z.object({ maxSources: integer(16, 4), maxConcurrent: integer(32, 4),
-      maxQueued: integer(200, 40), maxConnections: integer(32, 8),
+      maxQueued: integer(200, 40), maxConnections: integer(32, 9),
       maxRequestBytes: integer(1024 * 1024, 65536, 1024) }).strict().prefault({}),
   }).strict(),
   sources: z.array(z.discriminatedUnion('engine', [mysql, redis, mongodb])).min(1).max(16),
@@ -127,9 +130,9 @@ export type PinnedSshConfig = z.infer<typeof pinnedSsh>;
 export type ReadBudgets = SourceConfig['budgets'];
 
 export function sourceConnectionLimit(source: SourceConfig): number {
-  return source.engine === 'redis' ?
-    redisDatabases(source).length + (source.access.tier === 'read_write' ? source.budgets.maxConcurrent : 0) :
-    source.budgets.maxConnections + (source.engine === 'mongodb' ? 2 : 0);
+  if (source.engine !== 'redis') return source.budgets.maxConnections + (source.engine === 'mongodb' ? 2 : 0);
+  return source.writes || redisDatabases(source).length > 1
+    ? 1 + Math.min(source.budgets.maxConcurrent, source.budgets.maxConnections) : 1;
 }
 
 function freeze<T>(value: T): T {
@@ -145,14 +148,14 @@ export class ConfigValidationError extends SafeError {
   constructor(public readonly diagnostics: readonly ConfigDiagnostic[]) { super('INVALID_CONFIG'); }
 }
 // Never expose arbitrary object keys, Zod messages, input values, or filesystem errors.
-const diagnosticFields = new Set(['$schema', 'version', 'instance', 'name', 'transport', 'environment', 'tier', 'journal',
+const diagnosticFields = new Set(['$schema', 'version', 'instance', 'name', 'transport', 'environment', 'journal',
   'directory', 'maxOperations', 'retentionDays', 'previewTtlMs', 'maxPrepared', 'budgets', 'maxSources', 'maxConcurrent',
   'maxQueued', 'maxConnections', 'maxRows', 'maxResponseBytes', 'maxItemBytes', 'maxRequestBytes', 'connectTimeoutMs',
   'queueTimeoutMs', 'queryTimeoutMs', 'maxScanPages', 'sources', 'id', 'engine', 'required', 'purpose', 'tls', 'mode', 'caFile',
   'ssh', 'host', 'port', 'username', 'hostKeySha256', 'auth', 'method', 'password', 'passwordRef', 'privateKeyRef', 'passphraseRef',
   'database', 'databaseScope', 'databases', 'excludeDatabases', 'connectionString', 'connectionStringRef', 'requireIndexedReads', 'access', 'readScope', 'tables', 'columns', 'collections', 'fields',
   'keyPrefixes', 'allowKeyspaceScan', 'rawSql', 'allowedTools', 'writes', 'metadataGuard', 'versionColumn', 'writableColumns',
-  'keyColumns', 'allowInsert', 'allowUpdate', 'allowDelete', 'allowCreate', 'allowReplace', 'maxTtlSeconds']);
+  'actions', 'excludeTables', 'excludeKeyPrefixes', 'maxTtlSeconds']);
 function diagnosticPath(parts: PropertyKey[]): string {
   return '$' + parts.map(part => typeof part === 'number' ? '[' + part + ']' : '.' +
     (typeof part === 'string' && diagnosticFields.has(part) ? part : '*')).join('');
@@ -163,7 +166,7 @@ export function configJsonSchema() {
   return { ...z.toJSONSchema(schema, { io: 'input', override: ({ zodSchema, jsonSchema }) => {
     if (zodSchema === mysql || zodSchema === redis) jsonSchema.oneOf = [{ required: ['password'] }, { required: ['passwordRef'] }];
     if (zodSchema === mongodb) jsonSchema.oneOf = [{ required: ['connectionString'] }, { required: ['connectionStringRef'] }];
-  } }), title: 'db-mcp v2 configuration',
+  } }), title: 'db-mcp v4 configuration',
     description: 'Editor assistance only. Run db-mcp --check for runtime cross-field policies and credential validation. '
       + 'Omitted readScope is inferred from explicit range fields at runtime; no ranges means database scope.' };
 }
@@ -179,10 +182,10 @@ export function parseV2Config(input: unknown): V2Config {
     })));
     invalid('$', 'INVALID_VALUE');
   }
-  if (config.instance.tier === 'read_write') {
+  if (config.sources.some(source => source.writes)) {
     if (config.instance.environment === 'production') invalid('$.instance.environment', 'PRODUCTION_WRITE_DISABLED');
     if (!config.instance.journal) invalid('$.instance.journal', 'JOURNAL_REQUIRED');
-    if (!process.getuid) invalid('$.instance.tier', 'UNSUPPORTED_PLATFORM');
+    if (!process.getuid) invalid('$.instance.journal', 'UNSUPPORTED_PLATFORM');
   } else if (config.instance.journal) invalid('$.instance.journal', 'READ_ONLY_JOURNAL');
   const global = config.instance.budgets;
   if (config.sources.length > global.maxSources) invalid('$.sources', 'SOURCE_BUDGET_EXCEEDED');
@@ -193,7 +196,7 @@ export function parseV2Config(input: unknown): V2Config {
   }
   for (const [index, source] of config.sources.entries()) {
     const location = '$.sources[' + index + ']';
-    if (source.databaseScope === 'visible' && source.access.tier !== 'read_only') invalid(location + '.databaseScope', 'DATABASE_SCOPE_READ_ONLY');
+    source.databaseScope ??= 'visible';
     if (databaseExcluded(source, source.database)) invalid(location + '.excludeDatabases', 'DEFAULT_DATABASE_EXCLUDED');
     if (source.excludeDatabases && new Set(source.excludeDatabases.map(databaseKey)).size !== source.excludeDatabases.length) {
       invalid(location + '.excludeDatabases', 'DUPLICATE_DATABASE');
@@ -219,41 +222,24 @@ export function parseV2Config(input: unknown): V2Config {
       if (tool.engine !== source.engine) invalid(field, 'TOOL_ENGINE_MISMATCH');
     }
     if (source.access.readScope === 'database') {
-      if (source.access.tier !== 'read_only' || (source.engine === 'mysql' ? source.access.tables.length || Object.keys(source.access.columns).length :
+      if ((source.engine === 'mysql' ? source.access.tables.length || Object.keys(source.access.columns).length :
         source.engine === 'mongodb' ? source.access.collections.length || Object.keys(source.access.fields).length : source.access.keyPrefixes.length)) {
         invalid(location + '.access.readScope', 'DATABASE_SCOPE_CONFLICT');
       }
     } else if (!(source.engine === 'mysql' ? source.access.tables.length : source.engine === 'mongodb' ? source.access.collections.length : source.access.keyPrefixes.length)) {
       invalid(location + '.access.readScope', 'EMPTY_ALLOWLIST');
     }
-    if (source.engine === 'redis' && source.username === 'default' && source.access.tier !== 'read_only') invalid(location + '.username', 'NAMED_WRITER_REQUIRED');
-    if (source.access.tier === 'read_write') {
-      if (config.instance.tier !== 'read_write') invalid(location + '.access.tier', 'INSTANCE_WRITE_REQUIRED');
-      if (!source.access.writes) invalid(location + '.access.writes', 'WRITE_POLICY_REQUIRED');
-      if (source.engine !== 'redis') {
-        const policies = source.engine === 'mysql' ? source.access.writes!.tables : source.access.writes!.collections;
-        const objects = source.engine === 'mysql' ? source.access.tables : source.access.collections;
-        if (!Object.keys(policies).length || Object.keys(policies).some(t => !objects.includes(t))) invalid(location + '.access.writes', 'WRITE_TARGET_OUTSIDE_SCOPE');
-        for (const [object, policy] of Object.entries(policies)) {
-          const keys: string[] = 'keyColumns' in policy ? policy.keyColumns as string[] : ['_id'];
-          const fields = source.engine === 'mysql' ? source.access.columns[object] : source.access.fields[object];
-          if (!fields || [policy.versionColumn, ...keys, ...policy.writableColumns].some(f => !fields.includes(f)) ||
-              [policy.versionColumn, ...keys].some(f => ['__proto__','constructor','prototype'].includes(f)) ||
-              (source.engine === 'mongodb' && !/^[A-Za-z_][A-Za-z0-9_]*$/.test(policy.versionColumn)) ||
-              keys.includes(policy.versionColumn) || new Set(keys).size !== keys.length ||
-              policy.writableColumns.some(f => keys.includes(f) || f === policy.versionColumn || f.includes('.') || ['__proto__','constructor','prototype'].includes(f) ||
-                (source.engine === 'mongodb' && !/^[A-Za-z_][A-Za-z0-9_]*$/.test(f)))) invalid(location + '.access.writes', 'INVALID_WRITE_FIELDS');
-          if (!(policy.allowInsert || policy.allowUpdate || policy.allowDelete)) invalid(location + '.access.writes', 'WRITE_ACTION_REQUIRED');
-        }
-      } else if (!(source.access.writes!.allowCreate || source.access.writes!.allowReplace || source.access.writes!.allowDelete)) {
-        invalid(location + '.access.writes', 'WRITE_ACTION_REQUIRED');
-      }
-    } else if (source.access.writes) invalid(location + '.access.writes', 'READ_ONLY_WRITE_POLICY');
+    if (source.engine === 'redis' && source.username === 'default' && source.writes) {
+      invalid(location + '.username', 'NAMED_WRITER_REQUIRED');
+    }
+    if (source.engine === 'mongodb' && source.writes && (source.writes.versionColumn === '_id' || !/^[A-Za-z_][A-Za-z0-9_]*$/.test(source.writes.versionColumn))) {
+      invalid(location + '.writes.versionColumn', 'INVALID_WRITE_FIELDS');
+    }
     for (const budget of ['maxConcurrent', 'maxQueued', 'maxRequestBytes'] as const) {
       if (source.budgets[budget] > global[budget]) invalid(location + '.budgets.' + budget, 'INSTANCE_BUDGET_EXCEEDED');
     }
     if (source.budgets.maxItemBytes > source.budgets.maxResponseBytes) invalid(location + '.budgets.maxItemBytes', 'RESPONSE_BUDGET_EXCEEDED');
-    if (source.access.tier === 'read_write' && source.tls.mode === 'disabled' &&
+    if (source.writes && source.tls.mode === 'disabled' &&
         source.engine !== 'mongodb' && !['127.0.0.1', '::1', 'localhost'].includes(source.host)) {
       invalid(location + '.tls.mode', 'TLS_REQUIRED');
     }

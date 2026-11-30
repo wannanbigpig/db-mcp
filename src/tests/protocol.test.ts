@@ -10,16 +10,16 @@ import { createInterface } from 'node:readline';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js';
 
-for (const scenario of ['explicit', 'omitted-tiers', 'database-scope'] as const) test('real stdio entry exposes only fixed read tools and redacts startup/call errors: ' +
+for (const scenario of ['explicit', 'omitted-access', 'database-scope'] as const) test('real stdio entry exposes only fixed read tools and redacts startup/call errors: ' +
   scenario, { timeout: 15000 }, async () => {
   const dir = await mkdtemp(path.join(tmpdir(), 'db-mcp-protocol-'));
   const sentinel = 'test-only-secret-never-echo';
   const filename = path.join(dir, 'v2.json');
-  const config = { version: 2, instance: { name: 'protocol', transport: 'stdio', environment: 'test', tier: 'read_only' },
+  const config = { version: 4, instance: { name: 'protocol', environment: 'test' },
     sources: [{ id: 'offline', engine: 'mysql', required: false, host: '127.0.0.1', port: 1, database: 'test', username: 'reader',
-      passwordRef: 'env:TEST_PASSWORD', tls: { mode: 'disabled' }, budgets: { connectTimeoutMs: 100 },
-      access: { tier: 'read_only', tables: ['reports'], columns: { reports: ['name'] } } }] };
-  if (scenario !== 'explicit') { Reflect.deleteProperty(config.instance, 'tier'); Reflect.deleteProperty(config.sources[0].access, 'tier'); }
+      passwordRef: 'env:TEST_PASSWORD', tls: { mode: 'disabled' }, budgets: { connectTimeoutMs: 100 }, databaseScope: 'default',
+      access: { tables: ['reports'], columns: { reports: ['name'] } } }] };
+  if (scenario === 'omitted-access') Reflect.deleteProperty(config.sources[0], 'access');
   if (scenario === 'database-scope') {
     Reflect.deleteProperty(config.sources[0].access, 'tables'); Reflect.deleteProperty(config.sources[0].access, 'columns');
   }
@@ -32,7 +32,12 @@ for (const scenario of ['explicit', 'omitted-tiers', 'database-scope'] as const)
   try {
     await client.connect(transport);
     const tools = await client.listTools();
-    assert.deepEqual(tools.tools.map(t => t.name), ['list_sources', 'server_runtime_status', 'mysql_list_tables', 'mysql_select', 'mysql_describe_table']);
+    assert.deepEqual(tools.tools.map(t => t.name), ['list_sources', 'server_runtime_status',
+      'mysql_list_tables', 'mysql_select', 'mysql_describe_table', 'mysql_list_indexes', 'mysql_explain']);
+    for (const name of ['mysql_list_indexes', 'mysql_explain']) {
+      assert.deepEqual(tools.tools.find(tool => tool.name === name)?.annotations,
+        { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false });
+    }
     for (const name of ['mysql_connect', 'mysql_query', 'mysql_update', 'set_security_mode',
       'mysql_prepare_write', 'mongodb_prepare_write', 'redis_prepare_write', 'commit_write', 'operation_status']) {
       const denied = await client.callTool({ name, arguments: { password: sentinel } });
@@ -42,6 +47,18 @@ for (const scenario of ['explicit', 'omitted-tiers', 'database-scope'] as const)
     const status = await client.callTool({ name: 'list_sources', arguments: {} });
     assert.ok(JSON.stringify(status).includes('unavailable'));
     assert.ok(!JSON.stringify(status).includes('127.0.0.1'));
+    assert.ok(JSON.stringify(status).includes('mysql_explain'));
+    for (const [name, extra, code] of [
+      ['mysql_explain', { sql: 'SELECT * FROM reports' }, 'INVALID_ARGUMENT'],
+      ['mysql_explain', { analyze: true }, 'INVALID_ARGUMENT'],
+      ['mysql_explain', { where: { name: 'public' } }, 'SOURCE_UNAVAILABLE'],
+      ['mysql_list_indexes', { database: 'other-db' }, 'INVALID_ARGUMENT'],
+      ...(scenario === 'explicit' ? [['mysql_explain', { where: { private_field: 'redacted' } }, 'SCOPE_DENIED'] as const] : []),
+    ] as const) {
+      const result = await client.callTool({ name, arguments: { sourceId: 'offline', table: 'reports', ...extra } });
+      assert.equal(result.isError, true);
+      assert.equal(JSON.parse((result.content as Array<{ text: string }>)[0].text).error.code, code);
+    }
     const unavailable = await client.callTool({ name: 'mysql_select', arguments: { sourceId: 'offline', table: 'reports' } });
     assert.equal(unavailable.isError, true);
     assert.ok(!JSON.stringify(unavailable).includes(sentinel));
@@ -57,18 +74,20 @@ for (const scenario of ['explicit', 'omitted-tiers', 'database-scope'] as const)
   } finally { await client.close(); await transport.close(); await rm(dir, { recursive: true }); }
 });
 
-test('real stdio exposes source-specific tool arguments and actionable errors in the legacy text result', { timeout: 15000 }, async () => {
+test('real stdio exposes source-specific tool arguments and actionable errors in the MCP text result', { timeout: 15000 }, async () => {
   const dir = await mkdtemp(path.join(tmpdir(), 'db-mcp-tool-discovery-'));
   const filename = path.join(dir, 'v2.json');
   const fixtureSecret = 'non-disclosed-mcp-fixture';
   const local = { required: false, tls: { mode: 'disabled' }, budgets: { connectTimeoutMs: 100, maxRows: 12 } };
   const redis = { ...local, engine: 'redis', host: '127.0.0.1', port: 1, passwordRef: 'env:TEST_PASSWORD' };
-  const config = { version: 2, instance: { name: 'tool-discovery', transport: 'stdio', environment: 'test' }, sources: [
+  const config = { version: 4, instance: { name: 'tool-discovery', environment: 'test', budgets: { maxConnections: 11 } }, sources: [
     { ...redis, id: 'scanner', purpose: 'Paginated report keys',
       access: { keyPrefixes: ['reports:'], allowKeyspaceScan: true, allowedTools: ['redis_keys', 'redis_get_range'] } },
-    { ...redis, id: 'types',
+    { ...redis, id: 'types', database: 3, databaseScope: 'default',
       access: { keyPrefixes: ['undisclosed-prefix:'], allowKeyspaceScan: true, allowedTools: ['redis_type'] } },
     { ...local, id: 'documents', engine: 'mongodb', database: 'test', connectionStringRef: 'env:TEST_MONGO', access: {} },
+    { ...redis, id: 'multi-cache', database: 5, databaseScope: 'visible', databases: [6],
+      access: { allowedTools: ['list_databases'] } },
   ] };
   await writeFile(filename, JSON.stringify(config));
   const transport = new StdioClientTransport({
@@ -83,6 +102,8 @@ test('real stdio exposes source-specific tool arguments and actionable errors in
     const schemaFor = (name: string) => tools.find(tool => tool.name === name)?.inputSchema.properties;
     assert.deepEqual((schemaFor('redis_keys')?.sourceId as { enum: string[] }).enum, ['scanner']);
     assert.deepEqual((schemaFor('redis_type')?.sourceId as { enum: string[] }).enum, ['types']);
+    assert.deepEqual((schemaFor('list_databases')?.sourceId as { enum: string[] }).enum,
+      ['documents', 'multi-cache']);
     assert.equal((schemaFor('redis_keys')?.prefix as { default?: string }).default, undefined);
 
     const call = async (name: string, args: Record<string, unknown>, isError?: boolean) => {
@@ -95,18 +116,26 @@ test('real stdio exposes source-specific tool arguments and actionable errors in
       return JSON.parse(content[0].text);
     };
     const { sources } = await call('list_sources', {});
-    const [scanner, types, documents] = sources;
+    const [scanner, types, documents, multiCache] = sources;
     assert.equal(scanner.id, 'scanner');
     assert.equal(scanner.engine, 'redis');
     assert.equal(scanner.purpose, 'Paginated report keys');
     assert.equal(scanner.status, 'unavailable');
     assert.equal(scanner.readScope, 'allowlist');
     assert.equal(scanner.maxRows, 12);
+    assert.equal(scanner.defaultDatabase, 0);
+    assert.equal(scanner.databaseScope, 'visible');
     assert.deepEqual(scanner.enabledTools.sort(), ['redis_get_range', 'redis_keys']);
     assert.deepEqual(scanner.scanPrefixes, ['reports:']);
     assert.deepEqual(types.enabledTools, ['redis_type']);
+    assert.equal(types.defaultDatabase, 3);
+    assert.equal(types.databaseScope, undefined);
     assert.equal(types.scanPrefixes, undefined);
     assert.equal(documents.readScope, 'database');
+    assert.equal(documents.defaultDatabase, 'test');
+    assert.equal(documents.databaseScope, 'visible');
+    assert.equal(multiCache.defaultDatabase, 5);
+    assert.equal(multiCache.databaseScope, 'visible');
     assert.ok(!JSON.stringify(sources).includes('127.0.0.1'));
 
     const sort = await call('mongodb_find', { sourceId: 'documents', collection: 'reports',
@@ -134,16 +163,54 @@ test('real stdio exposes source-specific tool arguments and actionable errors in
     const unavailable = await call('redis_get_range', { sourceId: 'scanner', key: 'reports:item' }, true);
     assert.equal(unavailable.error.code, 'SOURCE_UNAVAILABLE');
     assert.equal(unavailable.error.details.nextAction, 'check_source_status');
+
+    const alternate = await call('redis_type', { sourceId: 'types', database: 0, key: 'undisclosed-prefix:item' }, true);
+    assert.equal(alternate.error.code, 'INVALID_ARGUMENT');
+    assert.equal(alternate.error.details.reason, 'database_selection_disabled');
+  } finally { await client.close(); await transport.close(); await rm(dir, { recursive: true }); }
+});
+
+test('real stdio reports write actions and rejects unlisted actions or blacklisted targets before connecting', { timeout: 15000 }, async () => {
+  const dir = await mkdtemp(path.join(tmpdir(), 'db-mcp-write-discovery-'));
+  const filename = path.join(dir, 'config.json');
+  await writeFile(filename, JSON.stringify({ version: 4, instance: {
+    name: 'write-discovery', environment: 'test', journal: { directory: dir },
+  }, sources: [{
+    id: 'offline', engine: 'mysql', required: false, host: '127.0.0.1', port: 1, database: 'test', username: 'writer',
+    passwordRef: 'env:TEST_PASSWORD', tls: { mode: 'disabled' }, budgets: { connectTimeoutMs: 100 },
+    writes: { actions: ['insert', 'update'], excludeDatabases: ['audit'], excludeTables: { test: ['locked'] } },
+  }] }));
+  const transport = new StdioClientTransport({ command: process.execPath, args: [path.resolve('dist/index.js'), '--config', filename],
+    env: { TEST_PASSWORD: 'fixture-only' }, stderr: 'pipe' });
+  const client = new Client({ name: 'db-mcp-write-discovery', version: '1.0.0' });
+  try {
+    await client.connect(transport);
+    const tools = await client.listTools();
+    assert.ok(tools.tools.find(tool => tool.name === 'mysql_prepare_write')?.inputSchema.properties?.database);
+    const call = async (name: string, args: Record<string, unknown> = {}) => {
+      const result = await client.callTool({ name, arguments: args });
+      return JSON.parse((result.content as Array<{ text: string }>)[0].text);
+    };
+    const { sources } = await call('list_sources');
+    assert.deepEqual(sources[0].writeActions, ['insert', 'update']);
+    assert.equal(sources[0].defaultDatabase, 'test');
+    assert.equal(sources[0].status, 'unavailable');
+    const args = { sourceId: 'offline', table: 'items', key: { id: 1 }, expectedVersion: 0 };
+    const update = { ...args, action: 'update', values: { name: 'new' } };
+    assert.equal((await call('mysql_prepare_write', { ...args, action: 'delete' })).error.code, 'SCOPE_DENIED');
+    assert.equal((await call('mysql_prepare_write', { ...update, database: 'audit' })).error.code, 'SCOPE_DENIED');
+    assert.equal((await call('mysql_prepare_write', { ...update, table: 'locked' })).error.code, 'SCOPE_DENIED');
+    assert.equal((await call('mysql_prepare_write', { ...update, database: 'other' })).error.code, 'SOURCE_UNAVAILABLE');
   } finally { await client.close(); await transport.close(); await rm(dir, { recursive: true }); }
 });
 
 test('real stdio stays available after only the stderr receiver closes', { timeout: 15000 }, async () => {
   const dir = await mkdtemp(path.join(tmpdir(), 'db-mcp-stderr-'));
   const filename = path.join(dir, 'v2.json');
-  const config = { version: 2, instance: { name: 'stderr-fault', transport: 'stdio', environment: 'test', tier: 'read_only' },
+  const config = { version: 4, instance: { name: 'stderr-fault', environment: 'test' },
     sources: [{ id: 'offline', engine: 'mysql', required: false, host: '127.0.0.1', port: 1, database: 'test', username: 'reader',
       passwordRef: 'env:TEST_PASSWORD', tls: { mode: 'disabled' }, budgets: { connectTimeoutMs: 100 },
-      access: { tier: 'read_only', tables: ['reports'], columns: { reports: ['name'] } } }] };
+      access: { tables: ['reports'], columns: { reports: ['name'] } } }] };
   await writeFile(filename, JSON.stringify(config));
   const child = spawn(process.execPath, [path.resolve('dist/index.js'), '--config', filename], {
     env: { TEST_PASSWORD: 'test-only-stderr-secret' }, stdio: ['pipe', 'pipe', 'pipe'] });

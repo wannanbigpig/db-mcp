@@ -15,18 +15,18 @@ import { PassThrough } from 'node:stream';
 
 export function mysqlConfig() {
   return {
-    version: 2,
-    instance: { name: 'test-read', transport: 'stdio', environment: 'test', tier: 'read_only' },
+    version: 4,
+    instance: { name: 'test-read', environment: 'test' },
     sources: [{
       id: 'db1', engine: 'mysql', required: true,
       host: '127.0.0.1', port: 3306, database: 'test', username: 'mcp_reader',
       passwordRef: 'env:TEST_DB_SECRET', tls: { mode: 'disabled' },
-      access: { tier: 'read_only', tables: ['reports'], columns: { reports: ['id', 'name'] }, rawSql: false },
+      access: { tables: ['reports'], columns: { reports: ['id', 'name'] }, rawSql: false },
     }],
   };
 }
 
-test('v2 configuration is strict and rejects unsafe defaults', () => {
+test('v4 configuration is strict and rejects unsafe defaults', () => {
   const config = parseV2Config(mysqlConfig());
   assert.equal(config.sources[0].id, 'db1');
   for (const mutate of [
@@ -43,34 +43,21 @@ test('v2 configuration is strict and rejects unsafe defaults', () => {
   }
 });
 
-test('omitted tiers default independently to read-only without coercing invalid modes', () => {
-  for (const missing of ['instance', 'source', 'both']) {
+test('v4 uses writes.actions as the sole write opt-in and rejects prior configuration versions', () => {
+  const config = parseV2Config(mysqlConfig());
+  assert.equal(config.sources[0].writes, undefined);
+  assert.ok(Object.isFrozen(config.instance)); assert.ok(Object.isFrozen(config.sources[0].access));
+  for (const version of [1, 2, 3]) assert.throws(() => parseV2Config({ ...mysqlConfig(), version }), /INVALID_CONFIG/);
+  const journal = { directory: '/tmp/db-mcp-actions-test' };
+  for (const actions of [undefined, [], ['update', 'update'], ['admin']]) {
     const input = mysqlConfig();
-    if (missing !== 'source') Reflect.deleteProperty(input.instance, 'tier');
-    if (missing !== 'instance') Reflect.deleteProperty(input.sources[0].access, 'tier');
-    const config = parseV2Config(input);
-    assert.equal(config.instance.tier, 'read_only');
-    assert.equal(config.sources[0].access.tier, 'read_only');
-    assert.ok(Object.isFrozen(config.instance)); assert.ok(Object.isFrozen(config.sources[0].access));
-  }
-  const writeInstance = mysqlConfig();
-  writeInstance.instance.tier = 'read_write';
-  Object.assign(writeInstance.instance, { journal: { directory: '/tmp/db-mcp-default-tier-test' } });
-  Reflect.deleteProperty(writeInstance.sources[0].access, 'tier');
-  const mixed = parseV2Config(writeInstance);
-  assert.equal(mixed.instance.tier, 'read_write'); assert.equal(mixed.sources[0].access.tier, 'read_only');
-  for (const value of [null, false, '', 'full_access', 'admin', 'READ_ONLY']) {
-    for (const sourceMode of [false, true]) {
-      const input = mysqlConfig();
-      Reflect.set(sourceMode ? input.sources[0].access : input.instance, 'tier', value);
-      assert.throws(() => parseV2Config(input), /INVALID_CONFIG/);
-    }
+    assert.throws(() => parseV2Config({ ...input, instance: { ...input.instance, journal },
+      sources: [{ ...input.sources[0], writes: { actions } }] }), /INVALID_CONFIG/);
   }
 });
 
 test('default read-only rejects direct write tools even with a write-capable adapter and tool allowlist', async () => {
   const input = mysqlConfig();
-  Reflect.deleteProperty(input.instance, 'tier'); Reflect.deleteProperty(input.sources[0].access, 'tier');
   Object.assign(input.sources[0].access, { allowedTools: ['mysql_select', 'mysql_prepare_write'] });
   let reads = 0, previews = 0, writes = 0;
   const adapter: ReadAdapter = {
@@ -92,7 +79,7 @@ test('default read-only rejects direct write tools even with a write-capable ada
       assert.equal(result.isError, true);
       assert.equal(JSON.parse(result.content[0].text).error.code, 'SCOPE_DENIED');
     }
-    const escalation = await dispatcher.call('mysql_select', { sourceId: 'db1', table: 'reports', tier: 'read_write' });
+    const escalation = await dispatcher.call('mysql_select', { sourceId: 'db1', table: 'reports', mode: 'full_access' });
     assert.equal(JSON.parse(escalation.content[0].text).error.code, 'INVALID_ARGUMENT');
     assert.equal(reads, 0); assert.equal(previews, 0); assert.equal(writes, 0);
     const selected = await dispatcher.call('mysql_select', { sourceId: 'db1', table: 'reports' });
@@ -269,9 +256,9 @@ test('required source failures are sanitized and close already opened adapters',
 });
 
 test('MongoDB accepts a remote read-only source with explicit TLS disabled and rejects URI overrides', () => {
-  const config = parseV2Config({ version: 2, instance: { ...mysqlConfig().instance, environment: 'production' }, sources: [{
+  const config = parseV2Config({ version: 4, instance: { ...mysqlConfig().instance, environment: 'production' }, sources: [{
     id: 'mongo', engine: 'mongodb', database: 'test', connectionStringRef: 'env:MONGO_URI', tls: { mode: 'disabled' },
-    access: { tier: 'read_only', collections: ['reports'], fields: { reports: ['name'] } },
+    access: { collections: ['reports'], fields: { reports: ['name'] } },
   }] });
   const source = config.sources[0];
   assert.equal(source.engine, 'mongodb');
@@ -387,9 +374,9 @@ test('MongoDB driver logging stays disabled even when the parent enables debug e
   const previous = names.map(name => process.env[name]);
   try {
     names.forEach(name => { process.env[name] = 'trace'; });
-    const config = parseV2Config({ version: 2, instance: mysqlConfig().instance, sources: [{
+    const config = parseV2Config({ version: 4, instance: mysqlConfig().instance, sources: [{
       id: 'mongo', engine: 'mongodb', database: 'test', connectionStringRef: 'env:MONGO_URI', tls: { mode: 'disabled' },
-      access: { tier: 'read_only', collections: ['reports'], fields: { reports: ['name'] } },
+      access: { collections: ['reports'], fields: { reports: ['name'] } },
     }] });
     const source = config.sources[0]; if (source.engine !== 'mongodb') throw new Error();
     const adapter = new MongoReadAdapter(source, 'mongodb://reader:test-only@localhost:27017/test');
@@ -406,9 +393,9 @@ test('MongoDB projections remove overlapping child paths without broadening sele
     [['profile.name', 'profile.email'], { 'profile.name': 1, 'profile.email': 1, _id: 0 }],
     [['profile', 'profiles.name'], { profile: 1, 'profiles.name': 1, _id: 0 }],
   ] as const) {
-    const config = parseV2Config({ version: 2, instance: mysqlConfig().instance, sources: [{
+    const config = parseV2Config({ version: 4, instance: mysqlConfig().instance, sources: [{
       id: 'mongo', engine: 'mongodb', database: 'test', connectionStringRef: 'env:MONGO_URI', tls: { mode: 'disabled' },
-      access: { tier: 'read_only', collections: ['reports'], fields: { reports: [...fields] } },
+      access: { collections: ['reports'], fields: { reports: [...fields] } },
     }] });
     const source = config.sources[0]; if (source.engine !== 'mongodb') throw new Error();
     const adapter = new MongoReadAdapter(source, 'mongodb://reader:test-only@localhost:27017/test');
@@ -427,9 +414,9 @@ test('MongoDB projections remove overlapping child paths without broadening sele
 });
 
 test('Redis write preview stops acquiring commands after cancellation at every await boundary', async () => {
-  const source = parseV2Config({ version: 2, instance: { name: 'preview', transport: 'stdio', environment: 'test', tier: 'read_write', journal: { directory: '/tmp/db-mcp-preview-test' } }, sources: [{
+  const source = parseV2Config({ version: 4, instance: { name: 'preview', environment: 'test', journal: { directory: '/tmp/db-mcp-preview-test' } }, sources: [{
     id: 'redis', engine: 'redis', host: 'localhost', username: 'writer', passwordRef: 'env:TEST_PASSWORD', tls: { mode: 'disabled' },
-    access: { tier: 'read_write', keyPrefixes: ['dev:'], writes: { allowReplace: true } },
+    access: { keyPrefixes: ['dev:'] }, writes: { actions: ['update'] },
   }] }).sources[0];
   if (source.engine !== 'redis') throw new Error();
   const methods = ['type', 'strLen', 'getRange', 'pTTL'] as const;

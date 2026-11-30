@@ -3,25 +3,21 @@ import { SafeError } from './errors.js';
 import { parseRedisReadKey } from './redis-key.js';
 import type { ListPosition } from './pagination.js';
 import { mongoCollectionPattern, mongoFieldPattern, mysqlIdentifierPattern, sourceAllows } from './tool-catalog.js';
-import { databaseDenied, databaseExcluded, redisDatabases, type Database } from './database-scope.js';
+import { resolveDatabase, type Database } from './database-scope.js';
 
 export type ReadPlan = {
   tool: string; database?: Database; target?: string; fields?: string[]; filter?: Record<string, unknown>;
   orderBy?: Array<{ field: string; direction: 'asc' | 'desc' }>;
   limit: number; position?: ListPosition; prefix?: string; redisKey?: Buffer; offset?: number; bytes?: number;
+  hideIndexDetails?: boolean;
 };
 
 export function authorize(source: SourceConfig, tool: string, args: Record<string, unknown>): ReadPlan {
   if (!sourceAllows(source, tool)) throw new SafeError('SCOPE_DENIED');
   const plan: ReadPlan = { tool, limit: Math.min((args.limit as number | undefined) ?? source.budgets.maxRows, source.budgets.maxRows) };
   if (tool === 'list_databases') return plan;
-  const database = args.database;
-  if (database !== undefined && database !== source.database) {
-    if (source.databaseScope !== 'visible') throw new SafeError('INVALID_ARGUMENT', { reason: 'database_selection_disabled', path: '$.database' });
-    if (source.engine === 'redis' ? typeof database !== 'number' || !redisDatabases(source).includes(database) :
-      typeof database !== 'string' || databaseExcluded(source, database)) throw databaseDenied();
-    plan.database = database as Database;
-  }
+  const database = resolveDatabase(source, args.database);
+  if (database !== source.database) plan.database = database;
   if (source.engine === 'mysql' || source.engine === 'mongodb') {
     if (tool === 'mongodb_list_collections' || tool === 'mysql_list_tables') return plan;
     const target = source.engine === 'mysql' ? args.table : args.collection;
@@ -38,6 +34,7 @@ export function authorize(source: SourceConfig, tool: string, args: Record<strin
     if (used.length > 256 || used.some(f => (allowedFields && !allowedFields.includes(f)) ||
       (source.engine === 'mysql' ? !mysqlIdentifierPattern.test(f) : !mongoFieldPattern.test(f)))) throw new SafeError('SCOPE_DENIED');
     return { ...plan, target, fields: fields ?? allowedFields, filter: filter ?? {}, orderBy,
+      ...(tool === 'mysql_explain' && allowedFields && { hideIndexDetails: true }),
       limit: tool === 'mongodb_find_one' ? 1 : plan.limit };
   }
   if (tool === 'redis_keys') {

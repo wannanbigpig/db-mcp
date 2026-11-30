@@ -1,5 +1,6 @@
 #!/usr/bin/env node
 import process from 'node:process';
+import { createRequire } from 'node:module';
 import { Server } from '@modelcontextprotocol/sdk/server/index.js';
 import { CallToolRequestSchema, ListToolsRequestSchema } from '@modelcontextprotocol/sdk/types.js';
 import { ConfigValidationError, configJsonSchema, loadV2Config } from './config/v2.js';
@@ -14,7 +15,8 @@ import { Operations } from './runtime/operations.js';
 import { createTerminalPrompt, runSetup, SetupError, defaultSetupDirectory } from './config/setup.js';
 import { fileURLToPath } from 'node:url';
 
-const help = 'db-mcp 2.0 (safe read-only default; non-production controlled writes opt-in)\nUsage: db-mcp --config /absolute/path/config.json [--check]\n       db-mcp --setup [--directory /absolute/private/directory]\n       db-mcp --print-config-schema\n--setup: 中文交互引导，生成只读配置；仅本机终端，不连接 SSH 或数据库。\nAlternatively set DB_MCP_CONFIG. --check validates configuration and credentials without connecting.\n';
+const { version } = createRequire(import.meta.url)('../package.json') as { version: string };
+const help = 'db-mcp ' + version + ' (safe read-only default; non-production controlled writes opt-in)\nUsage: db-mcp --config /absolute/path/config.json [--check]\n       db-mcp --setup [--directory /absolute/private/directory]\n       db-mcp --print-config-schema\n--setup: 中文交互引导，生成只读配置；仅本机终端，不连接 SSH 或数据库。\nAlternatively set DB_MCP_CONFIG. --check validates configuration and credentials without connecting.\n';
 
 // Logging is best-effort: losing its receiver must not close the MCP transport.
 let stderrFailed = false;
@@ -57,14 +59,14 @@ async function main(): Promise<void> {
       }
     }
     log('CONFIG_VALID (no SSH/database connection or permission verification performed)\n');
-    log(JSON.stringify({ type: 'effective_configuration', tier: config.instance.tier,
+    log(JSON.stringify({ type: 'effective_configuration', tier: config.instance.journal ? 'read_write' : 'read_only',
       tools: catalog(config.sources).map(tool => tool.name),
-      sources: config.sources.map((source, index) => ({ index, engine: source.engine, tier: source.access.tier,
+      sources: config.sources.map((source, index) => ({ index, engine: source.engine, tier: source.writes ? 'read_write' : 'read_only',
         readScope: source.access.readScope, connection: source.ssh ? 'ssh' : 'direct',
         tools: definitions.filter(tool => sourceAllows(source, tool.name)).map(tool => tool.name) })) }) + '\n');
     return;
   }
-  const server = new Server({ name: 'db-mcp', version: '2.0.0' }, { capabilities: { tools: {} },
+  const server = new Server({ name: 'db-mcp', version }, { capabilities: { tools: {} },
     instructions: 'Use list_sources to select a ready source and a tool it enables. ' +
       'For a source in visible database scope, use list_databases and pass database to select a non-default database. ' +
       'Continue lists with nextCursor, even on an empty page. Continue Redis value fragments with nextOffset. Check truncated for omitted rows. ' +

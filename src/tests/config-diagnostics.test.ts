@@ -3,10 +3,10 @@ import assert from 'node:assert/strict';
 import { chmod, mkdtemp, rm, symlink, truncate, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { devNull, tmpdir } from 'node:os';
-import { ConfigValidationError, configJsonSchema, loadV2Config, parseV2Config } from '../config/v2.js';
+import { ConfigValidationError, configJsonSchema, loadV2Config, parseV2Config, sourceConnectionLimit } from '../config/v2.js';
 import { readCAFile } from '../runtime/adapters.js';
 
-const input = () => ({ version: 2, instance: { name: 'diagnostic-test', transport: 'stdio', environment: 'test' },
+const input = () => ({ version: 4, instance: { name: 'diagnostic-test', environment: 'test' },
   sources: [{ id: 'db', engine: 'mysql', host: 'localhost', database: 'test', username: 'reader', passwordRef: 'env:TEST_PASSWORD',
     tls: { mode: 'disabled' }, access: {} }] });
 function diagnostics(value: unknown) {
@@ -30,9 +30,9 @@ test('configuration diagnostics identify known field paths without echoing value
 });
 test('configuration diagnostics explain semantic failures without changing safety defaults', () => {
   const valid = parseV2Config(input());
-  assert.equal(valid.instance.tier, 'read_only'); assert.equal(valid.sources[0].access.readScope, 'database');
+  assert.equal(valid.instance.journal, undefined); assert.equal(valid.sources[0].access.readScope, 'database');
   assert.equal(valid.sources[0].budgets.maxRows, 200);
-  const writer = input(); Object.assign(writer.instance, { tier: 'read_write' });
+  const writer = input(); Object.assign(writer.sources[0], { writes: { actions: ['update'] } });
   assert.deepEqual(diagnostics(writer), [{ path: '$.instance.journal', reason: 'JOURNAL_REQUIRED' }]);
 });
 test('production read-only sources independently select the database TLS mode', () => {
@@ -41,7 +41,7 @@ test('production read-only sources independently select the database TLS mode', 
   const plain = { ...config.sources[0], host: 'mysql.example' };
   const verified = { ...plain, id: 'verified', host: 'redis.example', engine: 'redis', database: 0, tls: { mode: 'verify_identity' } };
   const parsed = parseV2Config({ ...config, sources: [plain, verified] });
-  assert.deepEqual(parsed.sources.map(source => [source.tls.mode, source.access.tier]),
+  assert.deepEqual(parsed.sources.map(source => [source.tls.mode, source.writes ? 'read_write' : 'read_only']),
     [['disabled', 'read_only'], ['verify_identity', 'read_only']]);
   assert.throws(() => parseV2Config({ ...config, sources: [{ ...plain, tls: undefined }] }), { code: 'INVALID_CONFIG' });
 });
@@ -50,17 +50,31 @@ test('multi-database configuration rejects excluded defaults and disabled select
   const mysql = { ...input().sources[0], databaseScope: 'visible' };
   assert.deepEqual(diagnostics({ ...input(), sources: [{ ...mysql, excludeDatabases: ['TEST'] }] }),
     [{ path: '$.sources[0].excludeDatabases', reason: 'DEFAULT_DATABASE_EXCLUDED' }]);
-  assert.deepEqual(diagnostics({ ...input(), sources: [{ ...mysql, access: { tier: 'read_write' } }] }),
-    [{ path: '$.sources[0].databaseScope', reason: 'DATABASE_SCOPE_READ_ONLY' }]);
 
   const redis = { ...mysql, id: 'cache', engine: 'redis', database: 0, databases: [1, 2], excludeDatabases: [2] };
   const small = { ...input().instance, budgets: { maxConnections: 1 } };
   assert.deepEqual(diagnostics({ ...input(), instance: small, sources: [redis] }),
     [{ path: '$.instance.budgets.maxConnections', reason: 'CONNECTION_BUDGET_EXCEEDED' }]);
-  const safe = parseV2Config({ ...input(), instance: { ...small, budgets: { maxConnections: 2 } }, sources: [redis] });
+  const safe = parseV2Config({ ...input(), instance: { ...small, budgets: { maxConnections: 3 } }, sources: [redis] });
   assert.equal(safe.sources[0].database, 0);
-  assert.deepEqual(diagnostics({ ...input(), sources: [{ ...redis, databaseScope: undefined }] }),
+  assert.deepEqual(diagnostics({ ...input(), sources: [{ ...redis, databaseScope: 'default' }] }),
     [{ path: '$.sources[0].databases', reason: 'VISIBLE_DATABASE_SCOPE_REQUIRED' }]);
+});
+
+test('new configs reserve bounded Redis discovery connections and keep explicit restrictions', () => {
+  const cache = { ...input().sources[0], id: 'cache', engine: 'redis', database: 0, excludeDatabases: [2] };
+  const modern = { ...input(), sources: [cache] };
+  const discovered = parseV2Config(modern);
+  assert.equal(discovered.instance.budgets.maxConnections, 9);
+  assert.equal(sourceConnectionLimit(discovered.sources[0]), 3);
+  const instance = { ...modern.instance, budgets: { maxConnections: 1 } };
+  assert.deepEqual(diagnostics({ ...modern, instance }), [
+    { path: '$.instance.budgets.maxConnections', reason: 'CONNECTION_BUDGET_EXCEEDED' },
+  ]);
+  const fixed = parseV2Config({ ...modern, instance, sources: [{ ...cache, databaseScope: 'default' }] });
+  assert.equal(sourceConnectionLimit(fixed.sources[0]), 1);
+  const listed = parseV2Config({ ...modern, sources: [{ ...cache, databases: [1, 2] }] });
+  assert.equal(sourceConnectionLimit(listed.sources[0]), 3);
 });
 test('MySQL accepts hyphenated default and excluded database names and keeps table restrictions', () => {
   const config = input();
@@ -226,6 +240,6 @@ test('local --check reports safe diagnostics and effective tools while schema pr
       assert.ok(!result.stderr.includes('PRIVATE_')); return true;
     });
     const printed = await execute(process.execPath, ['--import', 'tsx', entry, '--print-config-schema'], { env });
-    assert.equal(JSON.parse(printed.stdout).title, 'db-mcp v2 configuration'); assert.equal(printed.stderr, '');
+    assert.equal(JSON.parse(printed.stdout).title, 'db-mcp v4 configuration'); assert.equal(printed.stderr, '');
   } finally { await rm(directory, { recursive: true, force: true }); }
 });

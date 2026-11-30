@@ -20,7 +20,7 @@ const source = (id: string) => ({
   tls: { mode: 'disabled' }, access: {},
   budgets: { maxConcurrent: 1, maxConnections: 1, queryTimeoutMs: 5000, queueTimeoutMs: 2500 },
 });
-const instance = { name: 'recovery', environment: 'test', transport: 'stdio' };
+const instance = { name: 'recovery', environment: 'test' };
 
 function deferred<T>() {
   let resolve!: (value: T) => void;
@@ -34,7 +34,7 @@ async function until(check: () => boolean) {
 }
 
 test('SSH source recovery isolates queued reads and leaves another source available', { timeout: 7000 }, async () => {
-  const config = parseV2Config({ version: 2, instance, sources: [{ ...source('a'), ssh }, source('b')] });
+  const config = parseV2Config({ version: 4, instance, sources: [{ ...source('a'), ssh }, source('b')] });
   const reading = deferred<void>(), oldRead = deferred<void>(), closing = deferred<void>(), finishClose = deferred<void>();
   const opening = deferred<void>(), finishOpen = deferred<void>();
   let lost: (code: ErrorCode) => void = () => {};
@@ -88,7 +88,7 @@ test('SSH source recovery isolates queued reads and leaves another source availa
 });
 
 test('optional SSH source retries transient startup failure but stops on an authentication rejection', { timeout: 7000 }, async () => {
-  const config = parseV2Config({ version: 2, instance, sources: [
+  const config = parseV2Config({ version: 4, instance, sources: [
     { ...source('a'), ssh, required: false }, { ...source('b'), ssh, required: false },
   ] });
   const calls = { a: 0, b: 0 };
@@ -111,7 +111,7 @@ test('optional SSH source retries transient startup failure but stops on an auth
 });
 
 test('optional SSH startup does not block foreground sources and shutdown closes a late adapter', { timeout: 7000 }, async () => {
-  const config = parseV2Config({ version: 2, instance, sources: [
+  const config = parseV2Config({ version: 4, instance, sources: [
     { ...source('background'), ssh, required: false }, source('required'), { ...source('optionalDirect'), required: false },
   ] });
   const late = deferred<ReadAdapter>();
@@ -143,7 +143,7 @@ test('optional SSH startup does not block foreground sources and shutdown closes
 });
 
 test('a required startup failure does not start optional SSH sources', async () => {
-  const config = parseV2Config({ version: 2, instance, sources: [
+  const config = parseV2Config({ version: 4, instance, sources: [
     { ...source('background'), ssh, required: false }, source('required'),
   ] });
   const started: string[] = [];
@@ -162,8 +162,8 @@ test('a required startup failure does not start optional SSH sources', async () 
 
 test('a write with a lost reply stays unknown after SSH recovery and is never sent again', { timeout: 7000 }, async () => {
   const dir = await mkdtemp(path.join(tmpdir(), 'db-mcp-ssh-recovery-journal-'));
-  const config = parseV2Config({ version: 2, instance: { ...instance, tier: 'read_write', journal: { directory: dir } }, sources: [{
-    ...source('a'), ssh, access: { tier: 'read_write', keyPrefixes: ['fixture:'], writes: { allowCreate: true } },
+  const config = parseV2Config({ version: 4, instance: { ...instance, journal: { directory: dir } }, sources: [{
+    ...source('a'), ssh, access: { keyPrefixes: ['fixture:'] }, writes: { actions: ['insert'] },
   }] });
   const sent = deferred<void>(), finished = deferred<WriteOutcome>();
   let lost: (code: ErrorCode) => void = () => {};
@@ -211,8 +211,8 @@ test('a write with a lost reply stays unknown after SSH recovery and is never se
 
 test('a queued commit from a closed SSH connection cannot cross over into the replacement', { timeout: 7000 }, async () => {
   const dir = await mkdtemp(path.join(tmpdir(), 'db-mcp-ssh-stale-queue-'));
-  const config = parseV2Config({ version: 2, instance: { ...instance, tier: 'read_write', journal: { directory: dir } }, sources: [{
-    ...source('a'), ssh, access: { tier: 'read_write', keyPrefixes: ['fixture:'], writes: { allowCreate: true } },
+  const config = parseV2Config({ version: 4, instance: { ...instance, journal: { directory: dir } }, sources: [{
+    ...source('a'), ssh, access: { keyPrefixes: ['fixture:'] }, writes: { actions: ['insert'] },
   }] });
   const release = deferred<void>();
   let lost: (code: ErrorCode) => void = () => {};
@@ -263,10 +263,10 @@ test('a queued commit from a closed SSH connection cannot cross over into the re
 
 test('SSH disconnect releases only stale preview capacity and the expired state survives cleanup', { timeout: 7000 }, async t => {
   const dir = await mkdtemp(path.join(tmpdir(), 'db-mcp-recovery-preview-'));
-  const access = { tier: 'read_write', keyPrefixes: ['fixture:'], writes: { allowCreate: true } };
-  const config = parseV2Config({ version: 2, instance: { ...instance, tier: 'read_write',
-    journal: { directory: dir, maxPrepared: 2 } }, sources: [
-    { ...source('a'), ssh, access }, { ...source('b'), access },
+  const access = { keyPrefixes: ['fixture:'] };
+  const writes = { actions: ['insert'] };
+  const config = parseV2Config({ version: 4, instance: { ...instance, journal: { directory: dir, maxPrepared: 2 } }, sources: [
+    { ...source('a'), ssh, access, writes }, { ...source('b'), access, writes },
   ] });
   let lost: (code: ErrorCode) => void = () => {};
   const registry = new SourceRegistry(config, async ({ id }) => ({

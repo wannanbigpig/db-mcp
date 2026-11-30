@@ -2,7 +2,7 @@ import { z } from 'zod';
 import type { Tool } from '@modelcontextprotocol/sdk/types.js';
 import type { SourceConfig } from '../config/v2.js';
 import { maxRedisReadKeyBase64Length, maxRedisReadKeyBytes } from './redis-key.js';
-import { mongoDatabasePattern, mysqlDatabasePattern } from './database-scope.js';
+import { maxRedisDatabaseIndex, mongoDatabasePattern, mysqlDatabasePattern } from './database-scope.js';
 
 const sourceId = z.string().regex(/^[A-Za-z][A-Za-z0-9_-]{0,63}$/)
   .describe('使用 list_sources 返回的数据源 ID，确认 enabledTools 包含本工具。');
@@ -34,27 +34,33 @@ const scanPrefix = z.string().max(128).optional()
 const action = z.enum(['insert', 'update', 'delete']);
 const expectedVersion = z.number().int().min(0).optional();
 const operationId = z.string().uuid();
-const databaseDescription = '省略时查询默认库。其他库仅在开启多库的源上可用，可用 list_databases 查找。';
+const databaseDescription = '省略时使用默认库。其他可用库可通过 list_databases 查找。';
 const mysqlReadSource = { sourceId, database: z.string().regex(mysqlDatabasePattern).optional().describe(databaseDescription) };
+const mysqlTable = { ...mysqlReadSource, table: name.describe('从 mysql_list_tables 选择目标表。') };
+const mysqlSelect = z.object({
+  ...mysqlReadSource, table: name.describe('从 mysql_list_tables 选择表或视图。'),
+  columns: z.array(name).min(1).max(128).optional().describe('只返回需要的授权列，可先调用 mysql_describe_table。'),
+  where: z.record(z.string().meta({ pattern: mysqlIdentifierPattern.source }), scalar).optional()
+    .describe('按授权列等值筛选，null 表示 SQL IS NULL。'),
+  orderBy: sort(z.string().max(128).meta({ pattern: mysqlIdentifierPattern.source })), limit,
+}).strict();
 const mongoReadSource = { sourceId, database: z.string().regex(mongoDatabasePattern).optional().describe(databaseDescription) };
-const redisReadSource = { sourceId, database: z.number().int().min(0).max(15).optional().describe(databaseDescription) };
+const redisReadSource = { sourceId, database: z.number().int().min(0).max(maxRedisDatabaseIndex).optional().describe(databaseDescription) };
 
 export const definitions: Array<{ name: string; description: string; engine?: SourceConfig['engine']; mutation?: 'journal' | 'database'; requiresWrite?: boolean; schema: z.ZodObject }> = [
-  { name: 'list_sources', description: '查找数据源 ID、用途、可用状态、已启用工具、读取范围、行数上限和已启用的 Redis 扫描前缀。', schema: z.object({}).strict() },
+  { name: 'list_sources', description: '查找数据源 ID、用途、默认库、状态、已启用工具、读写权限、行数上限和 Redis 扫描前缀。', schema: z.object({}).strict() },
   { name: 'list_databases', description: '分页列出多库数据源允许选择的数据库。MySQL 和 MongoDB 返回库名，Redis 返回库编号。',
     schema: z.object({ sourceId, limit, cursor }).strict() },
   { name: 'server_runtime_status', description: '只读服务的实例级资源额度与队列状态。', schema: z.object({}).strict() },
   { name: 'mysql_list_tables', engine: 'mysql', description: '分页列出目标数据库内可读取的表/视图，指定白名单时仅返回该范围。',
     schema: z.object({ ...mysqlReadSource, limit, cursor }).strict() },
   { name: 'mysql_select', engine: 'mysql', description: '在目标数据库的授权表/视图上进行参数化等值查询。不得传 SQL；JSON 列返回保留数字精度的原始 JSON 文本字符串。结果可能因预算截断。',
-    schema: z.object({
-      ...mysqlReadSource, table: name.describe('从 mysql_list_tables 选择表或视图。'),
-      columns: z.array(name).min(1).max(128).optional().describe('只返回需要的授权列，可先调用 mysql_describe_table。'),
-      where: z.record(z.string().meta({ pattern: mysqlIdentifierPattern.source }), scalar).optional()
-        .describe('按授权列等值筛选，null 表示 SQL IS NULL。'),
-      orderBy: sort(z.string().max(128).meta({ pattern: mysqlIdentifierPattern.source })), limit,
-    }).strict() },
+    schema: mysqlSelect },
   { name: 'mysql_describe_table', engine: 'mysql', description: '分页读取授权表/视图的授权列元数据。', schema: z.object({ ...mysqlReadSource, table: name, limit, cursor }).strict() },
+  { name: 'mysql_list_indexes', engine: 'mysql', description: '分页读取授权表的索引列、顺序、唯一性和索引类型。设有列名单时，仅返回所有列均获授权的索引。',
+    schema: z.object({ ...mysqlTable, limit, cursor }).strict() },
+  { name: 'mysql_explain', engine: 'mysql', description: '查看授权基表上 mysql_select 同款查询的预估执行计划。返回访问类型、估算行数和可公开的索引信息。limit 是被分析查询的 LIMIT。仅接受结构化参数。',
+    schema: mysqlSelect.extend({ table: mysqlTable.table, limit: limit.describe('被分析查询的 LIMIT，受数据源 maxRows 限制。') }) },
   { name: 'redis_get', engine: 'redis', description: '读取 Redis 字符串值的 Base64 起始片段。hasMore 为 true 时用 nextOffset 调用 redis_get_range。',
     schema: z.object({ ...redisReadSource, key: redisReadKey }).strict() },
   { name: 'redis_get_range', engine: 'redis', description: '按字节读取 Redis 字符串值的 Base64 片段。hasMore 为 false 时读到当前值的末尾。',
@@ -73,11 +79,11 @@ export const definitions: Array<{ name: string; description: string; engine?: So
     schema: z.object({ ...mongoReadSource, collection: mongoCollection, filter: mongoFilter, fields: mongoFields }).strict() },
   { name: 'mongodb_list_collections', engine: 'mongodb', description: '分页列出目标数据库内可读取的集合；白名单模式只返回已配置的集合。', schema: z.object({ ...mongoReadSource, limit, cursor }).strict() },
   { name: 'mysql_prepare_write', engine: 'mysql', requiresWrite: true, mutation: 'journal', description: '开发/测试：预览单目标写入并持久登记新操作；重复预览会生成新 ID。完整主键、版本和字段由服务端验证；预览不是人工审批或备份。',
-    schema: z.object({ sourceId, table: name, action, key: z.record(z.string(), scalar), expectedVersion, values: z.record(z.string(), scalar).optional() }).strict() },
+    schema: z.object({ ...mysqlReadSource, table: name, action, key: z.record(z.string(), scalar), expectedVersion, values: z.record(z.string(), scalar).optional() }).strict() },
   { name: 'mongodb_prepare_write', engine: 'mongodb', requiresWrite: true, mutation: 'journal', description: '开发/测试：预览 _id 单文档事务写入并持久登记新操作；重复预览会生成新 ID。不接受 upsert、操作符或批量。',
-    schema: z.object({ sourceId, collection: z.string().max(128), action, key: z.object({ _id: mongoValue }).strict(), expectedVersion, values: z.record(z.string(), scalar).optional() }).strict() },
+    schema: z.object({ ...mongoReadSource, collection: mongoCollection, action, key: z.object({ _id: mongoValue }).strict(), expectedVersion, values: z.record(z.string(), scalar).optional() }).strict() },
   { name: 'redis_prepare_write', engine: 'redis', requiresWrite: true, mutation: 'journal', description: '开发/测试：预览精确字符串 key 写入并持久登记新操作；重复预览会生成新 ID。覆盖/删除必须提供预期值和 TTL 条件。固定服务端原子逻辑，不接受脚本。',
-    schema: z.object({ sourceId, key: z.string().min(1).max(512), action: z.enum(['create', 'replace', 'delete']),
+    schema: z.object({ ...redisReadSource, key: z.string().min(1).max(512), action: z.enum(['create', 'replace', 'delete']),
       value: z.string().max(4096).optional(), expectedValue: z.string().max(4096).optional(),
       ttl: z.discriminatedUnion('mode', [z.object({ mode: z.literal('keep') }).strict(), z.object({ mode: z.literal('clear') }).strict(),
         z.object({ mode: z.literal('expire'), seconds: z.number().int().min(1).max(604800) }).strict()]).optional(),
@@ -92,7 +98,7 @@ export function sourceAllows(source: SourceConfig, toolName: string): boolean {
   if (toolName === 'list_databases') return source.databaseScope === 'visible';
   const tool = definitions.find(t => t.name === toolName);
   if (!tool?.engine || tool.engine !== source.engine) return false;
-  if (tool.requiresWrite && (source.access.tier !== 'read_write' || !source.access.writes)) return false;
+  if (tool.requiresWrite && !source.writes) return false;
   return toolName !== 'redis_keys' || (source.engine === 'redis' && source.access.allowKeyspaceScan);
 }
 
@@ -105,7 +111,9 @@ export function sourceToolMetadata(source: SourceConfig) {
   const enabledTools = definitions.filter(tool => sourceSupportsTool(source, tool)).map(tool => tool.name);
   return {
     enabledTools, readScope: source.access.readScope, maxRows: source.budgets.maxRows,
-    ...(source.databaseScope === 'visible' ? { databaseScope: source.databaseScope, defaultDatabase: source.database } : {}),
+    ...(source.databaseScope === 'visible' ? { databaseScope: source.databaseScope } : {}),
+    defaultDatabase: source.database,
+    ...(source.writes && enabledTools.includes(source.engine + '_prepare_write') && { writeActions: source.writes.actions }),
     ...(source.engine === 'redis' && enabledTools.includes('redis_keys') ?
       { scanPrefixes: source.access.readScope === 'database' ? [''] : source.access.keyPrefixes } : {}),
   };

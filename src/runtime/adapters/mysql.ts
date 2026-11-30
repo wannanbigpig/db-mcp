@@ -1,7 +1,7 @@
 import mysql, { type Connection, type ConnectionOptions, type ExecuteValues, type RowDataPacket, type ResultSetHeader } from 'mysql2';
 import type { Duplex, Readable } from 'node:stream';
 import type { ReadPlan } from '../policy.js';
-import { ListRow } from '../pagination.js';
+import { ListRow, supportsPagination } from '../pagination.js';
 import { databaseDenied, databaseKey, mysqlDatabaseDiscoveryPattern } from '../database-scope.js';
 import type { ReadAdapter } from '../sources.js';
 import { connectionError, SafeError, type ErrorCode } from '../errors.js';
@@ -24,17 +24,17 @@ export class MysqlReadAdapter implements ReadAdapter {
   private unavailable?: (code: ErrorCode) => void;
   readonly writer?: WriteAdapter;
   constructor(private readonly source: EngineSource<'mysql'>, private readonly options: ConnectionOptions) {
-    if (source.access.tier === 'read_write') this.writer = {
+    if (source.writes) this.writer = {
       preview: async (plan, signal) => {
         if (plan.engine !== 'mysql') throw new SafeError('SCOPE_DENIED');
-        const connection = await this.open(signal);
+        const connection = await this.open(signal, { database: plan.database });
         try {
           return await mysqlPreviewTransaction(connection, source, plan, signal);
         } finally { this.connections.delete(connection); }
       },
       write: async (plan, fingerprint, signal, hooks) => {
         if (plan.engine !== 'mysql') throw new SafeError('SCOPE_DENIED');
-        const connection = await this.open(signal, { writing: true });
+        const connection = await this.open(signal, { writing: true, database: plan.database });
         try { return await mysqlWriteTransaction(connection, source, plan, signal, fingerprint, hooks); }
         finally { this.connections.delete(connection); }
       },
@@ -107,7 +107,7 @@ export class MysqlReadAdapter implements ReadAdapter {
       await abortable(connection.promise().query({ sql: 'START TRANSACTION READ ONLY', timeout: this.source.budgets.queryTimeoutMs }), signal);
       check(signal);
       const params: ExecuteValues[] = [];
-      const paginated = plan.tool === 'list_databases' || plan.tool === 'mysql_list_tables' || plan.tool === 'mysql_describe_table';
+      const paginated = supportsPagination(plan.tool);
       const offset = plan.position ?? 0;
       if (typeof offset !== 'number') throw new SafeError('INVALID_ARGUMENT');
       let sql: string;
@@ -133,9 +133,34 @@ export class MysqlReadAdapter implements ReadAdapter {
         params.push(database, plan.target!);
         if (plan.fields) { sql += ' AND COLUMN_NAME IN (' + plan.fields.map(() => '?').join(',') + ')'; params.push(...plan.fields); }
         sql += ' ORDER BY ORDINAL_POSITION';
+      } else if (plan.tool === 'mysql_list_indexes') {
+        sql = 'SELECT idx.INDEX_NAME, idx.SEQ_IN_INDEX, idx.COLUMN_NAME, idx.NON_UNIQUE, idx.INDEX_TYPE, ' +
+          'idx.COLLATION, idx.CARDINALITY, idx.SUB_PART FROM information_schema.STATISTICS AS idx ' +
+          'WHERE idx.TABLE_SCHEMA = ? AND idx.TABLE_NAME = ?';
+        params.push(database, plan.target!);
+        if (plan.fields) {
+          // Omit the whole index when any key part falls outside the column scope,
+          // so a partial composite index is never presented as a different index.
+          sql += ' AND NOT EXISTS (SELECT 1 FROM information_schema.STATISTICS AS part ' +
+            'WHERE part.TABLE_SCHEMA = idx.TABLE_SCHEMA AND part.TABLE_NAME = idx.TABLE_NAME AND part.INDEX_NAME = idx.INDEX_NAME ' +
+            'AND (part.COLUMN_NAME IS NULL OR part.COLUMN_NAME NOT IN (' + plan.fields.map(() => '?').join(',') + ')))';
+          params.push(...plan.fields);
+        }
+        sql += ' ORDER BY idx.INDEX_NAME, idx.SEQ_IN_INDEX';
       } else {
+        const projection = plan.fields?.map(quote).join(',') ?? '*';
+        const table = quote(plan.target!);
+        if (plan.tool === 'mysql_explain') {
+          // Hold the target's metadata lock through the type check and EXPLAIN.
+          // The zero-row projection also enforces the account's native SELECT grants.
+          await abortable(connection.promise().execute('SELECT ' + projection + ' FROM ' + table + ' LIMIT 0'), signal);
+          const [tables] = await abortable(connection.promise().execute<RowDataPacket[]>(
+            "SELECT 1 FROM information_schema.TABLES WHERE TABLE_SCHEMA = ? AND TABLE_NAME = ? AND TABLE_TYPE = 'BASE TABLE' LIMIT 1",
+            [database, plan.target!]), signal);
+          if (!tables.length) throw new SafeError('SCOPE_DENIED', { reason: 'explain_base_table_required', path: '$.table' });
+        }
         sql = 'SELECT /*+ MAX_EXECUTION_TIME(' + this.source.budgets.queryTimeoutMs + ') */ ' +
-          (plan.fields?.map(quote).join(',') ?? '*') + ' FROM ' + quote(plan.target!);
+          projection + ' FROM ' + table;
         const terms = Object.entries(plan.filter ?? {}).map(([key, value]) => {
           if (value === null) return quote(key) + ' IS NULL';
           params.push(value as ExecuteValues); return quote(key) + ' = ?';
@@ -143,6 +168,7 @@ export class MysqlReadAdapter implements ReadAdapter {
         if (terms.length) sql += ' WHERE ' + terms.join(' AND ');
         if (plan.orderBy?.length) sql += ' ORDER BY ' + plan.orderBy.map(o => quote(o.field) + ' ' + o.direction.toUpperCase()).join(',');
         sql += ' LIMIT ' + plan.limit;
+        if (plan.tool === 'mysql_explain') sql = 'EXPLAIN FORMAT=TRADITIONAL ' + sql;
       }
       if (paginated) {
         sql += ' LIMIT ? OFFSET ?';
@@ -164,6 +190,11 @@ export class MysqlReadAdapter implements ReadAdapter {
         for await (const row of stream as AsyncIterable<unknown[]>) {
           check(signal);
           const value = Object.fromEntries(names.map((name, index) => [name, row[index]]));
+          if (plan.hideIndexDetails) {
+            // The optimizer can reference indexes or partitions based on hidden
+            // fields even when the query only uses authorized fields.
+            for (const field of ['possible_keys', 'key', 'key_len', 'ref', 'partitions', 'Extra']) delete value[field];
+          }
           yield paginated ? new ListRow(value, ++next) : value;
         }
       }
@@ -194,32 +225,41 @@ export async function mysqlWriteTransaction(connection: Connection, source: Engi
 }
 
 async function mysqlMetadata(connection: Connection, source: EngineSource<'mysql'>, plan: MysqlWritePlan, signal: AbortSignal) {
-  const [result] = await abortable(connection.promise().query('CALL ' + quote(source.access.writes!.metadataGuard) + '(?, ?)', [source.database, plan.target]), signal);
+  const database = plan.database ?? source.database;
+  const [result] = await abortable(connection.promise().query('CALL ' + quote(source.writes!.metadataGuard) + '(?, ?)', [database, plan.target]), signal);
   const sets = result as unknown as Array<RowDataPacket[]>;
   if (!Array.isArray(sets) || sets.length !== 6 || sets.slice(0, 5).some(s => !Array.isArray(s) || s.length > 256)) throw new SafeError('SCHEMA_UNSAFE');
   const [tables, columns, indexes, foreignKeys, triggers] = sets;
-  const policy = source.access.writes!.tables[plan.target];
+  const keyColumns = Object.keys(plan.key);
+  const versionColumn = plan.versionColumn;
+  const fields = Object.keys(plan.values ?? {});
+  const modifiedColumns = [...fields, versionColumn];
   const primary = indexes.filter(i => i.INDEX_NAME === 'PRIMARY');
   if (tables.length !== 1 || tables[0].ENGINE !== 'InnoDB' || tables[0].TABLE_TYPE !== 'BASE TABLE' || triggers.length ||
-      primary.length !== policy.keyColumns.length || primary.some((i, n) => i.COLUMN_NAME !== policy.keyColumns[n] || Number(i.NON_UNIQUE) !== 0 || i.SUB_PART != null || i.EXPRESSION != null)) throw new SafeError('SCHEMA_UNSAFE');
-  for (const name of [...policy.keyColumns, policy.versionColumn, ...policy.writableColumns]) {
+      primary.length !== keyColumns.length || primary.some(i => !keyColumns.includes(i.COLUMN_NAME) ||
+        Number(i.NON_UNIQUE) !== 0 || i.SUB_PART != null || i.EXPRESSION != null)) throw new SafeError('SCHEMA_UNSAFE');
+  for (const name of [...keyColumns, ...modifiedColumns]) {
     const col = columns.find(c => c.COLUMN_NAME === name);
     if (!col || (col.EXTRA && col.EXTRA !== 'DEFAULT_GENERATED') ||
-        (policy.keyColumns.includes(name) && col.IS_NULLABLE !== 'NO') ||
-        (name === policy.versionColumn && (col.IS_NULLABLE !== 'NO' || !['tinyint','smallint','mediumint','int','bigint'].includes(col.DATA_TYPE)))) throw new SafeError('SCHEMA_UNSAFE');
+        (keyColumns.includes(name) && col.IS_NULLABLE !== 'NO') ||
+        (name === versionColumn && (col.IS_NULLABLE !== 'NO' || !['tinyint','smallint','mediumint','int','bigint'].includes(col.DATA_TYPE)))) throw new SafeError('SCHEMA_UNSAFE');
   }
-  for (const name of policy.keyColumns) {
+  for (const name of keyColumns) {
     const col = columns.find(c => c.COLUMN_NAME === name)!;
     const value = plan.key[name];
     if (['tinyint','smallint','mediumint','int','bigint'].includes(col.DATA_TYPE) ? !Number.isSafeInteger(value) :
       ['char','varchar'].includes(col.DATA_TYPE) ? typeof value !== 'string' : true) throw new SafeError('SCHEMA_UNSAFE');
   }
+  // Hosts with lower_case_table_names enabled can resolve caller spelling to
+  // a differently cased name in the guard's foreign key metadata.
+  const matchesTarget = (schemaName: string, tableName: string) =>
+    databaseKey(schemaName) === databaseKey(database) && databaseKey(tableName) === databaseKey(plan.target);
   if (columns.some(c => String(c.EXTRA).toLowerCase().includes('on update')) ||
-      foreignKeys.some(f => f.TABLE_SCHEMA === source.database && f.TABLE_NAME === plan.target && [...policy.writableColumns, policy.versionColumn].includes(f.COLUMN_NAME)) ||
-      (plan.action === 'update' && foreignKeys.some(f => f.REFERENCED_TABLE_SCHEMA === source.database && f.REFERENCED_TABLE_NAME === plan.target &&
-        [...policy.writableColumns, policy.versionColumn].includes(f.REFERENCED_COLUMN_NAME) && ['CASCADE','SET NULL'].includes(f.UPDATE_RULE))) ||
-      (plan.action === 'delete' && foreignKeys.some(f => f.REFERENCED_TABLE_SCHEMA === source.database && f.REFERENCED_TABLE_NAME === plan.target && ['CASCADE','SET NULL'].includes(f.DELETE_RULE)))) throw new SafeError('SCHEMA_UNSAFE');
-  return { fingerprint: digest(sets.slice(0, 5)), columns };
+      foreignKeys.some(f => matchesTarget(f.TABLE_SCHEMA, f.TABLE_NAME) && modifiedColumns.includes(f.COLUMN_NAME)) ||
+      (plan.action === 'update' && foreignKeys.some(f => matchesTarget(f.REFERENCED_TABLE_SCHEMA, f.REFERENCED_TABLE_NAME) &&
+        modifiedColumns.includes(f.REFERENCED_COLUMN_NAME) && ['CASCADE','SET NULL'].includes(f.UPDATE_RULE))) ||
+      (plan.action === 'delete' && foreignKeys.some(f => matchesTarget(f.REFERENCED_TABLE_SCHEMA, f.REFERENCED_TABLE_NAME) && ['CASCADE','SET NULL'].includes(f.DELETE_RULE)))) throw new SafeError('SCHEMA_UNSAFE');
+  return { fingerprint: digest({ database, target: plan.target, metadata: sets.slice(0, 5) }), columns };
 }
 
 function mysqlStoredValue(column: RowDataPacket): string {
@@ -253,9 +293,13 @@ async function mysqlTransaction(connection: Connection, source: EngineSource<'my
     const entries = Object.entries(plan.key);
     const where = entries.map(([key]) => quote(key) + ' = ?').join(' AND ');
     const fields = Object.entries(plan.values ?? {});
-    const [raw] = await execute('SELECT ' + quote(plan.versionColumn) + ' AS current_version FROM ' + quote(plan.target) + ' WHERE ' + where + ' LIMIT 2 FOR UPDATE', entries.map(([, v]) => v));
+    // Validate the supplied key before issuing a locking query, then verify under the table lock.
+    const preflight = await mysqlMetadata(connection, source, plan, signal);
+    const lock = plan.action === 'insert' ? '' : ' FOR UPDATE';
+    const [raw] = await execute('SELECT ' + quote(plan.versionColumn) + ' AS current_version FROM ' + quote(plan.target) + ' WHERE ' + where + ' LIMIT 2' + lock, entries.map(([, v]) => v));
     const rows = raw as RowDataPacket[];
     const metadata = await mysqlMetadata(connection, source, plan, signal);
+    if (preflight.fingerprint !== metadata.fingerprint) throw new SafeError('SCHEMA_CHANGED');
     if (rows.length > 1) throw new SafeError('SCHEMA_UNSAFE');
     const current = rows[0] ? versionOf(rows[0].current_version) : undefined;
     const matches = plan.action === 'insert' ? !rows.length : current === plan.expectedVersion;

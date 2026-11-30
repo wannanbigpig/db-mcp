@@ -123,12 +123,12 @@ test('isolated real databases: TLS, native read-only grants, scopes, bounded dat
       process.env[envNames[2]] = `mongodb://reader:${secret}@localhost:${mongoPort}/test?authSource=test`;
       process.env[envNames[3]] = `mongodb://nested_reader:${secret}@localhost:${mongoPort}/test?authSource=test`;
       const base = { required: true, tls: { mode: 'verify_identity', caFile: path.join(dir, 'ca.pem') }, budgets: { maxRows: 2, maxItemBytes: 2048, connectTimeoutMs: 2000 } };
-      const config = parseV2Config({ version: 2, instance: { name: 'integration', transport: 'stdio', environment: 'test', tier: 'read_only' }, sources: [
-        { ...base, id: 'mysql', engine: 'mysql', host: 'localhost', port: mysqlPort, database: 'test', username: 'reader', passwordRef: 'env:' + envNames[0], access: { tier: 'read_only', tables: ['reports'], columns: { reports: ['id', 'name'] } } },
-        { ...base, id: 'redis', engine: 'redis', host: 'localhost', port: redisPort, username: 'reader', passwordRef: 'env:' + envNames[1], access: { tier: 'read_only', keyPrefixes: ['tenant1:'], allowKeyspaceScan: true } },
-        { ...base, id: 'mongo', engine: 'mongodb', database: 'test', connectionStringRef: 'env:' + envNames[2], access: { tier: 'read_only', collections: ['reports'], fields: { reports: ['id', 'name'] } } },
+      const config = parseV2Config({ version: 4, instance: { name: 'integration', environment: 'test' }, sources: [
+        { ...base, id: 'mysql', engine: 'mysql', host: 'localhost', port: mysqlPort, database: 'test', username: 'reader', passwordRef: 'env:' + envNames[0], access: { tables: ['reports'], columns: { reports: ['id', 'name'] } } },
+        { ...base, id: 'redis', engine: 'redis', host: 'localhost', port: redisPort, username: 'reader', passwordRef: 'env:' + envNames[1], access: { keyPrefixes: ['tenant1:'], allowKeyspaceScan: true } },
+        { ...base, id: 'mongo', engine: 'mongodb', database: 'test', connectionStringRef: 'env:' + envNames[2], access: { collections: ['reports'], fields: { reports: ['id', 'name'] } } },
       ] });
-      await t.test('stdio MCP shares connection settings, uses default databases and blocks excluded databases', async () => {
+      await t.test('stdio MCP discovers authorized databases with automatic and explicit Redis ranges', async t => {
         for (const name of ['multi-reports', 'multi-private', 'multi-ungranted']) {
           const schema = mysql.escapeId(name);
           await mysqlAdmin!.query('CREATE DATABASE ' + schema);
@@ -140,79 +140,98 @@ test('isolated real databases: TLS, native read-only grants, scopes, bounded dat
         await db.command({ grantRolesToUser: 'reader', roles: [
           { role: 'read', db: 'multi-reports' }, { role: 'read', db: 'multi-private' },
         ] });
-        for (const index of [1, 2]) {
+        for (const index of [1, 2, 4]) {
           await redisAdmin!.select(index);
           await redisAdmin!.set('tenant1:one', 'database-' + index);
         }
         await redisAdmin!.select(0);
-        await redisAdmin!.sendCommand(['ACL', 'SETUSER', 'reader', '+select']);
+        await redisAdmin!.sendCommand(['ACL', 'SETUSER', 'reader', '-select', '+select|0', '+select|1', '+select|2', '+select|4']);
 
-        const filename = path.join(dir, 'multi.json');
-        const sources = config.sources.map(source => ({
-          ...source, databaseScope: 'visible', ...(source.engine === 'redis' ?
-            { databases: [1, 2], excludeDatabases: [2] } : { excludeDatabases: ['multi-private'] }),
-        }));
-        await writeFile(filename, JSON.stringify({ ...config, sources }), { mode: 0o600 });
-        const transport = new StdioClientTransport({
-          command: process.execPath, args: [path.resolve('dist/index.js'), '--config', filename],
-          env: Object.fromEntries(envNames.slice(0, 3).map(name => [name, process.env[name]!])), stderr: 'pipe',
+        for (const explicit of [true, false]) await t.test(explicit ? 'explicit Redis range' : 'automatic Redis discovery', async () => {
+          const filename = path.join(dir, 'multi.json');
+          const redisDefault = !explicit ? 1 : 0;
+          const redisAlternate = !explicit ? 0 : 1;
+          const sources = config.sources.map(source => ({
+            ...source, ...(explicit ? { databaseScope: 'visible' } : {}), ...(source.engine === 'redis' ?
+              { database: redisDefault, ...(explicit ? { databases: [1, 2] } : {}), excludeDatabases: [2] } :
+              { excludeDatabases: ['multi-private'] }),
+          }));
+          const { maxConnections, ...budgets } = config.instance.budgets;
+          await writeFile(filename, JSON.stringify({ version: 4, sources, instance: {
+            ...config.instance, budgets: explicit ? { ...budgets, maxConnections } : budgets,
+          } }), { mode: 0o600 });
+          const transport = new StdioClientTransport({
+            command: process.execPath, args: [path.resolve('dist/index.js'), '--config', filename],
+            env: Object.fromEntries(envNames.slice(0, 3).map(name => [name, process.env[name]!])), stderr: 'pipe',
+          });
+          transport.stderr?.on('data', () => {});
+          const client = new Client({ name: 'db-mcp-multi-database-test', version: '1.0.0' });
+          try {
+            await client.connect(transport);
+            const { tools } = await client.listTools();
+            const databasesTool = tools.find(tool => tool.name === 'list_databases');
+            const sourceSchema = databasesTool?.inputSchema.properties?.sourceId as { enum?: string[] } | undefined;
+            assert.deepEqual(sourceSchema?.enum, ['mysql', 'redis', 'mongo']);
+            assert.ok(tools.every(tool => tool.annotations?.readOnlyHint));
+            const call = async (name: string, args: Record<string, unknown>, denied?: 'SCOPE_DENIED' | 'INVALID_ARGUMENT') => {
+              const result = await client.callTool({ name, arguments: args });
+              assert.equal(result.isError, denied ? true : undefined);
+              const serialized = (result.content as Array<{ text: string }>)[0].text;
+              assert.ok(!serialized.includes(secret) && !serialized.includes('multi-private') && !serialized.includes('multi-ungranted'));
+              const body = JSON.parse(serialized);
+              if (denied) assert.equal(body.error.code, denied);
+              return body;
+            };
+            const discovered = await call('list_sources', {});
+            assert.deepEqual(discovered.sources.map((entry: { defaultDatabase: string | number }) => entry.defaultDatabase), ['test', redisDefault, 'test']);
+            for (const sourceId of ['mysql', 'mongo', 'redis']) {
+              const names: Array<number | string> = [];
+              let cursor: string | undefined;
+              do {
+                const page = await call('list_databases', { sourceId, limit: 1, ...(cursor === undefined ? {} : { cursor }) });
+                names.push(...page.rows.map((row: { database: string | number }) => row.database));
+                cursor = page.nextCursor;
+                assert.ok(names.length < 20);
+              } while (cursor);
+              if (sourceId === 'redis') assert.deepEqual(names, !explicit ? [0, 1, 4] : [0, 1]);
+              else assert.ok(names.includes('test') && names.includes('multi-reports'));
+            }
+            const mysqlArgs = { sourceId: 'mysql', table: 'reports', columns: ['name'], where: { id: 1 } };
+            const mongoArgs = { sourceId: 'mongo', collection: 'reports', filter: { id: 1 } };
+            const redisArgs = { sourceId: 'redis', key: 'tenant1:one' };
+            for (const [name, args] of [['mysql_select', mysqlArgs], ['mongodb_find_one', mongoArgs]] as const) {
+              assert.equal((await call(name, args)).rows[0].name, 'hello');
+              assert.equal((await call(name, { ...args, database: 'multi-reports' })).rows[0].name, 'multi-reports');
+              const denied = await call(name, { ...args, database: 'MULTI-PRIVATE' }, 'SCOPE_DENIED');
+              assert.equal(denied.error.details.reason, 'database_denied');
+              await call(name, { ...args, database: 'multi-ungranted' }, 'SCOPE_DENIED');
+            }
+            const values = await Promise.all([{}, { database: redisAlternate }, {}, { database: redisAlternate }].map(
+              options => call('redis_get', { ...redisArgs, ...options })));
+            const [defaultValue, alternateValue] = !explicit ? ['database-1', 'hello'] : ['hello', 'database-1'];
+            assert.deepEqual(values.map(value => Buffer.from(value.rows[0].value, 'base64').toString()),
+              [defaultValue, alternateValue, defaultValue, alternateValue]);
+            for (const database of [2, 3]) await call('redis_get', { ...redisArgs, database }, 'SCOPE_DENIED');
+            if (!explicit) {
+              const discoveredValue = await call('redis_get', { ...redisArgs, database: 4 });
+              assert.equal(Buffer.from(discoveredValue.rows[0].value, 'base64').toString(), 'database-4');
+            } else await call('redis_get', { ...redisArgs, database: 4 }, 'SCOPE_DENIED');
+
+            const page = await call('list_databases', { sourceId: 'mongo', limit: 1 });
+            assert.ok(page.nextCursor);
+            await call('list_databases', { sourceId: 'mysql', limit: 1, cursor: page.nextCursor }, 'INVALID_ARGUMENT');
+            const scan = { sourceId: 'redis', database: 0, prefix: 'tenant1:', limit: 1 };
+            const keys = await call('redis_keys', scan);
+            assert.ok(keys.nextCursor);
+            await call('redis_keys', { ...scan, database: 1, cursor: keys.nextCursor }, 'INVALID_ARGUMENT');
+            if (!explicit) {
+              await redisAdmin!.sendCommand(['ACL', 'SETUSER', 'reader', '-select', '+select|1', '+select|2', '+select|4']);
+              const listed = await call('list_databases', { sourceId: 'redis' });
+              assert.deepEqual(listed.rows.map((row: { database: number }) => row.database), [1, 4]);
+              await call('redis_get', { ...redisArgs, database: 0 }, 'SCOPE_DENIED');
+            }
+          } finally { await client.close(); await transport.close(); }
         });
-        transport.stderr?.on('data', () => {});
-        const client = new Client({ name: 'db-mcp-multi-database-test', version: '1.0.0' });
-        try {
-          await client.connect(transport);
-          const { tools } = await client.listTools();
-          const databasesTool = tools.find(tool => tool.name === 'list_databases');
-          const sourceSchema = databasesTool?.inputSchema.properties?.sourceId as { enum?: string[] } | undefined;
-          assert.deepEqual(sourceSchema?.enum, ['mysql', 'redis', 'mongo']);
-          assert.ok(tools.every(tool => tool.annotations?.readOnlyHint));
-          const call = async (name: string, args: Record<string, unknown>, denied?: 'SCOPE_DENIED' | 'INVALID_ARGUMENT') => {
-            const result = await client.callTool({ name, arguments: args });
-            assert.equal(result.isError, denied ? true : undefined);
-            const serialized = (result.content as Array<{ text: string }>)[0].text;
-            assert.ok(!serialized.includes(secret) && !serialized.includes('multi-private') && !serialized.includes('multi-ungranted'));
-            const body = JSON.parse(serialized);
-            if (denied) assert.equal(body.error.code, denied);
-            return body;
-          };
-          const discovered = await call('list_sources', {});
-          assert.deepEqual(discovered.sources.map((entry: { defaultDatabase: string | number }) => entry.defaultDatabase), ['test', 0, 'test']);
-          for (const sourceId of ['mysql', 'mongo', 'redis']) {
-            const names: Array<number | string> = [];
-            let cursor: string | undefined;
-            do {
-              const page = await call('list_databases', { sourceId, limit: 1, ...(cursor === undefined ? {} : { cursor }) });
-              names.push(...page.rows.map((row: { database: string | number }) => row.database));
-              cursor = page.nextCursor;
-              assert.ok(names.length < 20);
-            } while (cursor);
-            if (sourceId === 'redis') assert.deepEqual(names, [0, 1]);
-            else assert.ok(names.includes('test') && names.includes('multi-reports'));
-          }
-          const mysqlArgs = { sourceId: 'mysql', table: 'reports', columns: ['name'], where: { id: 1 } };
-          const mongoArgs = { sourceId: 'mongo', collection: 'reports', filter: { id: 1 } };
-          const redisArgs = { sourceId: 'redis', key: 'tenant1:one' };
-          for (const [name, args] of [['mysql_select', mysqlArgs], ['mongodb_find_one', mongoArgs]] as const) {
-            assert.equal((await call(name, args)).rows[0].name, 'hello');
-            assert.equal((await call(name, { ...args, database: 'multi-reports' })).rows[0].name, 'multi-reports');
-            const denied = await call(name, { ...args, database: 'MULTI-PRIVATE' }, 'SCOPE_DENIED');
-            assert.equal(denied.error.details.reason, 'database_denied');
-            await call(name, { ...args, database: 'multi-ungranted' }, 'SCOPE_DENIED');
-          }
-          const values = await Promise.all([{}, { database: 1 }, {}, { database: 1 }].map(
-            options => call('redis_get', { ...redisArgs, ...options })));
-          assert.deepEqual(values.map(value => Buffer.from(value.rows[0].value, 'base64').toString()),
-            ['hello', 'database-1', 'hello', 'database-1']);
-          for (const database of [2, 3]) await call('redis_get', { ...redisArgs, database }, 'SCOPE_DENIED');
-
-          const page = await call('list_databases', { sourceId: 'mongo', limit: 1 });
-          assert.ok(page.nextCursor);
-          await call('list_databases', { sourceId: 'mysql', limit: 1, cursor: page.nextCursor }, 'INVALID_ARGUMENT');
-          const scan = { sourceId: 'redis', prefix: 'tenant1:', limit: 1 };
-          const keys = await call('redis_keys', scan);
-          assert.ok(keys.nextCursor);
-          await call('redis_keys', { ...scan, database: 1, cursor: keys.nextCursor }, 'INVALID_ARGUMENT');
-        } finally { await client.close(); await transport.close(); }
       });
       await t.test('one private config file authenticates all three read-only sources with inline credentials', async () => {
         const privateDir = await mkdtemp(path.join(tmpdir(), 'db-mcp-inline-integration-'));
@@ -294,6 +313,71 @@ test('isolated real databases: TLS, native read-only grants, scopes, bounded dat
           ['redis_get', { sourceId: 'redis', key: 'tenant2:hidden' }], ['redis_keys', { sourceId: 'redis', prefix: '' }],
           ['redis_keys', { sourceId: 'redis', prefix: 'tenant1:', pattern: '*' }], ['mysql_select', { sourceId: 'redis', table: 'reports' }],
         ] as const) assert.equal((await dispatcher.call(name, args)).isError, true);
+      });
+      await t.test('MySQL diagnostics explain authorized selects and paginate only fully visible indexes', async () => {
+        await mysqlAdmin!.query('CREATE TABLE test.diagnostic_table (' +
+          'id INT PRIMARY KEY, label VARCHAR(32), private_value VARCHAR(32), ' +
+          'KEY ix_public (label), KEY ix_mixed (label, private_value), KEY ix_private (private_value))');
+        await mysqlAdmin!.query("INSERT INTO test.diagnostic_table VALUES (1, 'sample', 'private-fixture')");
+        await mysqlAdmin!.query('CREATE VIEW test.diagnostic_view AS SELECT id FROM test.diagnostic_table');
+        await mysqlAdmin!.query("CREATE USER 'diagnostic_reader'@'%' IDENTIFIED BY ?", [secret]);
+        await mysqlAdmin!.query("GRANT SELECT ON test.diagnostic_table TO 'diagnostic_reader'@'%'");
+        await mysqlAdmin!.query("GRANT SELECT, SHOW VIEW ON test.diagnostic_view TO 'diagnostic_reader'@'%'");
+        const original = config.sources.find(source => source.engine === 'mysql')!;
+        const access = { tables: ['diagnostic_table', 'diagnostic_view'], columns: { diagnostic_table: ['id', 'label'] } };
+        const source = { ...original, id: 'diagnostics', username: 'diagnostic_reader', excludeDatabases: ['multi-private'] };
+        const scoped = parseV2Config({ ...config, sources: [
+          { ...source, id: 'wide', access: {} },
+          { ...source, access },
+          { ...source, id: 'select_only', access: { ...access, allowedTools: ['mysql_select'] } },
+        ] });
+        const target = new SourceRegistry(scoped, createAdapterFactory());
+        try {
+          await target.initialize();
+          const application = new Dispatcher(target);
+          const run = async (name: string, args: Record<string, unknown>, error?: string) => {
+            const result = await application.call(name, { sourceId: 'diagnostics', table: 'diagnostic_table', ...args });
+            assert.equal(result.isError, error ? true : undefined, result.content[0].text);
+            const data = JSON.parse(result.content[0].text);
+            if (error) assert.equal(data.error.code, error);
+            return data;
+          };
+          const input = { columns: ['id'], where: { id: 1 }, limit: 1 };
+          const explained = await run('mysql_explain', { ...input, sourceId: 'wide' });
+          assert.equal(explained.truncated, false);
+          assert.equal(explained.rows[0].key, 'PRIMARY');
+          assert.equal(explained.rows[0].type, 'const');
+          assert.equal(Number(explained.rows[0].rows), 1);
+          const restricted = await run('mysql_explain', input);
+          assert.equal(restricted.rows[0].type, 'const');
+          assert.ok(!('key' in restricted.rows[0]) && !('possible_keys' in restricted.rows[0]));
+          await run('mysql_explain', { where: { private_value: 'fixture' } }, 'SCOPE_DENIED');
+          const view = await run('mysql_explain', { table: 'diagnostic_view' }, 'SCOPE_DENIED');
+          assert.equal(view.error.details.reason, 'explain_base_table_required');
+          await run('mysql_explain', { database: 'multi-private' }, 'SCOPE_DENIED');
+          await run('mysql_explain', { sourceId: 'select_only' }, 'SCOPE_DENIED');
+          await run('mysql_list_indexes', { table: 'hidden' }, 'SCOPE_DENIED');
+          await run('mysql_list_indexes', { sourceId: 'select_only' }, 'SCOPE_DENIED');
+
+          const first = await run('mysql_list_indexes', { limit: 1 });
+          assert.deepEqual(first.rows.map((row: { INDEX_NAME: string }) => row.INDEX_NAME), ['ix_public']);
+          assert.equal(first.rows[0].COLUMN_NAME, 'label');
+          assert.equal(Number(first.rows[0].NON_UNIQUE), 1);
+          assert.equal(typeof first.nextCursor, 'string');
+          const second = await run('mysql_list_indexes', { limit: 1, cursor: first.nextCursor });
+          assert.deepEqual(second.rows.map((row: { INDEX_NAME: string }) => row.INDEX_NAME), ['PRIMARY']);
+          assert.equal(second.rows[0].COLUMN_NAME, 'id');
+          assert.equal(second.nextCursor, undefined);
+          await run('mysql_list_indexes', { sourceId: 'wide', cursor: first.nextCursor }, 'INVALID_ARGUMENT');
+          const mixed = [];
+          let cursor: string | undefined;
+          do {
+            const page = await run('mysql_list_indexes', { sourceId: 'wide', limit: 2, ...(cursor ? { cursor } : {}) });
+            mixed.push(...page.rows.filter((row: { INDEX_NAME: string }) => row.INDEX_NAME === 'ix_mixed'));
+            cursor = page.nextCursor;
+          } while (cursor);
+          assert.deepEqual(mixed.map(row => [Number(row.SEQ_IN_INDEX), row.COLUMN_NAME]), [[1, 'label'], [2, 'private_value']]);
+        } finally { await target.close(); }
       });
       await t.test('Redis fragments distinguish exact lengths, continuation and end of value', async () => {
         const key = 'tenant1:fragment', emptyKey = 'tenant1:fragment-empty', missingKey = 'tenant1:fragment-missing';
@@ -493,15 +577,15 @@ test('isolated real databases: TLS, native read-only grants, scopes, bounded dat
             assert.deepEqual(await collection.find({}).sort({ _id: 1 }).toArray(), [{ _id: 'one', name: 'baseline' }]);
           };
           await assertNativeBaseline();
-          for (const explicit of [false, true]) {
-            const input = { version: 2, instance: { name: 'application-ro', transport: 'stdio', environment: 'test', tier: 'read_only' }, sources: [
-              { ...base, id: 'mysql_ro', engine: 'mysql', host: 'localhost', port: mysqlPort, database: 'test', username: 'app_writer', passwordRef: 'env:' + envNames[0], access: { tier: 'read_only', tables: ['app_ro_reports'], columns: { app_ro_reports: ['id', 'name'] } } },
-              { ...base, id: 'redis_ro', engine: 'redis', host: 'localhost', port: redisPort, username: 'app_writer', passwordRef: 'env:' + envNames[1], access: { tier: 'read_only', keyPrefixes: ['app_ro:'] } },
-              { ...base, id: 'mongo_ro', engine: 'mongodb', database: 'test', connectionStringRef: 'env:' + envNames[4], access: { tier: 'read_only', collections: ['app_ro_reports'], fields: { app_ro_reports: ['_id', 'name'] } } },
+          for (const singleDatabase of [false, true]) {
+            const input = { version: 4, instance: { name: 'application-ro', environment: 'test' }, sources: [
+              { ...base, id: 'mysql_ro', engine: 'mysql', host: 'localhost', port: mysqlPort, database: 'test', username: 'app_writer', passwordRef: 'env:' + envNames[0], access: { tables: ['app_ro_reports'], columns: { app_ro_reports: ['id', 'name'] } } },
+              { ...base, id: 'redis_ro', engine: 'redis', host: 'localhost', port: redisPort, username: 'app_writer', passwordRef: 'env:' + envNames[1], access: { keyPrefixes: ['app_ro:'] } },
+              { ...base, id: 'mongo_ro', engine: 'mongodb', database: 'test', connectionStringRef: 'env:' + envNames[4], access: { collections: ['app_ro_reports'], fields: { app_ro_reports: ['_id', 'name'] } } },
             ] };
-            if (!explicit) { Reflect.deleteProperty(input.instance, 'tier'); for (const source of input.sources) Reflect.deleteProperty(source.access, 'tier'); }
-            const scoped = parseV2Config(input);
-            assert.equal(scoped.instance.tier, 'read_only'); assert.ok(scoped.sources.every(source => source.access.tier === 'read_only'));
+            const scoped = parseV2Config({ ...input, sources: input.sources.map(source =>
+              singleDatabase ? { ...source, databaseScope: 'default' } : source) });
+            assert.equal(scoped.instance.journal, undefined); assert.ok(scoped.sources.every(source => !source.writes));
             const target = new SourceRegistry(scoped, createAdapterFactory());
             try {
               await target.initialize();
@@ -552,7 +636,8 @@ test('isolated real databases: TLS, native read-only grants, scopes, bounded dat
         await mysqlAdmin!.query('UPDATE test.app_ro_reports SET additional_field=? WHERE id=1', ['all-fields-visible']);
         await db.collection<{ _id: string; name: string; additional_field?: string }>('app_ro_reports')
           .updateOne({ _id: 'one' }, { $set: { additional_field: 'all-fields-visible' } });
-        const wideConfig = (writableIdentity: boolean, allowKeyspaceScan = false) => parseV2Config({ ...config, sources: config.sources.map(source => {
+        const wideConfig = (writableIdentity: boolean, allowKeyspaceScan = false) => parseV2Config({ ...config, sources: config.sources.map(original => {
+          const source = { ...original, databaseScope: 'default' };
           if (source.engine === 'mysql') return { ...source, username: writableIdentity ? 'app_writer' : 'reader', access: { readScope: 'database' } };
           if (source.engine === 'redis') return { ...source, username: 'default', access: { readScope: 'database', allowKeyspaceScan } };
           return { ...source, connectionStringRef: 'env:' + envNames[writableIdentity ? 4 : 2], access: { readScope: 'database' } };
@@ -634,7 +719,7 @@ test('isolated real databases: TLS, native read-only grants, scopes, bounded dat
         await mysqlAdmin!.query("INSERT INTO test.json_reports VALUES (1, JSON_OBJECT('amount', CAST('1234567890123456789.123456789' AS DECIMAL(28,9)), 'id', CAST('9007199254740993' AS UNSIGNED), 'text', '9007199254740993')), (2, JSON_ARRAY(CAST('0.1234567890123456789012345678' AS DECIMAL(28,28)), '世界')), (3, 'null'), (4, NULL), (5, JSON_QUOTE('quoted \"text\"'))");
         const source = config.sources.find(source => source.engine === 'mysql')!;
         const selected = parseV2Config({ ...config, sources: [{ ...source, budgets: { ...source.budgets, maxRows: 10 },
-          access: { tier: 'read_only', tables: ['json_reports'], columns: { json_reports: ['id', 'payload'] } } }] });
+          access: { tables: ['json_reports'], columns: { json_reports: ['id', 'payload'] } } }] });
         const target = new SourceRegistry(selected, createAdapterFactory());
         try {
           await target.initialize();
@@ -838,7 +923,7 @@ test('isolated real databases: TLS, native read-only grants, scopes, bounded dat
           [['profile.name'], { profile: { name: 'hello' } }],
         ] as const) {
           const scoped = parseV2Config({ ...config, sources: [{ ...base, id: 'mongo_nested', engine: 'mongodb', database: 'test', connectionStringRef: 'env:' + envNames[3],
-            access: { tier: 'read_only', collections: ['nested_reports'], fields: { nested_reports: [...fields] } } }] });
+            access: { collections: ['nested_reports'], fields: { nested_reports: [...fields] } } }] });
           const target = new SourceRegistry(scoped, createAdapterFactory()); await target.initialize();
           try {
             const nested = new Dispatcher(target);
@@ -863,7 +948,7 @@ test('isolated real databases: TLS, native read-only grants, scopes, bounded dat
         await mysqlAdmin!.query('CREATE VIEW test.v_slow AS SELECT SLEEP(2) AS waiting');
         await mysqlAdmin!.query("GRANT SELECT ON test.v_slow TO 'reader'@'%'");
         const source = config.sources.find(s => s.engine === 'mysql')!;
-        const scoped = parseV2Config({ ...config, sources: [{ ...source, access: { tier: 'read_only', tables: ['v_slow'], columns: { v_slow: ['waiting'] } } }] });
+        const scoped = parseV2Config({ ...config, sources: [{ ...source, access: { tables: ['v_slow'], columns: { v_slow: ['waiting'] } } }] });
         const target = new SourceRegistry(scoped, createAdapterFactory()); await target.initialize();
         try {
           const controller = new AbortController();

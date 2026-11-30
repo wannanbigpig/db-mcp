@@ -6,11 +6,10 @@ import { mongoPreview, mongoWrite } from '../runtime/adapters/mongodb.js';
 import type { MongoWritePlan } from '../runtime/write-policy.js';
 
 const source = parseV2Config({
-  version: 2,
-  instance: { name: 'mongo-version', environment: 'test', transport: 'stdio', tier: 'read_write', journal: { directory: '/tmp/db-mcp-mongo-version-fixture' } },
+  version: 4,
+  instance: { name: 'mongo-version', environment: 'test', journal: { directory: '/tmp/db-mcp-mongo-version-fixture' } },
   sources: [{ id: 'mongo', engine: 'mongodb', database: 'test', connectionStringRef: 'env:UNUSED_FIXTURE',
-    tls: { mode: 'disabled' }, access: { tier: 'read_write', collections: ['items'], fields: { items: ['_id', 'version', 'name'] },
-      writes: { collections: { items: { versionColumn: 'version', writableColumns: ['name'], allowUpdate: true } } } } }],
+    tls: { mode: 'disabled' }, access: { collections: ['items'], fields: { items: ['_id', 'version', 'name'] } }, writes: { actions: ['update'] } }],
 }).sources[0];
 assert.equal(source.engine, 'mongodb');
 

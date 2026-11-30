@@ -13,7 +13,7 @@ import { SourceRegistry } from '../runtime/sources.js';
 
 const ssh = { host: 'bastion.example', username: 'tunnel', hostKeySha256: 'SHA256:' + Buffer.alloc(32).toString('base64').replace(/=+$/, ''),
   auth: { method: 'password', passwordRef: 'env:DB_MCP_SSH_CONFIG_TEST' } };
-const input = () => ({ version: 2, instance: { name: 'ssh-test', environment: 'production', transport: 'stdio' }, sources: [{
+const input = () => ({ version: 4, instance: { name: 'ssh-test', environment: 'production' }, sources: [{
   id: 'mysql', engine: 'mysql', host: 'db.internal.example', database: 'reporting', username: 'reader',
   passwordRef: 'env:DB_MCP_SSH_CONFIG_TEST', tls: { mode: 'verify_identity' }, access: {}, ssh: structuredClone(ssh),
 }] });
@@ -26,7 +26,7 @@ test('SSH is optional and preserves the fixed database and read-only defaults', 
   const value = config.sources[0].ssh!;
   assert.ok('hostKeySha256' in value);
   assert.equal(value.port, 22);
-  assert.equal(config.sources[0].access.tier, 'read_only');
+  assert.equal(config.sources[0].writes, undefined);
   assert.ok(Object.isFrozen(value.auth));
   const direct = input(); Reflect.deleteProperty(direct.sources[0], 'ssh');
   assert.equal(Reflect.get(parseV2Config(direct).sources[0], 'ssh'), undefined);

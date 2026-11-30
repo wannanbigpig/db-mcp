@@ -35,7 +35,7 @@ export function validateMongoTarget(uri: string, source: EngineSource<'mongodb'>
     }
     if (parsed.searchParams.has('directConnection') && parsed.searchParams.get('directConnection') !== 'true') throw new Error();
     const target = mongoTcpTarget(uri);
-    if (source.access.tier === 'read_write' && source.tls.mode === 'disabled' && (config.instance.environment === 'production' ||
+    if (source.writes && source.tls.mode === 'disabled' && (config.instance.environment === 'production' ||
         !['127.0.0.1', '::1', 'localhost'].includes(target.host))) throw new Error();
     return target;
   } catch { throw new SafeError('INVALID_CONFIG'); }
@@ -113,7 +113,7 @@ export class MongoReadAdapter implements ReadAdapter {
       waitQueueTimeoutMS: source.budgets.queueTimeoutMs, socketTimeoutMS: source.budgets.queryTimeoutMs,
       maxIdleTimeMS: 30000,
     });
-    if (source.access.tier === 'read_write') this.writer = {
+    if (source.writes) this.writer = {
       preview: async (plan, signal) => {
         if (plan.engine !== 'mongodb') throw new SafeError('SCOPE_DENIED');
         return mongoPreview(this.client, source, plan, signal);
@@ -248,8 +248,10 @@ function mongoVersionOf(value: unknown): number {
   return value;
 }
 
-async function mongoMetadata(client: MongoClient, source: EngineSource<'mongodb'>, target: string, signal: AbortSignal) {
-  const db = client.db(source.database);
+async function mongoMetadata(client: MongoClient, source: EngineSource<'mongodb'>, plan: MongoWritePlan, signal: AbortSignal) {
+  const database = plan.database ?? source.database;
+  const { target } = plan;
+  const db = client.db(database);
   const collections = await db.listCollections({ name: target }, { nameOnly: false, maxTimeMS: source.budgets.queryTimeoutMs, signal }).toArray();
   if (collections.length !== 1 || collections[0].type !== 'collection' || !collections[0].info?.uuid || collections[0].options?.clusteredIndex || collections[0].options?.timeseries) throw new SafeError('SCHEMA_UNSAFE');
   const indexes: Document[] = [];
@@ -257,12 +259,12 @@ async function mongoMetadata(client: MongoClient, source: EngineSource<'mongodb'
   try { for await (const index of cursor) { check(signal); indexes.push(index); if (indexes.length > 128) throw new SafeError('SCHEMA_UNSAFE'); } }
   finally { await cursor.close().catch(() => {}); }
   if (!indexes.some(i => i.name === '_id_' && Object.keys(i.key).length === 1 && i.key._id === 1 && !i.partialFilterExpression && !i.sparse && (!i.collation || i.collation.locale === 'simple'))) throw new SafeError('SCHEMA_UNSAFE');
-  return digest({ collection: collections[0], indexes });
+  return digest({ database, collection: collections[0], indexes });
 }
 
 export async function mongoPreview(client: MongoClient, source: EngineSource<'mongodb'>, plan: MongoWritePlan, signal: AbortSignal): Promise<WritePreview> {
-  const fingerprint = await mongoMetadata(client, source, plan.target, signal);
-  const row = await client.db(source.database).collection(plan.target).findOne({ _id: mongoKey(plan.key._id) } as Document,
+  const fingerprint = await mongoMetadata(client, source, plan, signal);
+  const row = await client.db(plan.database ?? source.database).collection(plan.target).findOne({ _id: mongoKey(plan.key._id) } as Document,
     { projection: { [plan.versionColumn]: 1 }, useBigInt64: true, maxTimeMS: source.budgets.queryTimeoutMs, signal, collation: { locale: 'simple' } });
   return { fingerprint, condition: plan.action === 'insert' ? row ? 'conflict' : 'match' : !row ? 'missing' : mongoVersionOf(row[plan.versionColumn]) === plan.expectedVersion ? 'match' : 'conflict' };
 }
@@ -270,7 +272,7 @@ export async function mongoPreview(client: MongoClient, source: EngineSource<'mo
 export async function mongoWrite(client: MongoClient, source: EngineSource<'mongodb'>, plan: MongoWritePlan,
   fingerprint: string, signal: AbortSignal, hooks: WriteHooks): Promise<WriteOutcome> {
   const session = client.startSession(); let sent = false, committing = false;
-  const db = client.db(source.database), collection = db.collection(plan.target);
+  const db = client.db(plan.database ?? source.database), collection = db.collection(plan.target);
   try {
     check(signal); session.startTransaction({ readConcern: { level: 'snapshot' }, writeConcern: { w: 'majority', j: true, wtimeoutMS: source.budgets.queryTimeoutMs }, maxCommitTimeMS: source.budgets.queryTimeoutMs });
     const id = mongoKey(plan.key._id);
@@ -278,7 +280,7 @@ export async function mongoWrite(client: MongoClient, source: EngineSource<'mong
     // transparently switch this transaction to a new collection generation.
     const row = await collection.findOne({ _id: id } as Document, { session, signal, maxTimeMS: source.budgets.queryTimeoutMs,
       projection: { [plan.versionColumn]: 1 }, useBigInt64: true, collation: { locale: 'simple' } });
-    if (await mongoMetadata(client, source, plan.target, signal) !== fingerprint) throw new SafeError('SCHEMA_CHANGED');
+    if (await mongoMetadata(client, source, plan, signal) !== fingerprint) throw new SafeError('SCHEMA_CHANGED');
     if (plan.action !== 'insert' && !row) throw new SafeError('TARGET_NOT_FOUND');
     if (plan.action === 'insert' ? !!row : mongoVersionOf(row![plan.versionColumn]) !== plan.expectedVersion) throw new SafeError('VERSION_CONFLICT');
     const unchanged = plan.action === 'update' && await collection.findOne({ _id: id, [plan.versionColumn]: plan.expectedVersion,

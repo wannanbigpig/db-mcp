@@ -4,12 +4,23 @@ import ssh2, { type Connection, type ServerChannel, type TcpipRequestInfo } from
 import type { PinnedSshConfig } from '../../config/v2.js';
 const { Server, utils } = ssh2;
 
-const hostKey = utils.generateKeyPairSync('ed25519');
-export const clientKey = utils.generateKeyPairSync('ed25519', { passphrase: 'fixture-key-passphrase', cipher: 'aes256-cbc', rounds: 1 });
-export const localClientKey = utils.generateKeyPairSync('ed25519');
-const parsed = utils.parseKey(hostKey.private);
-if (parsed instanceof Error || Array.isArray(parsed)) throw new Error('Fixture host key failed');
-const fingerprint = 'SHA256:' + createHash('sha256').update(parsed.getPublicSSH()).digest('base64').replace(/=+$/, '');
+export function fixtureKey(options?: Parameters<typeof utils.generateKeyPairSync>[1]) {
+  const passphrase = options && 'passphrase' in options ? options.passphrase : undefined;
+  for (let attempt = 0; attempt < 5; attempt++) {
+    const key = utils.generateKeyPairSync('ed25519', options);
+    const parsed = utils.parseKey(key.private, passphrase);
+    // ssh2 1.17 may trim a leading zero from a generated Ed25519 public key.
+    if (parsed instanceof Error && parsed.message === 'Malformed OpenSSH private key') continue;
+    if (parsed instanceof Error || Array.isArray(parsed)) throw new Error('Fixture SSH key failed');
+    return { key, parsed };
+  }
+  throw new Error('Fixture SSH key generation exhausted');
+}
+
+const { key: hostKey, parsed: parsedHostKey } = fixtureKey();
+export const clientKey = fixtureKey({ passphrase: 'fixture-key-passphrase', cipher: 'aes256-cbc', rounds: 1 }).key;
+export const localClientKey = fixtureKey().key;
+const fingerprint = 'SHA256:' + createHash('sha256').update(parsedHostKey.getPublicSSH()).digest('base64').replace(/=+$/, '');
 const publicKey = utils.parseKey(clientKey.public);
 if (publicKey instanceof Error || Array.isArray(publicKey)) throw new Error('Fixture client key failed');
 const verifiedKey = publicKey;

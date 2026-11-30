@@ -62,11 +62,11 @@ test('Redis commits preserve definite ACL rejections and keep unrecognized error
   const address = server.address();
   assert.ok(address && typeof address === 'object');
   const config = parseV2Config({
-    version: 2,
-    instance: { name: 'redis-write-outcome', transport: 'stdio', environment: 'test', tier: 'read_write', journal: { directory } },
+    version: 4,
+    instance: { name: 'redis-write-outcome', environment: 'test', journal: { directory } },
     sources: [{ id: 'cache', engine: 'redis', host: '127.0.0.1', port: address.port, username: 'writer',
       passwordRef: 'env:UNUSED_REDIS_FIXTURE', tls: { mode: 'disabled' },
-      access: { tier: 'read_write', keyPrefixes: ['fixture:'], writes: { allowCreate: true } } }],
+      access: { keyPrefixes: ['fixture:'] }, writes: { actions: ['insert'] } }],
   });
   const source = config.sources[0];
   assert.equal(source.engine, 'redis');

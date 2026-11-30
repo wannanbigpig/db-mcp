@@ -21,11 +21,9 @@ for (const phase of ['read', 'preview', 'commit'] as const) test('a source waiti
       const source = { engine: 'mysql', host: 'localhost', database: 'test', username: 'writer',
         passwordRef: 'env:UNUSED_ADMISSION_FIXTURE', tls: { mode: 'disabled' },
         budgets: { maxConcurrent: 1, maxConnections: 1, maxQueued: 2, queueTimeoutMs: 1000 },
-        access: { tier: 'read_write', tables: ['items'], columns: { items: ['id', 'version', 'name'] },
-          writes: { metadataGuard: 'guard', tables: { items: { keyColumns: ['id'], versionColumn: 'version',
-            writableColumns: ['name'], allowUpdate: true } } } } };
-      const config = parseV2Config({ version: 2, instance: { name: 'admission', transport: 'stdio', environment: 'test',
-        tier: 'read_write', journal: { directory: dir }, budgets: { maxConcurrent: 2, maxQueued: 2 } }, sources: [
+        access: { tables: ['items'], columns: { items: ['id', 'version', 'name'] } }, writes: { actions: ['update'], metadataGuard: 'guard' } };
+      const config = parseV2Config({ version: 4, instance: { name: 'admission', environment: 'test',
+        journal: { directory: dir }, budgets: { maxConcurrent: 2, maxQueued: 2 } }, sources: [
         { ...source, id: 'a' }, { ...source, id: 'b', budgets: { ...source.budgets, queueTimeoutMs: 50 } },
       ] });
       const wait = async (id: string) => { if (hold && id === 'a') { entered(); await blocked; } };
@@ -70,11 +68,10 @@ for (const phase of ['read', 'preview', 'commit'] as const) test('a source waiti
 
 test('write commits preserve queue timeout and overflow codes without sending a write', { timeout: 7000 }, async () => {
   const dir = await mkdtemp(path.join(tmpdir(), 'db-mcp-commit-admission-'));
-  const config = parseV2Config({ version: 2, instance: { name: 'admission', transport: 'stdio',
-    environment: 'test', tier: 'read_write', journal: { directory: dir } }, sources: [{
+  const config = parseV2Config({ version: 4, instance: { name: 'admission', environment: 'test', journal: { directory: dir } }, sources: [{
     id: 'cache', engine: 'redis', host: 'localhost', username: 'writer', passwordRef: 'env:UNUSED_ADMISSION_FIXTURE',
     tls: { mode: 'disabled' }, budgets: { maxConcurrent: 1, maxConnections: 1, maxQueued: 1, queueTimeoutMs: 1000 },
-    access: { tier: 'read_write', keyPrefixes: ['fixture:'], writes: { allowCreate: true } },
+    access: { keyPrefixes: ['fixture:'] }, writes: { actions: ['insert'] },
   }] });
   let writes = 0;
   const registry = new SourceRegistry(config, async () => ({
