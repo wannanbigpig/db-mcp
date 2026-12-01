@@ -145,7 +145,8 @@ export class MongoReadAdapter implements ReadAdapter {
     await this.client.db(this.source.database).command({ ping: 1 });
     if (this.writer) {
       const hello = await this.client.db('admin').command({ hello: 1 });
-      if (!hello.setName || !hello.isWritablePrimary || hello.msg === 'isdbgrid') throw new SafeError('SCHEMA_UNSAFE');
+      if (!hello.setName || hello.msg === 'isdbgrid' || hello.arbiterOnly) throw new SafeError('SCHEMA_UNSAFE');
+      if (!hello.isWritablePrimary) throw new SafeError('SOURCE_UNAVAILABLE');
     }
     if (this.source.ssh) this.client.on('serverHeartbeatFailed', this.reportHeartbeatFailure);
   }
@@ -309,10 +310,11 @@ export async function mongoWrite(client: MongoClient, source: EngineSource<'mong
     return { state: 'success', directAffected: 1, effect: plan.action === 'insert' ? 'inserted' : plan.action === 'update' ? 'updated' : 'deleted',
       ...(plan.action !== 'delete' ? { version: plan.action === 'insert' ? mongoInitialVersion : plan.expectedVersion + mongoVersionIncrement } : {}) };
   } catch (error) {
-    // Duplicate-key errors abort the server transaction. The session cleanup
-    // may receive NoSuchTransaction, but this DML never reached COMMIT.
-    if (sent && !committing && error instanceof MongoServerError && error.code === 11000) {
-      return { state: 'failed', code: 'WRITE_REJECTED', directAffected: 0 };
+    // Both errors abort the server transaction during DML. Subsequent cleanup
+    // may receive NoSuchTransaction even though the server already rejected the write.
+    if (sent && !committing && error instanceof MongoServerError) {
+      if (error.code === 112) return { state: 'failed', code: 'VERSION_CONFLICT', directAffected: 0 };
+      if (error.code === 11000) return { state: 'failed', code: 'WRITE_REJECTED', directAffected: 0 };
     }
     let rolledBack = false;
     if (!committing && !signal.aborted) { try { await db.admin().command({ abortTransaction: 1 }, { session, signal }); rolledBack = true; } catch { /* ambiguous */ } }

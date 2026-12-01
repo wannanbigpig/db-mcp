@@ -218,6 +218,16 @@ test('local --check reports safe diagnostics and effective tools while schema pr
     assert.equal(checked.stdout, ''); assert.ok(checked.stderr.includes('CONFIG_VALID'));
     assert.ok(checked.stderr.includes('effective_configuration')); assert.ok(checked.stderr.includes('mysql_select'));
     assert.doesNotMatch(checked.stderr, /PRIVATE_|mysql_prepare_write/);
+    if (process.getuid) {
+      const writable = { ...valid, instance: { ...valid.instance, journal: { directory } },
+        sources: [{ ...valid.sources[0], writes: { actions: ['update'] } }, { ...valid.sources[0], id: 'readonly' }] };
+      await writeFile(filename, JSON.stringify(writable));
+      const writeCheck = await execute(process.execPath, ['--import', 'tsx', entry, '--config', filename, '--check'], { env });
+      const effective = JSON.parse(writeCheck.stderr.split('\n').find(line => line.startsWith('{'))!);
+      assert.deepEqual(effective.sources.map((source: { tools: string[] }) => source.tools), [
+        ['mysql_select', 'mysql_prepare_write', 'commit_write', 'operation_status'], ['mysql_select'],
+      ]);
+    }
     for (const [tool, reason] of [['redis_get', 'TOOL_ENGINE_MISMATCH'], ['PRIVATE_UNKNOWN_TOOL', 'UNKNOWN_TOOL']]) {
       const invalid = { ...valid, sources: [{ ...valid.sources[0], access: { allowedTools: ['mysql_select', tool] } }] };
       await writeFile(filename, JSON.stringify(invalid));

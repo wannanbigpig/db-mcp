@@ -122,10 +122,11 @@ test('a cold SSH connection does not block unrelated sources, and shutdown close
     { ...source('background'), ssh, required: false }, source('required'), { ...source('optionalDirect'), required: false },
   ] });
   const late = deferred<ReadAdapter>();
+  const finishClose = deferred<void>();
   const started: string[] = [];
   let connected = 0, closed = 0;
   const lateAdapter: ReadAdapter = {
-    async connect() { connected++; }, async close() { closed++; }, async *read() {},
+    async connect() { connected++; }, async close() { closed++; await finishClose.promise; }, async *read() {},
   };
   const registry = new SourceRegistry(config, async ({ id }) => {
     started.push(id);
@@ -143,9 +144,12 @@ test('a cold SSH connection does not block unrelated sources, and shutdown close
     await new Promise<void>(resolve => setImmediate(resolve));
     assert.equal(shutdownFinished, false);
     late.resolve(lateAdapter);
+    await until(() => closed === 1);
+    assert.equal(shutdownFinished, false, 'shutdown must await the late adapter cleanup');
+    finishClose.resolve();
     await shutdown;
     assert.equal(connected, 0); assert.equal(closed, 1);
-  } finally { late.resolve(lateAdapter); await starting; await registry.close(); }
+  } finally { late.resolve(lateAdapter); finishClose.resolve(); await starting; await registry.close(); }
 });
 
 test('a failed first connection does not start any other sources', async () => {

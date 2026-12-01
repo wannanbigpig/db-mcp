@@ -93,6 +93,63 @@ test('queries share a cold connection and evict idle sources only after their ad
   }
 });
 
+test('smaller connections can use spare capacity without indefinitely overtaking a larger waiter', async () => {
+  const mysql = (id: string, weight: number) => ({
+    id, engine: 'mysql', host: '127.0.0.1', username: 'reader', database: 'fixture',
+    passwordRef: 'env:UNUSED', tls: { mode: 'disabled' }, budgets: { maxConnections: weight, maxQueued: 1 },
+  });
+  const config = parseV2Config({ version: 4, instance: { ...instance, budgets: { maxConnections: 3, maxQueued: 1 } },
+    sources: [mysql('busy', 2), mysql('large', 2), ...['s1', 's2', 's3', 's4'].map(id => mysql(id, 1))] });
+  const registry = new SourceRegistry(config, async () => ({ async connect() {}, async close() {}, async *read() {} }));
+  const acquire = (id: string) => registry.acquire(id, new AbortController().signal);
+  const busy = await acquire('busy');
+  const large = acquire('large');
+  void large.catch(() => {});
+  try {
+    for (const id of ['s1', 's2', 's3']) {
+      (await acquire(id)).release();
+      // The idle source relinquishes its reservation before the next arrival.
+      await new Promise<void>(resolve => setImmediate(resolve));
+    }
+    assert.equal(registry.connectionStatus().queued, 1);
+    await assert.rejects(acquire('s4'), { code: 'BUDGET_EXCEEDED' });
+    busy.release();
+    (await large).release();
+    (await acquire('s4')).release();
+  } finally { await registry.close(); }
+});
+
+test('adapter preparation times out while its reservation lasts through late cleanup', async () => {
+  const config = parseV2Config({ version: 4, instance: { ...instance, budgets: { maxConnections: 1 } },
+    sources: [{ ...cache('slow'), budgets: { connectTimeoutMs: 15 } }, cache('next')] });
+  const preparing = deferred(), finishPreparation = deferred(), closing = deferred(), finishClose = deferred();
+  const connected: string[] = [];
+  const registry = new SourceRegistry(config, async ({ id }) => {
+    if (id === 'slow') { preparing.resolve(); await finishPreparation.promise; }
+    return {
+      async connect() { connected.push(id); }, async *read() {},
+      async close() { if (id === 'slow') { closing.resolve(); await finishClose.promise; } },
+    };
+  });
+  const acquire = (id: string) => registry.acquire(id, new AbortController().signal);
+  const slow = acquire('slow').then(() => 'connected', error => error.code);
+  let guard: NodeJS.Timeout | undefined;
+  try {
+    await preparing.promise;
+    const timeout = new Promise<string>(resolve => { guard = setTimeout(() => resolve('still_waiting'), 500); });
+    assert.equal(await Promise.race([slow, timeout]), 'SOURCE_UNAVAILABLE');
+    assert.equal(registry.connectionStatus().reserved, 1);
+    const next = acquire('next');
+    finishPreparation.resolve(); await closing.promise;
+    assert.deepEqual(connected, []);
+    assert.deepEqual(registry.connectionStatus(), { reserved: 1, queued: 1, maxConnections: 1 });
+    finishClose.resolve(); (await next).release();
+    assert.deepEqual(connected, ['next']);
+  } finally {
+    clearTimeout(guard); finishPreparation.resolve(); finishClose.resolve(); await registry.close();
+  }
+});
+
 test('a cancelled cold request releases its reservation only after connection cleanup', { timeout: 4000 }, async () => {
   const config = parseV2Config({ version: 4, instance: { ...instance, budgets: { maxConnections: 1 } },
     sources: ['a', 'b'].map(cache) });
@@ -219,6 +276,34 @@ test('commit confirms the preview source after the session switches sources', { 
   } finally {
     await operations.stop();
     await rm(directory, { recursive: true, force: true });
+  }
+});
+
+test('cancelling the request that opened a source form lets remaining requests choose again', async () => {
+  const config = parseV2Config({ version: 4, instance, sources: ['a', 'b'].map(cache) });
+  const registry = new SourceRegistry(config, async () => assert.fail('selection must not connect'));
+  const dispatcher = new Dispatcher(registry);
+  const owner = new AbortController();
+  const firstForm = deferred(), lateAnswer = deferred();
+  const first = dispatcher.call('select_source', {}, owner.signal, undefined, async () => {
+    firstForm.resolve();
+    await lateAnswer.promise;
+    return 'a';
+  });
+  try {
+    await firstForm.promise;
+    let replacementForms = 0;
+    const chooseAgain = async () => { replacementForms++; return 'b'; };
+    const waiting = [1, 2].map(() => dispatcher.call('select_source', {}, undefined, undefined, chooseAgain));
+    owner.abort();
+    lateAnswer.resolve();
+    assert.equal(parse(await first).error.code, 'REQUEST_CANCELLED');
+    for (const result of await Promise.all(waiting)) assert.equal(parse(result).sourceId, 'b');
+    assert.equal(replacementForms, 1);
+    assert.equal(parse(await dispatcher.call('list_sources', {})).selectedSourceId, 'b');
+  } finally {
+    lateAnswer.resolve();
+    await registry.close();
   }
 });
 

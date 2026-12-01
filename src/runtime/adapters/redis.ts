@@ -79,10 +79,10 @@ export class RedisReadAdapter implements ReadAdapter {
           if (!['inserted','updated','deleted','no_change'].includes(reply[0])) return { state: 'unknown_outcome', code: 'WRITE_OUTCOME_UNKNOWN' };
           return { state: 'success', directAffected: reply[0] === 'no_change' ? 0 : 1, effect: reply[0] as WriteOutcome['effect'] };
         } catch (error) {
-          // Redis checks ACLs before EVAL or the denied Redis command runs.
-          // This fixed script has at most one mutating command and no commands after it.
+          // ACL and read-only replica rejections occur before the denied command takes effect.
+          // The fixed script performs at most one mutation, as its last Redis command.
           if (sent && error instanceof ErrorReply &&
-              /^(?:NOPERM(?: |$)|ERR (?:ACL failure in script: |The user executing the script can't run this command or subcommand\b))/.test(error.message)) {
+              /^(?:(?:NOPERM|READONLY)(?: |$)|ERR (?:ACL failure in script: |The user executing the script can't run this command or subcommand\b))/.test(error.message)) {
             return { state: 'failed', code: 'WRITE_REJECTED', directAffected: 0 };
           }
           return { state: sent ? 'unknown_outcome' : 'not_started',

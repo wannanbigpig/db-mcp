@@ -72,6 +72,22 @@ test('MySQL table allowlists distinguish absent column entries from same-named p
   assert.equal(authorize(restricted, 'mysql_select', { table: 'hasOwnProperty' }).fields, undefined);
 });
 
+test('MongoDB read selectors can narrow an authorized parent to a descendant', () => {
+  const source = parseV2Config(input('mongodb', { collections: ['reports'], fields: { reports: ['profile.contact'] } })).sources[0];
+  const selectors = (field: string) => [
+    { fields: [field] }, { filter: { [field]: 'sample' } }, { orderBy: [{ field, direction: 'asc' }] },
+  ];
+  for (const selector of selectors('profile.contact.email')) {
+    const result = authorize(source, 'mongodb_find', { collection: 'reports', ...selector });
+    assert.deepEqual(result.fields, selector.fields ?? ['profile.contact']);
+  }
+  for (const field of ['profile', 'profile.contactDetails.email', 'profile.location', 'profile.contact.0']) {
+    for (const selector of selectors(field)) {
+      assert.throws(() => authorize(source, 'mongodb_find', { collection: 'reports', ...selector }), { code: 'SCOPE_DENIED' });
+    }
+  }
+});
+
 test('empty old restrictions or invalid scope modes never silently become unrestricted reads', () => {
   for (const engine of ['mysql', 'mongodb', 'redis'] as const) {
     for (const readScope of [null, false, '', 'all', 'admin']) {

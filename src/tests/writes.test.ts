@@ -60,6 +60,22 @@ test('write profile is non-production, explicit, precise and never grants delete
   }
 });
 
+test('MySQL table-level write access honors per-table column overrides and enabled actions', () => {
+  const config = configuration('/tmp/db-mcp-table-grants');
+  const source = parseV2Config({ ...config, sources: [{ ...config.sources[0], access: {
+    tables: ['items', 'restricted'], columns: { restricted: ['id', 'version', 'name'] },
+  } }] }).sources[0];
+  const update = { table: 'items', key: { id: 1 }, action: 'update', expectedVersion: 0, values: { amount: 5 } };
+  const authorize = (args: Record<string, unknown>) => authorizeWrite(source, 'mysql_prepare_write', args);
+  assert.equal(authorize(update).action, 'update');
+  assert.equal(authorize({ table: 'items', key: update.key, action: 'insert', values: update.values }).action, 'insert');
+  assert.equal(authorize({ ...update, table: 'restricted', values: { name: 'next' } }).action, 'update');
+  for (const change of [{ table: 'restricted' }, { table: 'other' }, { action: 'delete', values: undefined },
+    { values: { id: 2 } }, { values: { version: 1 } }]) {
+    assert.throws(() => authorize({ ...update, ...change }), { code: 'SCOPE_DENIED' });
+  }
+});
+
 test('write-enabled sources still require TLS for non-loopback targets', () => {
   const input = configuration('/tmp/db-mcp-remote-writer-test');
   const mysql = { ...input.sources[0], host: 'remote.example' };
@@ -173,6 +189,23 @@ test('each engine independently opts into one write action without granting the 
       }
     }
   }
+});
+
+test('Redis expected TTL accepts long existing expirations while new expirations keep their own limits', () => {
+  const source = parseV2Config({ ...configuration('/tmp/db-mcp-ttl-test'), sources: [{
+    id: 'cache', engine: 'redis', host: 'localhost', username: 'writer', passwordRef: 'env:TEST_PASSWORD',
+    tls: { mode: 'disabled' }, writes: { actions: ['update'], maxTtlSeconds: 60 },
+  }] }).sources[0];
+  const tool = definitions.find(tool => tool.name === 'redis_prepare_write')!;
+  const expectedTtl = { mode: 'expiring', minMs: 30 * 86400000, maxMs: Number.MAX_SAFE_INTEGER };
+  const input = { sourceId: source.id, key: 'long-lived', action: 'replace', expectedValue: 'old', value: 'new',
+    expectedTtl, ttl: { mode: 'keep' } };
+  assert.equal(tool.schema.safeParse(input).success, true);
+  assert.equal(authorizeWrite(source, tool.name, input).action, 'replace');
+  assert.equal(tool.schema.safeParse({ ...input, expectedTtl: { ...expectedTtl, maxMs: Number.MAX_SAFE_INTEGER + 1 } }).success, false);
+  assert.throws(() => authorizeWrite(source, tool.name, { ...input, expectedTtl: { ...expectedTtl, maxMs: 1 } }), { code: 'INVALID_ARGUMENT' });
+  assert.throws(() => authorizeWrite(source, tool.name, { ...input, ttl: { mode: 'expire', seconds: 61 } }), { code: 'INVALID_ARGUMENT' });
+  assert.equal(tool.schema.safeParse({ ...input, ttl: { mode: 'expire', seconds: 604801 } }).success, false);
 });
 
 test('Redis preview never uses unbounded GET after a racy STRLEN observation', async () => {

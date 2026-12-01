@@ -88,8 +88,11 @@ export function authorizeWrite(source: SourceConfig, tool: string, input: Record
   if (source.access.readScope === 'allowlist') {
     const targets = source.engine === 'mysql' ? source.access.tables : source.access.collections;
     const readable = source.engine === 'mysql' ? source.access.columns : source.access.fields;
-    if (!targets.includes(target) || !Object.hasOwn(readable, target) ||
-        [...keys, versionColumn, ...fields].some(name => !readable[target].includes(name))) throw new SafeError('SCOPE_DENIED');
+    if (!targets.includes(target)) throw new SafeError('SCOPE_DENIED');
+    if (Object.hasOwn(readable, target)) {
+      const allowed = readable[target];
+      if ([...keys, versionColumn, ...fields].some(name => !allowed.includes(name))) throw new SafeError('SCOPE_DENIED');
+    } else if (source.engine === 'mongodb') throw new SafeError('SCOPE_DENIED');
   }
   if (action !== 'insert' && (!Number.isSafeInteger(input.expectedVersion) || Number(input.expectedVersion) < 0)) throw new SafeError('INVALID_ARGUMENT');
   if (action === 'insert' && input.expectedVersion !== undefined) throw new SafeError('INVALID_ARGUMENT');

@@ -51,7 +51,7 @@ function checkShape(value: unknown, depth = 0): void {
 export class Dispatcher {
   private readonly cursors = new ListCursors();
   private selectedSourceId?: string;
-  private pendingSelection?: Promise<string>;
+  private pendingSelection?: { owner: AbortSignal; result: Promise<string> };
 
   constructor(private readonly registry: SourceRegistry, private readonly audit: AuditSink = () => {}, private readonly operations?: Operations,
     private readonly configReload?: ConfigReload) {}
@@ -87,23 +87,33 @@ export class Dispatcher {
 
   private async selectSource(signal: AbortSignal, requestSelection?: RequestSourceSelection): Promise<string> {
     signal.throwIfAborted();
-    if (!this.pendingSelection) {
-      const choices = this.registry.list().map(source => ({
-        ...source, defaultDatabase: this.registry.get(source.id).config.database,
-      }));
-      if (choices.length === 1) return this.selectedSourceId = choices[0].id;
-      if (!requestSelection) throw new SafeError('SOURCE_SELECTION_UNAVAILABLE');
-      // All requests waiting on the same form see the same decision.
-      this.pendingSelection = Promise.resolve().then(async () => {
+    while (this.pendingSelection) {
+      const { owner, result } = this.pendingSelection;
+      try { return await raceWithAbort(result, signal); }
+      catch (error) {
         signal.throwIfAborted();
-        const selected = await requestSelection(choices, signal);
-        signal.throwIfAborted();
-        if (!choices.some(source => source.id === selected)) throw new SafeError('SOURCE_SELECTION_REQUIRED');
-        this.selectedSourceId = selected;
-        return selected;
-      }).finally(() => { this.pendingSelection = undefined; });
+        // The form is tied to its originating MCP request. A surviving waiter
+        // can open a replacement; a user's form decision is shared as before.
+        if (!owner.aborted) throw error;
+      }
     }
-    return raceWithAbort(this.pendingSelection, signal);
+    const choices = this.registry.list().map(source => ({
+      ...source, defaultDatabase: this.registry.get(source.id).config.database,
+    }));
+    if (choices.length === 1) return this.selectedSourceId = choices[0].id;
+    if (!requestSelection) throw new SafeError('SOURCE_SELECTION_UNAVAILABLE');
+    const form = Promise.resolve().then(() => {
+      signal.throwIfAborted();
+      return requestSelection(choices, signal);
+    });
+    const result = raceWithAbort(form, signal).then(selected => {
+      signal.throwIfAborted();
+      if (!choices.some(source => source.id === selected)) throw new SafeError('SOURCE_SELECTION_REQUIRED');
+      this.selectedSourceId = selected;
+      return selected;
+    }).finally(() => { this.pendingSelection = undefined; });
+    this.pendingSelection = { owner: signal, result };
+    return result;
   }
 
   private async requireSelectedSource(sourceId: string, signal: AbortSignal, requestSelection?: RequestSourceSelection): Promise<void> {

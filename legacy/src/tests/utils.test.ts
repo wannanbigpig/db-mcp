@@ -150,11 +150,11 @@ test('mysql_connect enables default pool settings when usePool is true', async (
 });
 
 test('ConfigLoader prefers env config and validates numeric env vars', () => {
-  process.env.MYSQL_HOST = '127.0.0.1';
-  process.env.MYSQL_PORT = '3307';
-  process.env.DB_MCP_MYSQL_SELECT_LIMIT = '321';
-  process.env.REDIS_HOST = '127.0.0.1';
-  process.env.REDIS_PORT = '6380';
+  const previous = process.env;
+  process.env = {
+    MYSQL_HOST: '127.0.0.1', MYSQL_PORT: '3307', DB_MCP_MYSQL_SELECT_LIMIT: '321',
+    REDIS_HOST: '127.0.0.1', REDIS_PORT: '6380',
+  };
 
   try {
     const config = ConfigLoader.loadFromEnv();
@@ -168,11 +168,7 @@ test('ConfigLoader prefers env config and validates numeric env vars', () => {
     process.env.REDIS_PORT = '6380garbage';
     assert.throws(() => ConfigLoader.loadFromEnv(), /REDIS_PORT/);
   } finally {
-    delete process.env.MYSQL_HOST;
-    delete process.env.MYSQL_PORT;
-    delete process.env.DB_MCP_MYSQL_SELECT_LIMIT;
-    delete process.env.REDIS_HOST;
-    delete process.env.REDIS_PORT;
+    process.env = previous;
   }
 });
 
@@ -194,18 +190,14 @@ test('ConfigLoader merges individual runtime fields', () => {
 });
 
 test('ConfigLoader overlays only database fields explicitly set in the environment', () => {
-  const keys = ['MYSQL_HOST', 'MYSQL_POOL_MAX', 'REDIS_PORT', 'MONGODB_DATABASE'];
-  const previous = Object.fromEntries(keys.map((key) => [key, process.env[key]]));
+  const previous = process.env;
   const loadFromFile = ConfigLoader.loadFromFile;
   ConfigLoader.loadFromFile = () => ({ databases: {
     mysql: { host: 'old-host', user: 'file-user', password: 'file-password', database: 'app', pool: { min: 2, max: 10 } },
     redis: { host: 'redis-host', password: 'redis-password', port: 6379 },
     mongodb: { url: 'mongodb://mongo-host:27017', database: 'old-db' },
   } });
-  process.env.MYSQL_HOST = 'new-host';
-  process.env.MYSQL_POOL_MAX = '20';
-  process.env.REDIS_PORT = '6380';
-  process.env.MONGODB_DATABASE = 'new-db';
+  process.env = { MYSQL_HOST: 'new-host', MYSQL_POOL_MAX: '20', REDIS_PORT: '6380', MONGODB_DATABASE: 'new-db' };
   try {
     const config = ConfigLoader.load();
     assert.deepEqual(config.databases?.mysql, {
@@ -215,10 +207,7 @@ test('ConfigLoader overlays only database fields explicitly set in the environme
     assert.deepEqual(config.databases?.mongodb, { url: 'mongodb://mongo-host:27017', database: 'new-db' });
   } finally {
     ConfigLoader.loadFromFile = loadFromFile;
-    for (const key of keys) {
-      if (previous[key] === undefined) delete process.env[key];
-      else process.env[key] = previous[key];
-    }
+    process.env = previous;
   }
 });
 

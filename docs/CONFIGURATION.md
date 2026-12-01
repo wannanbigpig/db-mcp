@@ -76,7 +76,7 @@
 | `databases` | Redis 多库的可选限制名单。省略时用当前账号探测可选编号，范围为 0–15。默认库一直由 `database` 指定。 |
 | `excludeDatabases` | 可选。MySQL/MongoDB 填库名，Redis 填数字编号。匹配的库不会出现在列表中，直接调用也会被拒绝。禁止排除默认库。 |
 | `access.readScope` | 没有名单时默认 `database`，开放当前所选库内账号可读的范围。填写表、集合、字段或 key 前缀时可显式设为 `allowlist`。 |
-| MySQL `access.tables` / `access.columns` | 限制表和列。允许的表如果省略对应的 `columns` 条目，允许读取该表的全部列。 |
+| MySQL `access.tables` / `access.columns` | 名单中的表省略对应的 `columns` 条目时，可读取全部列。启用 `writes.actions` 后，获准的单行写入也可使用该表中符合写入规则的列。显式列名单同时约束读写。 |
 | MySQL `access.rawSql` | 默认且只允许 `false`。使用 `mysql_select` 等结构化工具。 |
 | MongoDB `access.collections` / `access.fields` | 限制集合和字段。名单模式下每个集合都要填写字段。可用 `profile.name` 这样的点路径。 |
 | Redis `access.keyPrefixes` / `access.allowKeyspaceScan` | 前者匹配字面 key 前缀。后者默认 `false`，需要调用 `redis_keys` 时才开启。 |
@@ -117,7 +117,7 @@
 1. 在私有目录备份旧配置。把配置版本改为 `"version": 4`，删除 `instance.transport`、`instance.tier` 和源中的 `access.tier`。保留各源的 `id`、连接地址、凭据、TLS、SSH、`database`、`excludeDatabases` 和读取限制。MongoDB URI 的库路径应与 `database` 一致，另有认证库时用 `authSource` 指定。
 2. 核对多库范围。v4 省略 `databaseScope` 时默认为 `visible`。原先固定单库的源，包括省略了该字段的 v2 数据源，请显式设置 `"databaseScope": "default"`。如果 v2 的 Redis 源显式使用 `visible` 且省略了 `databases`，填 `"databases": []` 可保留库发现工具和仅默认库的范围。已有额外库编号的源可保留 `databases`。
 3. 删除旧 `access.writes`。只读源省略新 `writes`，纯只读实例也省略 `instance.journal`。开发或测试中的写入源使用 `writes.actions`。`allowInsert` 或 Redis 的 `allowCreate` 对应 `insert`，`allowUpdate` 或 `allowReplace` 对应 `update`，`allowDelete` 对应 `delete`。新动作对该源符合条件的目标生效。旧写策略按不同表、集合、字段配置时，先用账号原生授权、已有读取限制和写入黑名单还原边界，再启用动作。保留原实例名和 journal 目录。
-4. 构建后运行 `node dist/index.js --config /absolute/path/config.json --check`，再重载 MCP 客户端。调用 `list_sources` 检查 `status`、`defaultDatabase` 和 `enabledTools`。有 `access.allowedTools` 的 MySQL 源按需把 `mysql_explain`、`mysql_list_indexes` 加入原名单。
+4. 构建后运行 `node dist/index.js --config /absolute/path/config.json --check`，重启当前使用的 stdio 或共享 HTTP 服务进程，再连接客户端。调用 `list_sources` 检查 `status`、`defaultDatabase` 和 `enabledTools`。有 `access.allowedTools` 的 MySQL 源按需把 `mysql_explain`、`mysql_list_indexes` 加入原名单。
 
 ## 多会话共享本机只读服务
 
@@ -138,9 +138,9 @@ url = "http://127.0.0.1:8765/mcp"
 bearer_token_env_var = "DB_MCP_HTTP_TOKEN"
 ```
 
-桌面端也支持用私有的 `config.toml` 保存 `http_headers.Authorization`。令牌需要轮换时，同时更新服务与客户端。可用 macOS `launchd` 等本机服务管理器运行单实例。切换接入方式后，重新接入 Codex，并结束旧的 stdio 进程，以便所有数据库请求都经过共享额度。
+桌面端也支持用私有的 `config.toml` 保存 `http_headers.Authorization`。轮换 Bearer 令牌时，更新服务端令牌，重启 HTTP 服务进程，再让客户端使用新令牌连接。可用 macOS `launchd` 等本机服务管理器运行单实例。切换接入方式后，重新接入 Codex，并结束旧的 stdio 进程，以便所有数据库请求都经过共享额度。
 
-首次数据库工具调用才连接数据库和 SSH。各 MCP 会话独立初始化和处理取消，关闭一个会话后服务继续为其他会话工作。追加只读源只需保存同一份配置，任一会话的下一次调用会加载它。带写入或 journal 配置的实例请继续用 stdio 入口。HTTP 会话关闭后会清理会话状态，空闲一小时的会话也会回收。
+首次数据库工具调用才连接数据库和 SSH。各 MCP 会话独立初始化和处理取消，关闭一个会话后服务继续为其他会话工作。追加只读源只需保存同一份配置，任一会话的下一次调用会加载它。修改已有源、实例预算或轮换数据库凭据后，请重启共享 HTTP 服务进程，再重新接入各客户端。带写入或 journal 配置的实例请继续用 stdio 入口。HTTP 会话关闭后会清理会话状态，空闲一小时的会话也会回收。
 
 ## 预算和故障提示
 

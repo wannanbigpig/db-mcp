@@ -92,7 +92,7 @@ export const definitions: Array<{ name: string; description: string; engine?: So
       ttl: z.discriminatedUnion('mode', [z.object({ mode: z.literal('keep') }).strict(), z.object({ mode: z.literal('clear') }).strict(),
         z.object({ mode: z.literal('expire'), seconds: z.number().int().min(1).max(604800) }).strict()]).optional(),
       expectedTtl: z.discriminatedUnion('mode', [z.object({ mode: z.literal('persistent') }).strict(),
-        z.object({ mode: z.literal('expiring'), minMs: z.number().int().min(0).max(604800000), maxMs: z.number().int().min(1).max(604800000) }).strict()]).optional() }).strict() },
+        z.object({ mode: z.literal('expiring'), minMs: z.number().int().min(0), maxMs: z.number().int().min(1) }).strict()]).optional() }).strict() },
   { name: 'commit_write', requiresWrite: true, mutation: 'database', description: '仅提交未过期预览绑定的操作 ID 一次。要求批准的源会发起逐笔人工确认；完全授权的源直接提交。结果未知时禁止盲目重试。', schema: z.object({ sourceId, operationId }).strict() },
   { name: 'operation_status', requiresWrite: true, description: '查询当前授权 source 的已登记操作；未知不通过读回猜测成功，不重放。', schema: z.object({ sourceId, operationId }).strict() },
 ];

@@ -16,6 +16,8 @@ journal 目录必须由管理员提前建立，位于仓库和发布目录之外
 
 ### MySQL 8.4 / mysql2 3.24.5
 
+名单模式下，`access.tables` 中的表省略对应的 `access.columns` 条目时，已启用的写动作可使用表中符合以下规则的列。填写列名单时，定位主键、版本列和所有赋值列均须在名单内。每次写入仍只定位一行。
+
 只支持有 **完整 PRIMARY KEY** 的 InnoDB 表。服务端从真实表结构核验主键，键不可 NULL，只支持整数（JS 安全整数）或 char/varchar 字符串类型；不支持部分、可空、表达式、前缀或其他唯一索引定位。手动传入完整键，新建不使用 auto_increment/隐式生成键。`versionColumn` 必须为非空整数，服务端从 0 开始并按协议 +1；上限为 JS 安全整数和数据库列范围的交集。
 
 管理员须在每个开放写入的库审查并安装 [mysql-write-guard.sql](mysql-write-guard.sql)，由可信、能完整观察触发器及跨 schema 外键的 **DEFINER** 持有；MCP 账号只获得该例程的 EXECUTE 和指定表所需 SELECT/INSERT/UPDATE/DELETE。不授全库写、TRIGGER、DDL、FILE、管理权限或其他 EXECUTE。这个固定例程仅用于元数据读取；安装脚本不会自动执行，也不会自动创建账号。`READS SQL DATA` 不能替代管理员审查例程源码/DEFINER。元数据可见性不足、修改该例程或账号授权均需重新审核，不能用直接查 information_schema 的不完整结果证明没有触发器。
@@ -53,6 +55,8 @@ write concern 为 majority + journal，提交和 socket 时间有限。不使用
 ### Redis 7+ / node-redis 4.7.1
 
 定位使用精确的字符串 key。值及 expectedValue 最大 min(4096, maxItemBytes) UTF-8 字节。配置中的 `insert`、`update`、`delete` 对应 Redis 工具的 `create`、`replace`、`delete`。覆盖和删除强制 expectedValue + expectedTtl，禁止“先 GET 后单独写”的比较竞态。创建必须选择 clear/expire，覆盖明确 keep/clear/expire，删除不接受 value/ttl；expire 秒数不超管理员 maxTtlSeconds（默认 86400）。
+
+`ttl.mode: "expire"` 设置新的过期时间，`maxTtlSeconds` 最高可配置为 604800 秒（7 天）。`expectedTtl.mode: "expiring"` 只检查已有 key 的剩余毫秒数。`minMs` 和 `maxMs` 接受 JavaScript 安全整数，满足 `0 ≤ minMs ≤ maxMs ≤ 9007199254740991` 且 `maxMs ≥ 1`。因此，已有 30 天 TTL 的 key 也可以在满足预期条件时保留到期时间更新，或删除。
 
 Redis 数据源的写入字段示例
 

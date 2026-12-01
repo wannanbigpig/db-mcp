@@ -178,6 +178,22 @@ test('setup persists only private new files and preserves existing configuration
   } finally { await rm(dir, { recursive: true, force: true }); }
 });
 
+test('setup from the npx cache pins the installed package and fixed installs keep their entrypoint', async () => {
+  const dir = await mkdtemp(path.join(tmpdir(), 'db-mcp-setup-launcher-'));
+  try {
+    const { name, version } = JSON.parse(await readFile(new URL('../../package.json', import.meta.url), 'utf8'));
+    for (const cached of [true, false]) {
+      const install = cached ? path.join(dir, '_npx', 'fa67bc6a043e78cf') : path.join(dir, 'installed');
+      const entry = path.join(install, 'node_modules', name, 'dist/index.js');
+      const result = await saveSetup(baseAnswers(), dir, entry, executable);
+      const client = JSON.parse(await readFile(result.clientConfigPath, 'utf8'));
+      assert.deepEqual(client.mcpServers['db-mcp'], cached
+        ? { command: 'npx', args: ['--yes', name + '@' + version, '--config', result.configPath] }
+        : { command: executable, args: [entry, '--config', result.configPath] });
+    }
+  } finally { await rm(dir, { recursive: true, force: true }); }
+});
+
 test('repeated setup creates independent profiles rather than overwriting a prior connection', async () => {
   const dir = await mkdtemp(path.join(tmpdir(), 'db-mcp-setup-repeat-'));
   try {

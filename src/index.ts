@@ -5,7 +5,7 @@ import { Server } from '@modelcontextprotocol/sdk/server/index.js';
 import { CallToolRequestSchema, ElicitResultSchema, ListToolsRequestSchema, type ElicitRequestFormParams } from '@modelcontextprotocol/sdk/types.js';
 import { ConfigValidationError, configJsonSchema, loadV2Config } from './config/v2.js';
 import { resolveSecret } from './config/secrets.js';
-import { catalog, definitions, sourceAllows } from './runtime/tool-catalog.js';
+import { catalog, sourceToolMetadata } from './runtime/tool-catalog.js';
 import { createAdapterFactory, createReadAdapter } from './runtime/adapters.js';
 import { SourceRegistry } from './runtime/sources.js';
 import { ConfigReload } from './runtime/config-reload.js';
@@ -125,7 +125,7 @@ async function main(): Promise<void> {
       sources: config.sources.map((source, index) => ({ index, engine: source.engine, tier: source.writes ? 'read_write' : 'read_only',
         ...(source.writes ? { approvalMode: source.writes.approvalMode } : {}),
         readScope: source.access.readScope, connection: source.ssh ? 'ssh' : 'direct',
-        tools: definitions.filter(tool => sourceAllows(source, tool.name)).map(tool => tool.name) })) }) + '\n');
+        tools: sourceToolMetadata(source).enabledTools })) }) + '\n');
     return;
   }
   const operations = config.instance.journal ? new Operations(registry, await OperationJournal.open(config.instance.journal, config.instance.name)) : undefined;

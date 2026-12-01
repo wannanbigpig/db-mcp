@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { BSON, type Document, type FindOptions, type MongoClient } from 'mongodb';
+import { BSON, MongoServerError, type Document, type FindOptions, type MongoClient } from 'mongodb';
 import { parseV2Config } from '../config/v2.js';
 import { mongoPreview, mongoWrite } from '../runtime/adapters/mongodb.js';
 import type { MongoWritePlan } from '../runtime/write-policy.js';
@@ -18,9 +18,14 @@ const plan: MongoWritePlan = {
   action: 'update', key: { _id: 'item' }, versionColumn: 'version', expectedVersion: 7, values: { name: 'next' },
 };
 
-function versionFixture(version: unknown, unchanged = false) {
+function versionFixture(version: unknown, unchanged = false, transaction = {
+  updateOne: async () => ({ matchedCount: 1 }),
+  commitTransaction: async () => {},
+  abortTransaction: async () => ({ ok: 1 }),
+}) {
   let document = BSON.serialize({ version });
   const collection = {
+    updateOne: transaction.updateOne,
     listIndexes: () => ({
       async *[Symbol.asyncIterator]() { yield { name: '_id_', key: { _id: 1 } }; },
       close: async () => {},
@@ -33,14 +38,38 @@ function versionFixture(version: unknown, unchanged = false) {
   const db = {
     collection: () => collection,
     listCollections: () => ({ toArray: async () => [{ type: 'collection', info: { uuid: 'fixture' } }] }),
-    admin: () => ({ command: async () => ({ ok: 1 }) }),
+    admin: () => ({ command: transaction.abortTransaction }),
   };
   const client = {
     db: () => db,
-    startSession: () => ({ startTransaction() {}, endSession: async () => {} }),
+    startSession: () => ({ startTransaction() {}, commitTransaction: transaction.commitTransaction, endSession: async () => {} }),
   } as unknown as MongoClient;
   return { client, setVersion(value: unknown) { document = BSON.serialize({ version: value }); } };
 }
+
+test('MongoDB distinguishes an aborted write conflict from an uncertain commit', async () => {
+  let updates = 0, commits = 0;
+  const conflict = new MongoServerError({ code: 112, errmsg: 'WriteConflict' });
+  const fixture = versionFixture(7, false, {
+    updateOne: async () => {
+      if (++updates === 1) throw conflict;
+      return { matchedCount: 1 };
+    },
+    commitTransaction: async () => {
+      if (++commits === 2) throw conflict;
+    },
+    abortTransaction: async () => { throw new MongoServerError({ code: 251, errmsg: 'NoSuchTransaction' }); },
+  });
+  const signal = new AbortController().signal;
+  const { fingerprint } = await mongoPreview(fixture.client, source, plan, signal);
+  const write = () => mongoWrite(fixture.client, source, plan, fingerprint, signal, { sent() {} });
+  assert.deepEqual(await write(), { state: 'failed', code: 'VERSION_CONFLICT', directAffected: 0 });
+  assert.equal(commits, 0);
+  assert.equal((await write()).state, 'success');
+  assert.deepEqual(await write(), { state: 'unknown_outcome', code: 'WRITE_OUTCOME_UNKNOWN' });
+  assert.equal(updates, 3);
+  assert.equal(commits, 2);
+});
 
 test('MongoDB write preview rejects invalid stored versions without coercing values', async () => {
   const fixture = versionFixture(7);

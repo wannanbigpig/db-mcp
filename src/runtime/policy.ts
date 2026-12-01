@@ -31,8 +31,12 @@ export function authorize(source: SourceConfig, tool: string, args: Record<strin
     const filter = (source.engine === 'mysql' ? args.where : args.filter) as Record<string, unknown> | undefined;
     const orderBy = args.orderBy as ReadPlan['orderBy'];
     const used = [...(fields ?? []), ...Object.keys(filter ?? {}), ...(orderBy ?? []).map(item => item.field)];
-    if (used.length > 256 || used.some(f => (allowedFields && !allowedFields.includes(f)) ||
-      (source.engine === 'mysql' ? !mysqlIdentifierPattern.test(f) : !mongoFieldPattern.test(f)))) throw new SafeError('SCOPE_DENIED');
+    const identifier = source.engine === 'mysql' ? mysqlIdentifierPattern : mongoFieldPattern;
+    const canRead = (field: string) => !allowedFields || allowedFields.includes(field) ||
+      (source.engine === 'mongodb' && allowedFields.some(parent => field.startsWith(parent + '.')));
+    if (used.length > 256 || used.some(field => !identifier.test(field) || !canRead(field))) {
+      throw new SafeError('SCOPE_DENIED');
+    }
     return { ...plan, target, fields: fields ?? allowedFields, filter: filter ?? {}, orderBy,
       ...(tool === 'mysql_explain' && allowedFields && { hideIndexDetails: true }),
       limit: tool === 'mongodb_find_one' ? 1 : plan.limit };

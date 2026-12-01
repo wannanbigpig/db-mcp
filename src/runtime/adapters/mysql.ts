@@ -44,7 +44,7 @@ export class MysqlReadAdapter implements ReadAdapter {
   onUnavailable(callback: (code: ErrorCode) => void): void { this.unavailable = callback; }
 
   private reportConnectionFailure(error: unknown, signal?: AbortSignal): void {
-    if (!this.source.ssh || this.closed || signal?.aborted) return;
+    if (this.closed || signal?.aborted) return;
     const { code } = connectionError(error, 'mysql');
     const socketLost = error instanceof Error &&
       ('fatal' in error && error.fatal === true || 'code' in error && error.code === 'ER_SERVER_SHUTDOWN');
@@ -240,7 +240,8 @@ async function mysqlMetadata(connection: Connection, source: EngineSource<'mysql
         Number(i.NON_UNIQUE) !== 0 || i.SUB_PART != null || i.EXPRESSION != null)) throw new SafeError('SCHEMA_UNSAFE');
   for (const name of [...keyColumns, ...modifiedColumns]) {
     const col = columns.find(c => c.COLUMN_NAME === name);
-    if (!col || (col.EXTRA && col.EXTRA !== 'DEFAULT_GENERATED') ||
+    const existingAutoKey = plan.action !== 'insert' && keyColumns.includes(name) && col?.EXTRA === 'auto_increment';
+    if (!col || (col.EXTRA && col.EXTRA !== 'DEFAULT_GENERATED' && !existingAutoKey) ||
         (keyColumns.includes(name) && col.IS_NULLABLE !== 'NO') ||
         (name === versionColumn && (col.IS_NULLABLE !== 'NO' || !['tinyint','smallint','mediumint','int','bigint'].includes(col.DATA_TYPE)))) throw new SafeError('SCHEMA_UNSAFE');
   }

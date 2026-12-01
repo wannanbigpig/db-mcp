@@ -1,10 +1,11 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { once } from 'node:events';
+import { EventEmitter, once } from 'node:events';
 import { createConnection, createServer, type Socket } from 'node:net';
 import { setTimeout as delay } from 'node:timers/promises';
-import type { Connection } from 'mysql2';
+import mysql, { type Connection } from 'mysql2';
 import { parseV2Config } from '../config/v2.js';
+import { MongoReadAdapter } from '../runtime/adapters/mongodb.js';
 import { MysqlReadAdapter, mysqlPreviewTransaction } from '../runtime/adapters/mysql.js';
 import { RedisReadAdapter } from '../runtime/adapters/redis.js';
 import { Dispatcher } from '../runtime/dispatcher.js';
@@ -55,6 +56,78 @@ function redisConfig(port: number, queryTimeoutMs: number, tier: 'read_write' | 
 }
 
 const typeArgs = { sourceId: 'cache', key: 'fixture:key' };
+
+test('a MongoDB writer retries a replica-set member after an election and rejects unsupported topologies', async t => {
+  const config = parseV2Config({ version: 4, instance: { name: 'mongo-election', environment: 'test',
+    journal: { directory: '/tmp/db-mcp-mongo-election-fixture' } }, sources: [{
+    id: 'documents', engine: 'mongodb', database: 'test', connectionStringRef: 'env:UNUSED_FIXTURE',
+    tls: { mode: 'disabled' }, writes: { actions: ['update'] },
+  }] });
+  const source = config.sources[0];
+  assert.equal(source.engine, 'mongodb');
+  let hello: Record<string, unknown> = { setName: 'rs0', isWritablePrimary: false };
+  let probes = 0;
+  const create = () => {
+    const adapter = new MongoReadAdapter(source, 'mongodb://writer:fixture@localhost/test');
+    const { client } = adapter as unknown as { client: { connect(): Promise<void>; db(): unknown } };
+    t.mock.method(client, 'connect', async () => {});
+    t.mock.method(client, 'db', () => ({ command: async (command: { hello?: number }) => {
+      if (!command.hello) return { ok: 1 };
+      probes++;
+      return hello;
+    } }));
+    return adapter;
+  };
+  const registry = new SourceRegistry(config, async () => create());
+  const acquire = () => registry.acquire(source.id, new AbortController().signal);
+  try {
+    await assert.rejects(acquire(), { code: 'SOURCE_UNAVAILABLE' });
+    await assert.rejects(acquire(), { code: 'SOURCE_UNAVAILABLE' });
+    assert.equal(probes, 1);
+    hello = { setName: 'rs0', isWritablePrimary: true };
+    await delay(550);
+    (await acquire()).release();
+    assert.equal(probes, 2);
+    assert.equal(registry.get(source.id).status, 'ready');
+    for (hello of [{ isWritablePrimary: true }, { msg: 'isdbgrid', isWritablePrimary: true }, { setName: 'rs0', arbiterOnly: true }]) {
+      const unsupported = create();
+      try { await assert.rejects(unsupported.connect(), { code: 'SCHEMA_UNSAFE' }); }
+      finally { await unsupported.close(); }
+    }
+  } finally { await registry.close(); }
+});
+
+test('direct MySQL retires a ready source on a failed handshake or fatal read and probes again after backoff', async t => {
+  const config = parseV2Config({ version: 4, instance: { name: 'mysql-loss', environment: 'test' }, sources: [{
+    id: 'mysql', engine: 'mysql', host: 'localhost', database: 'test', username: 'reader',
+    passwordRef: 'env:UNUSED_FIXTURE', tls: { mode: 'disabled' },
+  }] });
+  const source = config.sources[0];
+  assert.equal(source.engine, 'mysql');
+  let failure: 'handshake' | 'query' | undefined;
+  const lost = Object.assign(new Error('fixture connection lost'), { code: 'PROTOCOL_CONNECTION_LOST', fatal: true });
+  t.mock.method(mysql, 'createConnection', () => Object.assign(new EventEmitter(), {
+    connect: (done: (error?: Error) => void) => done(failure === 'handshake' ? lost : undefined),
+    promise: () => ({ query: async () => { if (failure === 'query') throw lost; return [[], []]; } }),
+    destroy() {},
+  }));
+  const registry = new SourceRegistry(config, async () => new MysqlReadAdapter(source, {}));
+  const acquire = () => registry.acquire(source.id, new AbortController().signal);
+  try {
+    (await acquire()).release();
+    for (const stage of ['handshake', 'query'] as const) {
+      failure = stage;
+      const result = await new Dispatcher(registry).call('mysql_list_tables', { sourceId: source.id });
+      assert.equal(JSON.parse(result.content[0].text).error.code, 'SOURCE_UNAVAILABLE');
+      assert.equal(registry.get(source.id).status, 'unavailable');
+      await assert.rejects(acquire(), { code: 'SOURCE_UNAVAILABLE' });
+      failure = undefined;
+      await delay(550);
+      (await acquire()).release();
+      assert.equal(registry.get(source.id).status, 'ready');
+    }
+  } finally { await registry.close(); }
+});
 
 test('a silent Redis read retires the connection and releases its held request budget', { timeout: 3000 }, async () => {
   let count = 0;
@@ -220,4 +293,30 @@ test('MySQL rejects cascading writes when caller casing differs from native meta
   }), destroy: () => {} } as unknown as Connection;
   await assert.rejects(mysqlPreviewTransaction(connection, source, plan, new AbortController().signal), { code: 'SCHEMA_UNSAFE' });
   assert.equal(selected, false);
+});
+
+test('MySQL permits auto_increment in locating existing rows but rejects an insert using it', async () => {
+  const config = parseV2Config({ version: 4, instance: { name: 'mysql-id', environment: 'test',
+    journal: { directory: '/tmp/db-mcp-mysql-id-fixture' } }, sources: [{
+    id: 'mysql', engine: 'mysql', host: 'localhost', database: 'test', username: 'writer',
+    passwordRef: 'env:UNUSED_FIXTURE', tls: { mode: 'disabled' }, writes: { actions: ['insert', 'update', 'delete'] },
+  }] });
+  const source = config.sources[0];
+  assert.equal(source.engine, 'mysql');
+  const metadata = [
+    [{ ENGINE: 'InnoDB', TABLE_TYPE: 'BASE TABLE' }],
+    [{ COLUMN_NAME: 'id', DATA_TYPE: 'int', IS_NULLABLE: 'NO', EXTRA: 'auto_increment' },
+      { COLUMN_NAME: 'version', DATA_TYPE: 'int', IS_NULLABLE: 'NO' }, { COLUMN_NAME: 'name', DATA_TYPE: 'varchar' }],
+    [{ INDEX_NAME: 'PRIMARY', COLUMN_NAME: 'id', NON_UNIQUE: 0 }], [], [], {},
+  ];
+  const connection = { promise: () => ({
+    query: async (sql: string) => sql.startsWith('CALL') ? [metadata] : [],
+    execute: async () => [[{ current_version: 0 }]],
+  }), destroy() {} } as unknown as Connection;
+  const base = { engine: 'mysql' as const, tool: 'mysql_prepare_write', sourceId: source.id, target: 'items',
+    key: { id: 1 }, versionColumn: 'version' };
+  const preview = (plan: MysqlWritePlan) => mysqlPreviewTransaction(connection, source, plan, new AbortController().signal);
+  await assert.rejects(preview({ ...base, action: 'insert', values: { name: 'new' } }), { code: 'SCHEMA_UNSAFE' });
+  assert.equal((await preview({ ...base, action: 'update', expectedVersion: 0, values: { name: 'new' } })).condition, 'match');
+  assert.equal((await preview({ ...base, action: 'delete', expectedVersion: 0 })).condition, 'match');
 });

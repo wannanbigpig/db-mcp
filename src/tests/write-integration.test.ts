@@ -260,6 +260,21 @@ test('isolated controlled writes: native scopes, CAS/TTL, schema drift, transact
         const missing = await call('mysql_prepare_write', { sourceId: 'mysql', ...input, key: { tenant: 1, id: 999 } });
         assert.equal(missing.error?.code, 'TARGET_NOT_FOUND');
       });
+      await t.test('MySQL updates and deletes existing rows using an auto_increment key', async () => {
+        await sql!.query('CREATE TABLE auto_key_items (id INT NOT NULL AUTO_INCREMENT PRIMARY KEY, version INT NOT NULL, name VARCHAR(32)) ENGINE=InnoDB');
+        await sql!.query("GRANT SELECT, INSERT, UPDATE, DELETE ON test.auto_key_items TO 'writer'@'%'");
+        await sql!.query("INSERT INTO auto_key_items (version, name) VALUES (0, 'original')");
+        const { dispatcher } = await runtime([{ ...sourceConfigs[0], access: { tables: ['auto_key_items'] } }]);
+        const target = { table: 'auto_key_items', key: { id: 1 } };
+        const next = await prepare('mysql', { ...target, action: 'update', expectedVersion: 0, values: { name: 'changed' } }, dispatcher);
+        assert.equal((await commit('mysql', next, dispatcher)).effect, 'updated');
+        assert.deepEqual((await sql!.query('SELECT name,version FROM auto_key_items WHERE id=1'))[0], [{ name: 'changed', version: 1 }]);
+        const deletion = await prepare('mysql', { ...target, action: 'delete', expectedVersion: 1 }, dispatcher);
+        assert.equal((await commit('mysql', deletion, dispatcher)).effect, 'deleted');
+        assert.deepEqual((await sql!.query('SELECT id FROM auto_key_items'))[0], []);
+        const insertion = await call('mysql_prepare_write', { sourceId: 'mysql', ...target, action: 'insert', values: { name: 'new' } }, dispatcher);
+        assert.equal(insertion.error.code, 'SCHEMA_UNSAFE');
+      });
       await t.test('MySQL schema drift, triggers and cascades close writes before DML', async () => {
         const input = { table: 'items', action: 'update', key: { tenant: 1, id: 2 }, expectedVersion: 0, values: { name: 'changed' } };
         const id = await prepare('mysql', input); await sql!.query('ALTER TABLE items ADD note INT');
@@ -355,6 +370,17 @@ test('isolated controlled writes: native scopes, CAS/TTL, schema drift, transact
         assert.equal(await redis!.get('tenant:one'), 'next'); assert.ok(await redis!.pTTL('tenant:one') > 1000);
         const deletion = await prepare('redis', { key: 'tenant:one', action: 'delete', expectedValue: 'next', expectedTtl: { mode: 'expiring', minMs: 1000, maxMs: 60000 } }); assert.equal((await commit('redis', deletion)).effect, 'deleted');
         const missing = await call('redis_prepare_write', { sourceId: 'redis', ...input, expectedValue: 'next' }); assert.equal(missing.error?.code, 'TARGET_NOT_FOUND');
+        const key = 'tenant:long-lived';
+        await redis!.set(key, 'old', { EX: 30 * 86400 });
+        const expiresAt = await redis!.sendCommand(['PEXPIRETIME', key]);
+        const expectedTtl = { mode: 'expiring', minMs: 29 * 86400000, maxMs: 30 * 86400000 };
+        const replacement = await prepare('redis', { ...input, key, expectedTtl });
+        assert.equal((await commit('redis', replacement)).effect, 'updated');
+        assert.equal(await redis!.get(key), 'next');
+        assert.equal(await redis!.sendCommand(['PEXPIRETIME', key]), expiresAt);
+        const remove = await prepare('redis', { key, action: 'delete', expectedValue: 'next', expectedTtl });
+        assert.equal((await commit('redis', remove)).effect, 'deleted');
+        assert.equal(await redis!.get(key), null);
         assert.equal((await call('redis_prepare_write', { sourceId: 'redis', key: 'hidden:one', action: 'create', value: 'x', ttl: { mode: 'clear' } })).error.code, 'SCOPE_DENIED');
         const writer = createClient({ username: 'writer', password: secret, socket: { host: '127.0.0.1', port: r.port, reconnectStrategy: false } }); writer.on('error', () => {}); await writer.connect();
         try { await assert.rejects(writer.set('hidden:one', 'x')); await assert.rejects(writer.sendCommand(['FLUSHALL'])); } finally { await writer.disconnect(); }
@@ -382,6 +408,29 @@ test('isolated controlled writes: native scopes, CAS/TTL, schema drift, transact
           const deleted = await commit(sourceId, await prepare(sourceId, { ...target, action: 'delete', expectedVersion: ceiling }));
           assert.equal(deleted.effect, 'deleted');
         }
+      });
+      await t.test('MongoDB transaction write conflict keeps later operations available without replay', async () => {
+        const collection = db.collection<{ _id: string; version: number; name: string }>('items');
+        const key = { _id: 'transaction-conflict' };
+        await collection.insertOne({ ...key, version: 0, name: 'before conflict' });
+        const input = { collection: 'items', action: 'update', key, expectedVersion: 0, values: { name: 'after conflict' } };
+        const operationId = await prepare('mongo', input);
+        const session = mongo!.startSession();
+        try {
+          session.startTransaction();
+          await collection.updateOne(key, { $set: { name: 'held by competing transaction' }, $inc: { version: 1 } }, { session });
+          const rejected = await commit('mongo', operationId);
+          assert.equal(rejected.state, 'failed');
+          assert.equal(rejected.code, 'VERSION_CONFLICT');
+          assert.equal(rejected.directAffected, 0);
+          // Release the lock and restore the original version. A replay would now succeed.
+          await session.abortTransaction();
+          assert.deepEqual(await commit('mongo', operationId), rejected);
+          assert.deepEqual(await collection.findOne(key), { ...key, version: 0, name: 'before conflict' });
+          const fresh = await commit('mongo', await prepare('mongo', input));
+          assert.equal(fresh.state, 'success');
+          assert.deepEqual(await collection.findOne(key), { ...key, version: 1, name: 'after conflict' });
+        } finally { await session.endSession(); }
       });
       await t.test('MongoDB unique index rejection is durable and leaves later writes available', async () => {
         const collection = db.collection<{ _id: string; version: number; name: string }>('items');

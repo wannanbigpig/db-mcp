@@ -1,4 +1,5 @@
 import { lstat, mkdir, mkdtemp, open, realpath, rm } from 'node:fs/promises';
+import { createRequire } from 'node:module';
 import { isIP } from 'node:net';
 import { homedir } from 'node:os';
 import path from 'node:path';
@@ -20,6 +21,7 @@ export type SetupAnswers = {
     { host: string; port: number; username: string; hostKeySha256: string; auth: SetupSshAuth };
 };
 type SetupResult = { configPath: string; clientConfigPath: string };
+const packageInfo = createRequire(import.meta.url)('../../package.json') as { name: string; version: string };
 const messages = {
   INTERACTIVE_REQUIRED: '请在本机交互终端运行 npm run setup；不能通过管道或 MCP 对话输入密码。',
   UNSUPPORTED: '自动配置需要 macOS/Linux 的 Unix 文件权限；Windows 请使用 README 中的 env 配置。',
@@ -175,8 +177,14 @@ export async function saveSetup(answers: SetupAnswers, directory: string, entryp
     // No connect() is called: neither SSH nor databases are contacted.
     const adapter = await createReadAdapter(config.sources[0], config);
     await adapter.close(); cancelled(signal);
-    await writePrivate(clientConfigPath, JSON.stringify({ mcpServers: { 'db-mcp': {
-      command: executable, args: [entrypoint, '--config', configPath] } } }, null, 2) + '\n');
+    // npm exec installs under <cache>/_npx/<hash>; the cache can be cleared after setup.
+    const packageEntry = '/node_modules/' + packageInfo.name + '/dist/index.js';
+    const cached = entrypoint.endsWith(packageEntry) &&
+      path.basename(path.dirname(entrypoint.slice(0, -packageEntry.length))) === '_npx';
+    const launcher = cached
+      ? { command: 'npx', args: ['--yes', packageInfo.name + '@' + packageInfo.version, '--config', configPath] }
+      : { command: executable, args: [entrypoint, '--config', configPath] };
+    await writePrivate(clientConfigPath, JSON.stringify({ mcpServers: { 'db-mcp': launcher } }, null, 2) + '\n');
     cancelled(signal);
     return { configPath, clientConfigPath };
   } catch (error) {

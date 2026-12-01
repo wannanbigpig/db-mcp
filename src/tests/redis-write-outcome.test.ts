@@ -12,11 +12,12 @@ import { OperationJournal } from '../runtime/journal.js';
 import { Operations } from '../runtime/operations.js';
 import { SourceRegistry } from '../runtime/sources.js';
 
-test('Redis commits preserve definite ACL rejections and keep unrecognized errors unknown', { timeout: 5000 }, async t => {
+test('Redis commits preserve definite server rejections and keep unrecognized errors unknown', { timeout: 5000 }, async t => {
   const replies = [
     "-NOPERM User private-fixture-detail has no permissions to run the 'eval' command",
     "-ERR ACL failure in script: User private-fixture-detail has no permissions to run the 'set' command",
     "-ERR The user executing the script can't run this command or subcommand",
+    "-READONLY You can't write against a read only replica. script: fixture, on @user_script:20.",
     '-ERR unexpected script error with a NOPERM detail',
   ];
   const peers = new Set<Socket>();
