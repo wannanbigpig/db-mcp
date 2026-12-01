@@ -10,6 +10,7 @@ import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js'
 import { ElicitRequestSchema } from '@modelcontextprotocol/sdk/types.js';
 import { parseV2Config } from '../config/v2.js';
 import { Dispatcher } from '../runtime/dispatcher.js';
+import { SafeError } from '../runtime/errors.js';
 import { OperationJournal } from '../runtime/journal.js';
 import { Operations } from '../runtime/operations.js';
 import { SourceRegistry } from '../runtime/sources.js';
@@ -33,13 +34,20 @@ test('source discovery paginates beyond legacy count limits without opening conn
   const registry = new SourceRegistry(config, async () => assert.fail('discovery must not construct an adapter'));
   const dispatcher = new Dispatcher(registry);
   try {
-    assert.equal(parse(await dispatcher.call('redis_type', { key: 'reports:today' })).error.code, 'SOURCE_SELECTION_REQUIRED');
+    const missing = parse(await dispatcher.call('redis_type', { key: 'reports:today' })).error;
+    assert.equal(missing.code, 'SOURCE_SELECTION_REQUIRED');
+    assert.ok(missing.message.includes('cache0, cache1'));
     const first = parse(await dispatcher.call('list_sources', {}));
     assert.equal(first.sources.length, 50);
     assert.equal(first.sources[0].purpose, '开发缓存 0');
     assert.ok(first.nextCursor);
     assert.deepEqual(parse(await dispatcher.call('list_sources', { cursor: first.nextCursor })).sources
       .map((row: { id: string }) => row.id), ['cache50', 'cache51', 'cache52', 'cache53', 'cache54']);
+    const extra = { ...config.sources[0], id: 'z'.repeat(64) };
+    registry.addReadOnlySources([extra, { ...extra, id: 'y'.repeat(64) }]);
+    const bounded = await dispatcher.call('select_source', {});
+    assert.ok(parse(bounded).error.message.includes('完整列表请调用 list_sources'));
+    assert.ok(Buffer.byteLength(JSON.stringify(bounded)) <= 1024);
     assert.deepEqual(registry.connectionStatus(), { reserved: 0, queued: 0, maxConnections: 8 });
   } finally { await registry.close(); }
 });
@@ -307,6 +315,34 @@ test('cancelling the request that opened a source form lets remaining requests c
   }
 });
 
+for (const code of ['SOURCE_SELECTION_DECLINED', 'REQUEST_CANCELLED'] as const) {
+  test(`a shared source form returning ${code} ends all waiting requests`, async () => {
+    const config = parseV2Config({ version: 4, instance, sources: ['a', 'b'].map(cache) });
+    const registry = new SourceRegistry(config, async () => assert.fail('selection must not connect'));
+    const dispatcher = new Dispatcher(registry);
+    const opened = deferred(), decide = deferred();
+    let forms = 0;
+    const select = () => dispatcher.call('select_source', {}, undefined, undefined, async () => {
+      forms++;
+      opened.resolve();
+      await decide.promise;
+      throw new SafeError(code);
+    });
+    try {
+      const first = select();
+      await opened.promise;
+      const waiting = [first, select(), select()];
+      decide.resolve();
+      for (const result of await Promise.all(waiting)) assert.equal(parse(result).error.code, code);
+      assert.equal(forms, 1);
+      assert.equal(parse(await dispatcher.call('list_sources', {})).selectedSourceId, undefined);
+    } finally {
+      decide.resolve();
+      await registry.close();
+    }
+  });
+}
+
 test('stdio confirms the source before connecting, including sources added after startup', { timeout: 10000 }, async () => {
   const dir = await mkdtemp(path.join(tmpdir(), 'db-mcp-hot-add-'));
   const filename = path.join(dir, 'config.json');
@@ -343,6 +379,7 @@ test('stdio confirms the source before connecting, including sources added after
   const client = new Client({ name: 'db-mcp-hot-add-test', version: '1.0.0' }, { capabilities: { elicitation: { form: {} } } });
   const firstPrompt = deferred(), releaseFirstPrompt = deferred();
   let selected: string | undefined = 'offline';
+  let actionWithoutId: 'accept' | 'cancel' | 'decline' = 'decline';
   let expectedChoices = ['offline', 'first'];
   let prompts = 0;
   client.setRequestHandler(ElicitRequestSchema, async request => {
@@ -353,8 +390,10 @@ test('stdio confirms the source before connecting, including sources added after
     });
     assert.ok(request.params.message.includes('示例 MySQL'));
     assert.ok(request.params.message.includes('示例缓存'));
+    assert.ok(request.params.message.includes('\n- offline'));
+    assert.ok(request.params.message.includes('\n- first'));
     if (++prompts === 1) { firstPrompt.resolve(); await releaseFirstPrompt.promise; }
-    return selected ? { action: 'accept', content: { sourceId: selected } } : { action: 'decline' };
+    return selected ? { action: 'accept', content: { sourceId: selected } } : { action: actionWithoutId };
   });
   try {
     redis.listen(0, '127.0.0.1'); await once(redis, 'listening');
@@ -376,6 +415,7 @@ test('stdio confirms the source before connecting, including sources added after
       await unsupported.connect(new StdioClientTransport(transportOptions));
       const result = await unsupported.callTool({ name: 'redis_type', arguments: { sourceId: 'first', key: 'fixture' } });
       assert.equal(parse(result).error.code, 'SOURCE_SELECTION_UNAVAILABLE');
+      assert.ok(parse(result).error.message.includes('offline, first'));
       assert.equal(connections, 0);
     } finally { await unsupported.close(); }
     const guessed = client.callTool({ name: 'redis_type', arguments: { sourceId: 'first', key: 'fixture' } });
@@ -408,9 +448,18 @@ test('stdio confirms the source before connecting, including sources added after
     selected = undefined;
     const declined = await client.callTool({ name: 'redis_type', arguments: { sourceId: 'second', key: 'fixture' } });
     assert.equal(parse(declined).error.code, 'SOURCE_SELECTION_DECLINED');
+    assert.ok(parse(declined).error.message.includes('offline, first, second'));
+    actionWithoutId = 'accept';
+    const incomplete = parse(await client.callTool({ name: 'select_source' }));
+    assert.equal(incomplete.error.code, 'SOURCE_SELECTION_REQUIRED');
+    assert.ok(incomplete.error.message.includes('offline, first, second'));
+    actionWithoutId = 'cancel';
+    const cancelled = parse(await client.callTool({ name: 'select_source' }));
+    assert.equal(cancelled.error.code, 'REQUEST_CANCELLED');
+    assert.ok(cancelled.error.message.includes('offline, first, second'));
     assert.equal((await list()).selectedSourceId, 'first');
     assert.equal(connections, 1);
-    assert.equal(prompts, 3);
+    assert.equal(prompts, 5);
     assert.deepEqual((await client.listTools()).tools, tools);
   } finally {
     releaseFirstPrompt.resolve();

@@ -1,4 +1,4 @@
-# db-mcp 3.0
+# db-mcp 4.0
 
 [English](README.en.md) · [配置项说明](docs/CONFIGURATION.md) · [SSH 通道](docs/SSH.md) · [安全部署](docs/SECURITY.md) · [受控写入与恢复](docs/WRITES.md) · [验证记录](docs/VALIDATION.md)
 
@@ -6,9 +6,11 @@
 
 ## 通过 npm 启动
 
-安装 Node.js 22 或更高版本及 npm。下面固定使用 `@wannanbigpig/db-mcp@3.0.0`，配置文件使用 `"version": 4`。已有 v4 配置可以直接使用，v2/v3 配置请先按[迁移步骤](docs/CONFIGURATION.md#从-v2-或-v3-配置迁移)更新。
+安装 Node.js 22 或更高版本及 npm。下面固定使用 `@wannanbigpig/db-mcp@4.0.0`，配置文件使用 `"version": 4`。已有 v4 配置可以直接使用，v2/v3 配置请先按[迁移步骤](docs/CONFIGURATION.md#从-v2-或-v3-配置迁移)更新。
 
-首次配置可参考[三库只读示例](docs/CONFIGURATION.md#三库只读示例)，或在交互终端运行 `npx --yes @wannanbigpig/db-mcp@3.0.0 --setup`。把生成的 `config.json` 绝对路径填入客户端配置。
+从 3.x 升级时，多数据源会话首次访问数据库或切换数据源需要客户端支持 MCP 表单。可写源默认要求用户逐笔确认提交，管理员可显式设置 `writes.approvalMode` 为 `full_access` 免除写入确认。所有源在首次使用时才连接，旧配置中的 `required: true` 也按需连接。依赖启动探测的监控应对目标源执行一次只读查询。
+
+首次配置可参考[三库只读示例](docs/CONFIGURATION.md#三库只读示例)，或在交互终端运行 `npx --yes @wannanbigpig/db-mcp@4.0.0 --setup`。把生成的 `config.json` 绝对路径填入客户端配置。
 
 在支持 `mcpServers` 的客户端中合并下面的 `db-mcp` 条目。把最后一项换成本机 `config.json` 的绝对路径。在图形界面中，启动命令填 `npx`，四个参数按顺序分四项添加。
 
@@ -17,7 +19,7 @@
   "mcpServers": {
     "db-mcp": {
       "command": "npx",
-      "args": ["--yes", "@wannanbigpig/db-mcp@3.0.0", "--config", "/absolute/path/db-mcp/config.json"]
+      "args": ["--yes", "@wannanbigpig/db-mcp@4.0.0", "--config", "/absolute/path/db-mcp/config.json"]
     }
   }
 }
@@ -28,7 +30,7 @@
 ```toml
 [mcp_servers.db-mcp]
 command = "npx"
-args = ["--yes", "@wannanbigpig/db-mcp@3.0.0", "--config", "/absolute/path/db-mcp/config.json"]
+args = ["--yes", "@wannanbigpig/db-mcp@4.0.0", "--config", "/absolute/path/db-mcp/config.json"]
 ```
 
 每个连接在 `sources` 里写一项。省略 `writes` 时只读，`database` 指定默认库，Redis 省略时使用 DB 0。`tls.mode` 按数据源填写。macOS/Linux 上，可以把 MySQL/Redis 的 `password` 和 MongoDB 的 `connectionString` 填在同一份私有配置中，用 `chmod 600 /absolute/path/db-mcp/config.json` 设置权限。引用方式、SSH 和切库见[配置项说明](docs/CONFIGURATION.md)。
@@ -36,7 +38,7 @@ args = ["--yes", "@wannanbigpig/db-mcp@3.0.0", "--config", "/absolute/path/db-mc
 启动前可运行下面的命令做离线检查。返回 `CONFIG_VALID` 后，重载 MCP 客户端，调用 `list_sources` 选源，再执行一次只读查询验证连通性。
 
 ```bash
-npx --yes @wannanbigpig/db-mcp@3.0.0 --config /absolute/path/db-mcp/config.json --check
+npx --yes @wannanbigpig/db-mcp@4.0.0 --config /absolute/path/db-mcp/config.json --check
 ```
 
 ## 新手快速开始（推荐）
@@ -241,7 +243,7 @@ MongoDB 秘密 URI 必须包含非空用户名/密码及匹配 `database` 的路
 
 每个 source 可配置 `access.allowedTools` 进一步收窄 engine 工具/写流程，不能将只读 source 升为可写；同一工具对不同 source 的权限不同。允许 `*_prepare_write` 表示在完整写授权下允许该受控写流程及其 commit/status，不是「只预览禁止提交」；全局 `commit_write`/`operation_status` 不作为 source 白名单项。Redis ACL 的 key pattern **不隔离 SCAN 返回的 key 名称**，应用过滤是补充，不是数据库侧租户隔离。`SCAN COUNT` 不是严格回复大小上限，共享生产数据库默认关闭扫描。
 
-目标不明确时调用 `select_source`，表单会显示所有配置的源及其 `purpose`、默认库和状态。多源会话首次访问数据库或切换源时，服务端要求确认。用户选了另一个源时，原请求停止，从 `list_sources.selectedSourceId` 取得用户的选择后重新组装请求。选源状态仅属于当前 MCP 会话。多源选源需要支持 MCP 表单的客户端，单源可直接传入 `sourceId`。
+目标不明确时，先用 `list_sources` 在对话中列出各个数据源，再调用 `select_source`。表单按行显示 ID、引擎、默认库、状态和用途。多源会话首次访问数据库或切换源时，需要在支持 MCP 表单的客户端确认。表单没有成功返回选择时，错误消息会列出候选 ID；列表较长时可通过 `list_sources` 分页查看。用户选了另一个源时，原请求停止，可从 `list_sources.selectedSourceId` 核对本会话已选的源。单源可直接传入 `sourceId`。
 
 `list_sources` 的 `enabledTools`、`readScope` 和 `maxRows` 分别描述工具、读取范围和行数上限。可写数据源还会返回 `writeActions` 和 `approvalMode`。只读工具接受字符串 `sourceId`，调用时校验数据源及其权限。`status` 反映当前连接状态。若列表返回 `nextCursor`，传回 `cursor` 获取下一页。仅启用了 `redis_keys` 的 source 返回 `scanPrefixes`。白名单扫描须传其中一个前缀，全库扫描可省略 `prefix` 或传空字符串。
 

@@ -1,4 +1,4 @@
-# db-mcp 3.0
+# db-mcp 4.0
 
 [中文](README.md) · [Annotated configuration](docs/CONFIGURATION.md) · [SSH tunnels](docs/SSH.md) · [Deployment security](docs/SECURITY.md) · [Controlled writes and recovery](docs/WRITES.md) · [Validation](docs/VALIDATION.md)
 
@@ -8,9 +8,11 @@ All three databases support SSH tunnels. On macOS or Linux, supply a bastion IP,
 
 ## Run with npm
 
-Install Node.js 22 or later and npm. These examples pin `@wannanbigpig/db-mcp@3.0.0`, which uses a `"version": 4` configuration. Use an existing v4 configuration or follow the [migration steps](docs/CONFIGURATION.md#从-v2-或-v3-配置迁移) for v2/v3.
+Install Node.js 22 or later and npm. These examples pin `@wannanbigpig/db-mcp@4.0.0`, which uses a `"version": 4` configuration. Use an existing v4 configuration or follow the [migration steps](docs/CONFIGURATION.md#从-v2-或-v3-配置迁移) for v2/v3.
 
-For a new configuration, start with the [three-engine read-only example](docs/CONFIGURATION.md#三库只读示例) or run `npx --yes @wannanbigpig/db-mcp@3.0.0 --setup` in an interactive terminal. Use the resulting absolute `config.json` path in the MCP entry below.
+When upgrading from 3.x, use a client that supports MCP forms to access a database for the first time in a multi-source session or to switch sources. Writable sources ask for approval on each commit by default. Administrators can explicitly set `writes.approvalMode` to `full_access` to skip write approval. All sources now connect on first use, including those marked `required: true`. Monitoring that relied on startup probes should run a read against each source it checks.
+
+For a new configuration, start with the [three-engine read-only example](docs/CONFIGURATION.md#三库只读示例) or run `npx --yes @wannanbigpig/db-mcp@4.0.0 --setup` in an interactive terminal. Use the resulting absolute `config.json` path in the MCP entry below.
 
 Merge this `db-mcp` entry into your client configuration and replace the last argument with your absolute configuration path.
 
@@ -19,7 +21,7 @@ Merge this `db-mcp` entry into your client configuration and replace the last ar
   "mcpServers": {
     "db-mcp": {
       "command": "npx",
-      "args": ["--yes", "@wannanbigpig/db-mcp@3.0.0", "--config", "/absolute/path/db-mcp/config.json"]
+      "args": ["--yes", "@wannanbigpig/db-mcp@4.0.0", "--config", "/absolute/path/db-mcp/config.json"]
     }
   }
 }
@@ -30,7 +32,7 @@ For Codex, merge the following entry into `~/.codex/config.toml`. If the client 
 ```toml
 [mcp_servers.db-mcp]
 command = "npx"
-args = ["--yes", "@wannanbigpig/db-mcp@3.0.0", "--config", "/absolute/path/db-mcp/config.json"]
+args = ["--yes", "@wannanbigpig/db-mcp@4.0.0", "--config", "/absolute/path/db-mcp/config.json"]
 ```
 
 Declare each connection once in `sources`. Omit `writes` for read-only access. Set the default database with `database`, which defaults to DB 0 for Redis, and set `tls.mode` per source. On macOS and Linux, you can keep MySQL/Redis passwords and the MongoDB connection string in the same private config file. Use `chmod 600 /absolute/path/db-mcp/config.json` for inline credentials. See the [configuration reference](docs/CONFIGURATION.md) for secret references, SSH and database selection.
@@ -38,7 +40,7 @@ Declare each connection once in `sources`. Omit `writes` for read-only access. S
 Run the offline config check below. After `CONFIG_VALID`, reload the MCP client, call `list_sources` and try a read against a listed source.
 
 ```bash
-npx --yes @wannanbigpig/db-mcp@3.0.0 --config /absolute/path/db-mcp/config.json --check
+npx --yes @wannanbigpig/db-mcp@4.0.0 --config /absolute/path/db-mcp/config.json --check
 ```
 
 ## Beginner quick start (recommended)
@@ -198,7 +200,7 @@ Append a read-only source to the same `config.json` and save it. The next `list_
 | `mysql_prepare_write`, `mongodb_prepare_write`, `redis_prepare_write` | Explicit non-production write profile only; complete verified primary key / `_id` / exact key, version/value/TTL conditions |
 | `commit_write`, `operation_status` | Execute the bound operation ID once / query durable status; unknown is never replayed; previews are not human approval |
 
-Call `select_source` when the intended source is ambiguous. The form shows all configured sources with their purpose, default database and status. In a multi-source session, the MCP server requires user confirmation before the first database operation and on each source switch. If the user chooses a different source, the original request stops. Read `list_sources.selectedSourceId` and build a request for that source. Each MCP session tracks its own selection. Multi-source sessions require a client that supports MCP forms. Single-source sessions can use the explicit `sourceId`.
+When the target is unclear, use `list_sources` to show the available IDs in chat, then call `select_source`. The form lists each source with its engine, default database, status and purpose. Multi-source sessions require a client that supports MCP forms to confirm the first database operation and each source switch. If selection does not complete, the error message includes candidate IDs. Use `list_sources` to page through longer lists. Choosing a different source stops the original request. Check `list_sources.selectedSourceId` for the session’s confirmed choice. Single-source sessions can use the explicit `sourceId`.
 
 `list_sources` reports each source's `enabledTools`, `readScope` and per-request `maxRows`. Writable sources report `writeActions` and `approvalMode`. Sources with `redis_keys` enabled report `scanPrefixes`. Choose a listed prefix in allowlist mode, or omit `prefix` or pass the empty string in database mode.
 

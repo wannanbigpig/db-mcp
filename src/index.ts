@@ -34,7 +34,8 @@ function log(line: string): void {
 function createMcpServer(dispatcher: Dispatcher, readOnlyHttp = false): Server {
   const server = new Server({ name: 'db-mcp', version }, { capabilities: { tools: {} },
     instructions: 'Use list_sources for configured source ids, purposes, databases and statuses. ' +
-      'If the user has not identified a unique source, call select_source and wait for the user to choose from all configured sources. ' +
+      'When the target source is unclear, call list_sources, follow nextCursor, and show the available IDs to the user in chat before calling select_source. ' +
+      'If selection does not complete, show the available IDs in chat, using list_sources for the full list. Reopen the form only at the user’s request. ' +
       'In a multi-source MCP session the first database operation and every source switch require confirmation. ' +
       'If the chosen source differs from the requested one, use list_sources.selectedSourceId to resume with the user’s choice. ' +
       'A disconnected source connects on first use. ' +
@@ -65,12 +66,14 @@ function createMcpServer(dispatcher: Dispatcher, readOnlyHttp = false): Server {
       },
       async (choices, signal) => {
         const result = await requestForm({ mode: 'form',
-          message: '请选择要使用的数据源。选择完成前不会连接数据库。\n' + JSON.stringify(choices, null, 2),
+          message: '请选择本会话要使用的数据源。\n' + choices.map(({ id, engine, defaultDatabase, status, purpose }) =>
+            `- ${id}（${engine} / ${defaultDatabase} / ${status}）${purpose ? ' ' + purpose : ''}`).join('\n'),
           requestedSchema: { type: 'object', required: ['sourceId'],
             properties: { sourceId: { type: 'string', title: '数据源', enum: choices.map(source => source.id) } } },
         }, signal, 60_000, 'SOURCE_SELECTION_UNAVAILABLE');
-        if (result.action === 'cancel') throw new SafeError('REQUEST_CANCELLED');
-        if (result.action !== 'accept' || typeof result.content?.sourceId !== 'string') throw new SafeError('SOURCE_SELECTION_DECLINED');
+        if (result.action === 'cancel') throw new SafeError('REQUEST_CANCELLED', { reason: 'source_selection_cancelled' });
+        if (result.action === 'decline') throw new SafeError('SOURCE_SELECTION_DECLINED');
+        if (typeof result.content?.sourceId !== 'string') throw new SafeError('SOURCE_SELECTION_REQUIRED');
         return result.content.sourceId;
       });
   });

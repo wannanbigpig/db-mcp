@@ -5,7 +5,7 @@ import { maxRedisReadKeyBase64Length, maxRedisReadKeyBytes } from './redis-key.j
 import { maxRedisDatabaseIndex, mongoDatabasePattern, mysqlDatabasePattern } from './database-scope.js';
 
 const sourceId = z.string().regex(/^[A-Za-z][A-Za-z0-9_-]{0,63}$/)
-  .describe('使用已明确的数据源 ID。目标不明确时先调用 select_source 让用户选择，再对照 list_sources 的 enabledTools。');
+  .describe('使用已明确的数据源 ID。目标不明确时先用 list_sources 向用户列出候选，再调用 select_source 确认。');
 const name = z.string().regex(/^[A-Za-z0-9_$]+$/).max(128);
 export const mysqlIdentifierPattern = /^(?!(?:__proto__|constructor|prototype)$)[A-Za-z0-9_$]{1,128}$/;
 export const mongoCollectionPattern = /^[A-Za-z0-9_.-]{1,128}$/;
@@ -51,7 +51,7 @@ export const definitions: Array<{ name: string; description: string; engine?: So
   { name: 'list_sources', description: '分页查找数据源 ID、用途、默认库、状态、已启用工具、读写权限、行数上限和 Redis 扫描前缀。',
     schema: z.object({ limit: limit.describe('本页最多返回的数据源数，默认 50。'),
       cursor: cursor.describe('首页省略，续页原样传入上一页的 nextCursor。') }).strict() },
-  { name: 'select_source', description: '显示所有配置的数据源，让用户选择本会话要用的源。返回 sourceId，选择期间不连接数据库。',
+  { name: 'select_source', description: '打开数据源选择表单，确认后返回 sourceId。目标不明确或表单未完成时，用 list_sources 在对话中列出所有可选 ID。选择期间不连接数据库。',
     schema: z.object({}).strict() },
   { name: 'list_databases', description: '分页列出多库数据源允许选择的数据库。MySQL 和 MongoDB 返回库名，Redis 返回库编号。',
     schema: z.object({ sourceId, limit, cursor }).strict() },

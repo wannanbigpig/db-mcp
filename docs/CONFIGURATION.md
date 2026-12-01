@@ -66,7 +66,7 @@
 
 首次授权请求会打开该源的数据库连接及所需 SSH 通道。连接失败只影响该源。旧字段 `required` 和 `maxSources` 可保留在原配置中。
 
-多源会话首次连接或切换源前需要用户确认。目标不明确时，调用 `select_source` 会在 MCP 表单中列出全部配置的源，确认后返回本会话要用的 `sourceId`。表单等待期间没有新的数据库或 SSH 连接。使用 `list_sources` 可在 `selectedSourceId` 中查看已选源。
+多源会话首次连接或切换源前需要用户确认。目标不明确时，先用 `list_sources` 在对话中列出可选 ID，有 `nextCursor` 时继续翻页，再用 `select_source` 打开表单。确认后可通过 `list_sources.selectedSourceId` 核对当前会话的选择。表单未显示、被关闭或未交回有效 ID 时，错误消息也会列出候选；已有选择继续有效。本次数据库请求停在选源阶段。
 
 ## 默认库、切库和可读范围
 

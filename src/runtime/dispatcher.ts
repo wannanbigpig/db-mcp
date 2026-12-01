@@ -58,6 +58,18 @@ export class Dispatcher {
 
   tools() { return catalog(this.registry.config.sources); }
 
+  private errorMessage(error: SafeError): string {
+    if (!error.code.startsWith('SOURCE_SELECTION_') && error.details?.reason !== 'source_selection_cancelled') return error.message;
+    // IDs are ASCII. Reserve space for the error envelope even on small response budgets.
+    let listed = '';
+    for (const { id } of this.registry.list()) {
+      const entry = listed ? ', ' + id : id;
+      if (listed.length + entry.length > 512) return error.message + '\n可选数据源（部分）：' + listed + '。完整列表请调用 list_sources。';
+      listed += entry;
+    }
+    return error.message + '\n可选数据源：' + listed;
+  }
+
   private sourcePage(input: Record<string, unknown>): TextResult {
     const scope = 'list_sources';
     const start = typeof input.cursor === 'string' ? this.cursors.decode(scope, input.cursor) as number : 0;
@@ -92,9 +104,9 @@ export class Dispatcher {
       try { return await raceWithAbort(result, signal); }
       catch (error) {
         signal.throwIfAborted();
-        // The form is tied to its originating MCP request. A surviving waiter
-        // can open a replacement; a user's form decision is shared as before.
-        if (!owner.aborted) throw error;
+        // The owner's error cleanup also aborts its signal. Only its original
+        // abort reason means the request was cancelled while the form was open.
+        if (!owner.aborted || error !== owner.reason) throw error;
       }
     }
     const choices = this.registry.list().map(source => ({
@@ -286,7 +298,7 @@ export class Dispatcher {
       const details = clientErrorDetails(sanitized, !!tool && !tool.mutation);
       this.emit({ requestId, ...(sourceId ? { sourceId } : {}), tool: tool?.name ?? 'unknown',
         outcome: sanitized.code, durationMs: Date.now() - started });
-      return { ...response({ error: { code: sanitized.code, message: sanitized.message, requestId,
+      return { ...response({ error: { code: sanitized.code, message: this.errorMessage(sanitized), requestId,
         ...(details ? { details } : {}) } }, 1024), isError: true };
     } finally {
       releaseConnection?.();
