@@ -54,7 +54,7 @@
         "readScope": "allowlist", // 可选值 database、allowlist。省略时按是否填写范围名单推断。
         "tables": ["reports"], // MySQL 表或视图名单。allowlist 要有表。
         "columns": { "reports": ["id", "title", "version"] }, // 可选。已允许表没有对应条目时，读取允许全部列。
-        "rawSql": false, // 默认且仅允许 false。通过结构化工具查询。
+        "rawSql": false, // 默认关闭。只读源可按 CONFIGURATION.md 启用 mysql_select_raw_sql，每次执行都需表单确认。
         "allowedTools": [ // 可选。只保留所需工具。list_databases 要求 databaseScope 为 visible。
           "list_databases",
           "mysql_list_tables",

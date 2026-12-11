@@ -380,6 +380,196 @@ test('isolated real databases: TLS, native read-only grants, scopes, bounded dat
           assert.deepEqual(mixed.map(row => [Number(row.SEQ_IN_INDEX), row.COLUMN_NAME]), [[1, 'label'], [2, 'private_value']]);
         } finally { await target.close(); }
       });
+      await t.test('opt-in MySQL SQL reads honor native grants and bound the result without limiting aggregation input', async () => {
+        const privateValue = 'native-sql-private-value';
+        const privateParameter = 'native-sql-private-parameter';
+        await mysqlAdmin!.query('CREATE TABLE test.native_sql_groups (id INT PRIMARY KEY, label VARCHAR(32))');
+        await mysqlAdmin!.query('CREATE TABLE test.native_sql_entries (' +
+          'id INT PRIMARY KEY, group_id INT, state VARCHAR(32), private_value VARCHAR(32))');
+        await mysqlAdmin!.query('CREATE TABLE test.native_sql_private_entries (id INT PRIMARY KEY)');
+        await mysqlAdmin!.query("INSERT INTO test.native_sql_groups VALUES (1, 'first'), (2, 'second')");
+        await mysqlAdmin!.execute('INSERT INTO test.native_sql_entries VALUES ' +
+          "(1, 1, 'ready', ?), (2, 1, 'ready', ?), (3, 1, 'ready', ?), (4, 1, 'pending', ?), (5, 2, 'ready', ?)",
+          Array<string>(5).fill(privateValue));
+        await mysqlAdmin!.query("CREATE ROLE 'native_sql_fixture_role'@'%'");
+        for (const name of ['native_sql_other', 'native_sql_excluded', 'native_sql_ungranted']) {
+          const database = mysql.escapeId(name);
+          await mysqlAdmin!.query('CREATE DATABASE ' + database);
+          await mysqlAdmin!.query('CREATE TABLE ' + database + '.entries (id INT PRIMARY KEY, label VARCHAR(32))');
+          await mysqlAdmin!.execute('INSERT INTO ' + database + '.entries VALUES (1, ?)', [name]);
+        }
+
+        const unsafeAccounts = [
+          { username: 'native_sql_dml', grant: 'INSERT ON test.native_sql_groups' },
+          { username: 'native_sql_file', grant: 'FILE ON *.*' },
+          { username: 'native_sql_role', grant: "'native_sql_fixture_role'@'%'" },
+          { username: 'native_sql_delegate', grant: 'SELECT ON test.native_sql_groups', option: ' WITH GRANT OPTION' },
+        ];
+        const reader = 'native_sql_reader';
+        const globalReader = 'native_sql_global';
+        const partialReader = 'native_sql_partial';
+        const usernames = [reader, globalReader, partialReader, ...unsafeAccounts.map(account => account.username)];
+        for (const username of usernames) {
+          const account = mysql.escape(username) + "@'%'";
+          await mysqlAdmin!.query('CREATE USER ' + account + ' IDENTIFIED BY ?', [secret]);
+          await mysqlAdmin!.query('GRANT SELECT ON test.native_sql_groups TO ' + account);
+          await mysqlAdmin!.query('GRANT SELECT (id, group_id, state) ON test.native_sql_entries TO ' + account);
+        }
+        await mysqlAdmin!.query("GRANT SELECT ON native_sql_other.entries TO 'native_sql_reader'@'%'");
+        await mysqlAdmin!.query("GRANT SELECT ON native_sql_excluded.entries TO 'native_sql_reader'@'%'");
+        await mysqlAdmin!.query("GRANT SELECT (label) ON test.native_sql_groups TO 'native_sql_reader'@'%'");
+        await mysqlAdmin!.query("GRANT SELECT ON *.* TO 'native_sql_global'@'%'");
+        await mysqlAdmin!.query("GRANT SELECT ON *.* TO 'native_sql_partial'@'%'");
+        for (const { username, grant, option = '' } of unsafeAccounts) {
+          await mysqlAdmin!.query('GRANT ' + grant + ' TO ' + mysql.escape(username) + "@'%'" + option);
+        }
+
+        const original = config.sources.find(source => source.engine === 'mysql')!;
+        const scoped = parseV2Config({ ...config, sources: [original, ...usernames.map(username => ({
+          ...original, id: username, username, databaseScope: undefined, excludeDatabases: ['native_sql_excluded'],
+          access: { readScope: 'database', rawSql: true },
+          budgets: { ...original.budgets, maxRows: 1 },
+        }))] });
+        const target = new SourceRegistry(scoped, createAdapterFactory());
+        try {
+          const audit: string[] = [];
+          const application = new Dispatcher(target, event => audit.push(JSON.stringify(event)));
+          const tool = 'mysql_select_raw_sql';
+          const approvals: Array<{ message: string; kind?: string }> = [];
+          const approve = async (message: string, _signal: AbortSignal, _timeoutMs: number, kind?: string) => {
+            approvals.push({ message, kind });
+            return 'accept' as const;
+          };
+          const checkResult = (result: Awaited<ReturnType<Dispatcher['call']>>, code?: string, reason?: string) => {
+            const { text } = result.content[0];
+            for (const sensitive of [secret, privateValue, privateParameter]) assert.ok(!text.includes(sensitive));
+            assert.equal(result.isError, code ? true : undefined, text);
+            const data = JSON.parse(text);
+            if (code) assert.equal(data.error.code, code);
+            if (reason) assert.equal(data.error.details.reason, reason);
+            return data;
+          };
+          const run = async (name: string, args: Record<string, unknown>, code?: string, reason?: string) =>
+            checkResult(await application.call(name, args, undefined, approve), code, reason);
+          const checkApproval = (expected: { sourceId: string; database: string; sql: string }) => {
+            const approval = approvals.at(-1)!;
+            assert.equal(approval.kind, 'mysql_sql');
+            const separator = approval.message.indexOf('\n');
+            assert.ok(separator > 0);
+            assert.deepEqual(JSON.parse(approval.message.slice(separator + 1)), expected);
+          };
+
+          assert.equal(dispatcher.tools().some(item => item.name === tool), false);
+          assert.equal(application.tools().find(item => item.name === tool)?.annotations?.readOnlyHint, true);
+          const { sources } = await run('list_sources', {});
+          const readerSource = sources.find((source: { id: string }) => source.id === reader);
+          assert.equal(readerSource.databaseScope, 'visible');
+          assert.ok(readerSource.enabledTools.includes(tool));
+          assert.ok(!sources.find((source: { id: string }) => source.id === original.id).enabledTools.includes(tool));
+          assert.equal(approvals.length, 0);
+
+          const sql = 'SELECT g.label AS group_label, COUNT(e.id) AS total FROM native_sql_groups AS g ' +
+            'JOIN native_sql_entries AS e ON e.group_id = g.id WHERE e.state = ? GROUP BY g.label ORDER BY g.label';
+          const groupedArgs = { sourceId: reader, sql, params: ['ready'], limit: 10 };
+          assert.equal(target.get(reader).status, 'disconnected');
+          for (const [decision, code] of [
+            [undefined, 'APPROVAL_UNAVAILABLE'], ['decline', 'APPROVAL_DENIED'], ['cancel', 'REQUEST_CANCELLED'],
+          ] as const) {
+            let prompted = 0;
+            const requestApproval = decision === undefined ? undefined : async () => {
+              prompted++;
+              assert.equal(target.get(reader).status, 'disconnected');
+              return decision;
+            };
+            checkResult(await application.call(tool, groupedArgs, undefined, requestApproval), code);
+            assert.equal(prompted, decision ? 1 : 0);
+            assert.equal(target.get(reader).status, 'disconnected');
+          }
+
+          const previousApprovals = approvals.length;
+          const grouped = await run(tool, groupedArgs);
+          assert.deepEqual(grouped.rows, [{ group_label: 'first', total: '3' }]);
+          assert.equal(grouped.truncated, true);
+          assert.equal(grouped.reason, 'row_limit');
+          const groupedApprovalSql = sql.replace('e.state = ?', "e.state = 'ready'") + ' LIMIT 1';
+          checkApproval({ sourceId: reader, database: 'test', sql: groupedApprovalSql });
+          assert.deepEqual(await run(tool, groupedArgs), grouped);
+          assert.equal(approvals.length, previousApprovals + 2);
+          const next = await run(tool, { sourceId: reader, sql: sql + ' LIMIT 1 OFFSET 1', params: ['ready'] });
+          assert.deepEqual(next.rows, [{ group_label: 'second', total: '1' }]);
+          assert.deepEqual((await run(tool, { sourceId: reader, sql, params: [privateParameter] })).rows, []);
+
+          const literals = await run(tool, { sourceId: reader, sql: "SELECT '?' AS marker, ? AS bound_text, ? AS bound_order",
+            params: ["it's ready?", 'done'] });
+          assert.deepEqual(literals.rows, [{ marker: '?', bound_text: "it's ready?", bound_order: 'done' }]);
+          checkApproval({ sourceId: reader, database: 'test',
+            sql: "SELECT '?' AS marker, 'it''s ready?' AS bound_text, 'done' AS bound_order LIMIT 1" });
+
+          const selectEntries = 'SELECT label FROM entries';
+          const other = await run(tool, { sourceId: reader, database: 'native_sql_other', sql: selectEntries });
+          assert.deepEqual(other.rows, [{ label: 'native_sql_other' }]);
+          checkApproval({ sourceId: reader, database: 'native_sql_other', sql: selectEntries + ' LIMIT 1' });
+          const joined = await run(tool, { sourceId: reader,
+            sql: 'SELECT g.label AS group_label, e.label AS other_label FROM test.native_sql_groups AS g ' +
+              'JOIN native_sql_other.entries AS e ON e.id = g.id' });
+          assert.deepEqual(joined.rows, [{ group_label: 'first', other_label: 'native_sql_other' }]);
+          const globallyGranted = await run(tool, { sourceId: globalReader, database: 'native_sql_ungranted', sql: selectEntries });
+          assert.deepEqual(globallyGranted.rows, [{ label: 'native_sql_ungranted' }]);
+
+          const [partialRevokes] = await mysqlAdmin!.query<mysql.RowDataPacket[]>('SELECT @@GLOBAL.partial_revokes AS enabled');
+          const previousPartialRevokes = Number(partialRevokes[0].enabled) === 1 ? 'ON' : 'OFF';
+          try {
+            await mysqlAdmin!.query('SET GLOBAL partial_revokes = ON');
+            await mysqlAdmin!.query("REVOKE SELECT ON native_sql_ungranted.* FROM 'native_sql_partial'@'%'");
+            const partlyGranted = await run(tool, { sourceId: partialReader, database: 'native_sql_other', sql: selectEntries });
+            assert.deepEqual(partlyGranted.rows, [{ label: 'native_sql_other' }]);
+            await run(tool, { sourceId: partialReader, sql: 'SELECT label FROM native_sql_ungranted.entries' },
+              'SOURCE_UNAVAILABLE', 'query_rejected');
+          } finally {
+            try { await mysqlAdmin!.query("DROP USER 'native_sql_partial'@'%'"); }
+            finally { await mysqlAdmin!.query('SET GLOBAL partial_revokes = ' + previousPartialRevokes); }
+          }
+
+          const approvalCountBeforeExcluded = approvals.length;
+          await run(tool, { sourceId: reader, database: 'native_sql_excluded', sql: selectEntries }, 'SCOPE_DENIED', 'database_denied');
+          await run(tool, { sourceId: reader, sql: 'SELECT label FROM `native_sql_excluded`.entries' }, 'SCOPE_DENIED', 'database_denied');
+          assert.equal(approvals.length, approvalCountBeforeExcluded);
+          await run(tool, { sourceId: reader, database: 'native_sql_ungranted', sql: selectEntries }, 'SCOPE_DENIED', 'database_denied');
+
+          const approvalCountBeforeOldRead = approvals.length;
+          const oldRead = { sourceId: original.id, table: 'reports', columns: ['id', 'name'], where: { id: 1 } };
+          assert.deepEqual(await run('mysql_select', oldRead), { rows: [{ id: 1, name: 'hello' }], truncated: false });
+          await run(tool, { sourceId: original.id, sql: 'SELECT id FROM reports' }, 'SCOPE_DENIED');
+          assert.equal(approvals.length, approvalCountBeforeOldRead);
+
+          for (const denied of [
+            'SELECT id FROM native_sql_private_entries', 'SELECT private_value FROM native_sql_entries',
+            'SELECT label FROM native_sql_ungranted.entries',
+          ]) {
+            const rejected = await run(tool, { sourceId: reader, sql: denied }, 'SOURCE_UNAVAILABLE', 'query_rejected');
+            assert.ok(!JSON.stringify(rejected).includes(denied));
+          }
+          const approvalCountBeforeInvalidSql = approvals.length;
+          for (const invalid of [
+            'UPDATE native_sql_entries SET state = state WHERE id = 0',
+            'INSERT INTO native_sql_groups (id, label) SELECT id, label FROM native_sql_groups WHERE id = 0',
+            'DELETE FROM native_sql_entries WHERE id = 0',
+            'SELECT /*! 1 + */ 2',
+            'SELECT 1; SELECT 2',
+          ]) {
+            await run(tool, { sourceId: reader, sql: invalid }, 'INVALID_ARGUMENT', 'unsupported_sql');
+          }
+          assert.equal(approvals.length, approvalCountBeforeInvalidSql);
+          await run(tool, { sourceId: reader, sql: 'SELECT id AS duplicate_label, id AS duplicate_label FROM native_sql_entries' },
+            'INVALID_ARGUMENT', 'duplicate_result_columns');
+          for (const { username, grant } of unsafeAccounts) {
+            const rejected = await run(tool, { sourceId: username, sql: 'SELECT id FROM native_sql_groups' }, 'SCOPE_DENIED', 'unsafe_mysql_grants');
+            assert.ok(!JSON.stringify(rejected).includes(grant));
+          }
+          const sensitiveAuditValues = [secret, privateValue, privateParameter, sql, groupedApprovalSql, ...unsafeAccounts.map(account => account.grant)];
+          assert.ok(audit.every(event => sensitiveAuditValues.every(value => !event.includes(value))));
+        } finally { await target.close(); }
+      });
       await t.test('Redis fragments distinguish exact lengths, continuation and end of value', async () => {
         const key = 'tenant1:fragment', emptyKey = 'tenant1:fragment-empty', missingKey = 'tenant1:fragment-missing';
         const value = Buffer.from([0, 255, 195, 148, 128]);

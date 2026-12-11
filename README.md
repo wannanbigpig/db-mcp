@@ -6,11 +6,11 @@
 
 ## 通过 npm 启动
 
-安装 Node.js 22 或更高版本及 npm。下面固定使用 `@wannanbigpig/db-mcp@4.0.0`，配置文件使用 `"version": 4`。已有 v4 配置可以直接使用，v2/v3 配置请先按[迁移步骤](docs/CONFIGURATION.md#从-v2-或-v3-配置迁移)更新。
+安装 Node.js 22 或更高版本及 npm。下面固定使用 `@wannanbigpig/db-mcp@4.1.0`，配置文件使用 `"version": 4`。已有 v4 配置可以直接使用，v2/v3 配置请先按[迁移步骤](docs/CONFIGURATION.md#从-v2-或-v3-配置迁移)更新。
 
 从 3.x 升级时，多数据源会话首次访问数据库或切换数据源需要客户端支持 MCP 表单。可写源默认要求用户逐笔确认提交，管理员可显式设置 `writes.approvalMode` 为 `full_access` 免除写入确认。所有源在首次使用时才连接，旧配置中的 `required: true` 也按需连接。依赖启动探测的监控应对目标源执行一次只读查询。
 
-首次配置可参考[三库只读示例](docs/CONFIGURATION.md#三库只读示例)，或在交互终端运行 `npx --yes @wannanbigpig/db-mcp@4.0.0 --setup`。把生成的 `config.json` 绝对路径填入客户端配置。
+首次配置可参考[三库只读示例](docs/CONFIGURATION.md#三库只读示例)，或在交互终端运行 `npx --yes @wannanbigpig/db-mcp@4.1.0 --setup`。把生成的 `config.json` 绝对路径填入客户端配置。
 
 在支持 `mcpServers` 的客户端中合并下面的 `db-mcp` 条目。把最后一项换成本机 `config.json` 的绝对路径。在图形界面中，启动命令填 `npx`，四个参数按顺序分四项添加。
 
@@ -19,7 +19,7 @@
   "mcpServers": {
     "db-mcp": {
       "command": "npx",
-      "args": ["--yes", "@wannanbigpig/db-mcp@4.0.0", "--config", "/absolute/path/db-mcp/config.json"]
+      "args": ["--yes", "@wannanbigpig/db-mcp@4.1.0", "--config", "/absolute/path/db-mcp/config.json"]
     }
   }
 }
@@ -30,7 +30,7 @@
 ```toml
 [mcp_servers.db-mcp]
 command = "npx"
-args = ["--yes", "@wannanbigpig/db-mcp@4.0.0", "--config", "/absolute/path/db-mcp/config.json"]
+args = ["--yes", "@wannanbigpig/db-mcp@4.1.0", "--config", "/absolute/path/db-mcp/config.json"]
 ```
 
 每个连接在 `sources` 里写一项。省略 `writes` 时只读，`database` 指定默认库，Redis 省略时使用 DB 0。`tls.mode` 按数据源填写。macOS/Linux 上，可以把 MySQL/Redis 的 `password` 和 MongoDB 的 `connectionString` 填在同一份私有配置中，用 `chmod 600 /absolute/path/db-mcp/config.json` 设置权限。引用方式、SSH 和切库见[配置项说明](docs/CONFIGURATION.md)。
@@ -38,7 +38,7 @@ args = ["--yes", "@wannanbigpig/db-mcp@4.0.0", "--config", "/absolute/path/db-mc
 启动前可运行下面的命令做离线检查。返回 `CONFIG_VALID` 后，重载 MCP 客户端，调用 `list_sources` 选源，再执行一次只读查询验证连通性。
 
 ```bash
-npx --yes @wannanbigpig/db-mcp@4.0.0 --config /absolute/path/db-mcp/config.json --check
+npx --yes @wannanbigpig/db-mcp@4.1.0 --config /absolute/path/db-mcp/config.json --check
 ```
 
 ## 新手快速开始（推荐）
@@ -84,7 +84,7 @@ npm run setup
 - 没有设置任何读取名单时，`access.readScope` 默认是 `database`，允许读取所选库内账号可见的范围。默认开放账号可读且未被排除的库。
 - 每个数据源默认只读。开发或测试环境准备好 journal 后，用 `writes.actions` 分别开启新增、更新和删除。
 - 每个数据源显式配置 `tls.mode`。`verify_identity` 校验证书和主机身份。只读数据源可用 `disabled` 连接明文端口。启用写入的数据源仅可对开发或测试的回环地址关闭 TLS。
-- 不提供原始 SQL、动态连接、运行时升权或模型脚本。只读 profile 无写工具；写 profile 仅开发/测试显式单目标操作，仍需数据库原生范围授权。
+- MySQL 原生 `SELECT` 默认关闭，可为使用专用只读账号的数据源显式启用。写入仅限开发及测试环境显式授权的单目标操作，并受数据库原生授权约束。
 - 请求、队列、时间、行数、单项和响应字节均有预算；超额结果带 `truncated`，不是完整结果。
 - stdout 仅用于 MCP；stderr 审计只记录时间、随机请求/操作 ID、已知工具/数据源 ID、结果码、耗时及数量，不记录参数、结果、URI、账号或原始异常。
 
@@ -230,6 +230,7 @@ MongoDB 秘密 URI 必须包含非空用户名/密码及匹配 `database` 的路
 | `list_databases` | 分页列出已启用多库读取的源可选择的数据库 |
 | `mysql_list_tables` | 分页列出所选库的表和视图名称，名单模式限于允许范围 |
 | `mysql_select` | 读取所选库的授权表和字段，支持参数化等值或 NULL 过滤以及字段排序。JSON 列返回数据库 JSON 文本以保留精度 |
+| `mysql_select_raw_sql` | 对显式启用的只读 MySQL 源执行一条 `SELECT`，支持关联查询和聚合，可跨授权库关联 |
 | `mysql_describe_table` | 分页读取所选库内的列名、类型和可空性，名单模式限于允许的表和字段 |
 | `mysql_list_indexes` | 分页读取授权表的索引名、列顺序、唯一性、索引类型和估算基数 |
 | `mysql_explain` | 查看同款 `mysql_select` 查询在授权基表上的预估执行计划 |
@@ -260,6 +261,22 @@ MongoDB 秘密 URI 必须包含非空用户名/密码及匹配 `database` 的路
 ```json
 { "sourceId": "reports", "table": "orders", "columns": ["id"], "where": { "id": 1 }, "limit": 1 }
 ```
+
+`mysql_select_raw_sql` 可在 MySQL 中先关联和汇总，再返回结果。`database` 指定未限定库名的表从哪个库读取，省略时使用默认库。启用多库后可用 `库名.表名` 关联账号有权读取、且未列入 `excludeDatabases` 的库。`params` 按顺序绑定 SQL 中的 `?`，结果列同名时用 `AS` 区分。 [启用与授权说明](docs/CONFIGURATION.md#mysql-原生只读查询)
+
+```json
+{
+  "sourceId": "reports-sql",
+  "database": "reporting",
+  "sql": "SELECT c.name AS customer, COUNT(*) AS order_count FROM orders AS o JOIN crm.customers AS c ON c.id = o.customer_id WHERE o.created_at >= ? GROUP BY c.id, c.name ORDER BY order_count DESC",
+  "params": ["2026-01-01"],
+  "limit": 50
+}
+```
+
+工具验证整条 SQL，只接受单层 `SELECT`。支持 `JOIN`、`WHERE`、`GROUP BY`、`HAVING`、`ORDER BY`、`LIMIT` 和常见聚合函数 `COUNT`、`SUM`、`AVG`、`MIN`、`MAX`。`UPDATE`、`INSERT`、`DELETE`、多语句、注释、优化器提示、未知函数、锁定读和 `INTO` 会在执行前被拒绝。查询在 MySQL 只读事务中执行，受时间和响应字节预算约束。行数预算默认最多返回 200 行，按聚合结果计数。
+
+每次执行 `mysql_select_raw_sql` 前，MCP 客户端会收到独立确认表单。核对 `sourceId`、目标库和完整 SQL 预览，勾选同意并提交。预览会将参数值显示在 SQL 的对应位置，并包含生效的 `LIMIT`。确认后，MySQL 仍通过 `?` 占位符绑定参数执行查询。表单无法显示、取消、拒绝或 60 秒内未提交同意时，本次查询不会执行。重试需要重新确认。逐次确认独立于多源切换，只适用于 `mysql_select_raw_sql`。
 
 `mongodb_find` 参数：
 
@@ -316,7 +333,7 @@ source 的 `budgets` 默认：maxRows 200、maxResponseBytes 65536、maxItemByte
 
 1. 管理员创建独立原生只读账号，审查并缩小表/集合/key 授权；历史凭证若曾进入仓库/对话须轮换。
 2. 按配置参考填写目标、范围和专用账号凭据。可以填进私有配置文件，或使用环境变量和文件引用。
-3. 更新客户端启动参数及工具调用：新增必填 `sourceId`；MySQL raw SQL 改为 `mysql_select`，MongoDB 操作符过滤改为等值过滤，Redis GET 改为片段契约。
+3. 更新客户端启动参数和工具调用，传入必填的 `sourceId`。MySQL 常规读取使用 `mysql_select`，需要关联或聚合时可按文档启用 `mysql_select_raw_sql`。MongoDB 改用等值过滤，Redis GET 改用片段契约。
 4. 删除对 `*_connect`、`*_disconnect`、`mysql_query`、旧写入工具、`set_security_mode`、无界 HGETALL/排行/聚合的依赖；没有兼容别名。开发/测试确需写入时，单独部署上述受控写 profile，不复用旧动态写接口。
 5. 执行配置检查，再在测试库验证权限/TLS/响应契约，最后由管理员部署；失败时停止服务，不能回退恢复不安全默认值。
 

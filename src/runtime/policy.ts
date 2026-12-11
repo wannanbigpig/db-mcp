@@ -3,13 +3,15 @@ import { SafeError } from './errors.js';
 import { parseRedisReadKey } from './redis-key.js';
 import type { ListPosition } from './pagination.js';
 import { mongoCollectionPattern, mongoFieldPattern, mysqlIdentifierPattern, sourceAllows } from './tool-catalog.js';
-import { resolveDatabase, type Database } from './database-scope.js';
+import { mysqlDatabasePattern, resolveDatabase, type Database } from './database-scope.js';
+import { parseMysqlSelectSql, type MysqlSqlPlaceholder, type MysqlSqlValue } from './mysql-select-sql.js';
 
 export type ReadPlan = {
   tool: string; database?: Database; target?: string; fields?: string[]; filter?: Record<string, unknown>;
   orderBy?: Array<{ field: string; direction: 'asc' | 'desc' }>;
   limit: number; position?: ListPosition; prefix?: string; redisKey?: Buffer; offset?: number; bytes?: number;
   hideIndexDetails?: boolean;
+  mysqlSql?: { text: string; placeholderOffsets: MysqlSqlPlaceholder[]; params: MysqlSqlValue[] };
 };
 
 export function authorize(source: SourceConfig, tool: string, args: Record<string, unknown>): ReadPlan {
@@ -18,6 +20,15 @@ export function authorize(source: SourceConfig, tool: string, args: Record<strin
   if (tool === 'list_databases') return plan;
   const database = resolveDatabase(source, args.database);
   if (database !== source.database) plan.database = database;
+  if (tool === 'mysql_select_raw_sql') {
+    const params = (args.params ?? []) as NonNullable<ReadPlan['mysqlSql']>['params'];
+    const { text, databases, placeholderOffsets } = parseMysqlSelectSql(args.sql as string, params.length, plan.limit);
+    for (const referenced of databases) {
+      if (!mysqlDatabasePattern.test(referenced)) throw new SafeError('INVALID_ARGUMENT', { reason: 'unsupported_sql', path: '$.sql' });
+      resolveDatabase(source, referenced, '$.sql');
+    }
+    return { ...plan, mysqlSql: { text, placeholderOffsets, params } };
+  }
   if (source.engine === 'mysql' || source.engine === 'mongodb') {
     if (tool === 'mongodb_list_collections' || tool === 'mysql_list_tables') return plan;
     const target = source.engine === 'mysql' ? args.table : args.collection;

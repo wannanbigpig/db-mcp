@@ -8,6 +8,33 @@ import { connectionError, SafeError, type ErrorCode } from '../errors.js';
 import type { MysqlStatement, MysqlWritePlan, WriteAdapter, WriteHooks, WriteOutcome, WritePreview } from '../write-policy.js';
 import { abortable, check, digest, quote, versionOf, type EngineSource } from './shared.js';
 
+// SHOW GRANTS (without FOR) also includes MySQL's mandatory roles. Accept only
+// direct SELECT grants, SELECT-only partial revokes and implicit global USAGE.
+const privilegeRecipient = / (TO|FROM) `(?:[^`]|``)*`@`(?:[^`]|``)*`$/u;
+// MySQL repeats SELECT when a table-level grant and column grants coexist.
+const selectTableGrant = /^GRANT SELECT(?:(?:, SELECT)? \(`(?:[^`]|``)+`(?:, `(?:[^`]|``)+`)*\))? ON `(?:[^`]|``)+`\.`(?:[^`]|``)+`$/u;
+const selectDatabaseGrant = /^GRANT SELECT ON `(?:[^`]|``)+`\.\*$/u;
+const selectRevoke = /^REVOKE SELECT ON `(?:[^`]|``)+`\.\*$/u;
+
+async function requireNativeReadGrants(connection: Connection, timeout: number, signal: AbortSignal) {
+  const options = { sql: 'SHOW GRANTS', rowsAsArray: true, disableEval: true, timeout };
+  const [rows] = await abortable(connection.promise().query<RowDataPacket[][]>(options), signal);
+  let hasSelect = false;
+  const allowed = rows.every(row => {
+    const grant: unknown = row[0];
+    if (typeof grant !== 'string') return false;
+    const recipient = privilegeRecipient.exec(grant);
+    if (!recipient) return false;
+    const privilege = grant.slice(0, recipient.index);
+    if (recipient[1] === 'FROM') return selectRevoke.test(privilege);
+    if (privilege === 'GRANT USAGE ON *.*') return true;
+    if (privilege !== 'GRANT SELECT ON *.*' && !selectDatabaseGrant.test(privilege) && !selectTableGrant.test(privilege)) return false;
+    hasSelect = true;
+    return true;
+  });
+  if (!allowed || !hasSelect) throw new SafeError('SCOPE_DENIED', { reason: 'unsafe_mysql_grants' });
+}
+
 function closeConnection(connection: Connection, reason?: SafeError): Promise<void> | undefined {
   // mysql2 3.24.5 only ends the writable side in destroy(). Its current stream
   // is the plain or TLS transport, including connections opened through SSH.
@@ -92,6 +119,8 @@ export class MysqlReadAdapter implements ReadAdapter {
 
   async *read(plan: ReadPlan, signal: AbortSignal): AsyncIterable<unknown> {
     const database = typeof plan.database === 'string' ? plan.database : this.source.database;
+    const { mysqlSql } = plan;
+    const timeout = this.source.budgets.queryTimeoutMs;
     const connection = await this.open(signal, { database });
     let stream: Readable | undefined;
     const abort = () => {
@@ -102,16 +131,22 @@ export class MysqlReadAdapter implements ReadAdapter {
     signal.addEventListener('abort', abort, { once: true });
     try {
       check(signal);
+      if (mysqlSql) {
+        await requireNativeReadGrants(connection, timeout, signal);
+        await abortable(connection.promise().query({ sql: 'SET SESSION max_execution_time = ' + timeout, timeout }), signal);
+      }
       // A read-only transaction supplements, but never replaces, the provisioned read-only account.
-      await abortable(connection.promise().query({ sql: 'SET SESSION TRANSACTION READ ONLY', timeout: this.source.budgets.queryTimeoutMs }), signal);
-      await abortable(connection.promise().query({ sql: 'START TRANSACTION READ ONLY', timeout: this.source.budgets.queryTimeoutMs }), signal);
+      await abortable(connection.promise().query({ sql: 'SET SESSION TRANSACTION READ ONLY', timeout }), signal);
+      await abortable(connection.promise().query({ sql: 'START TRANSACTION READ ONLY', timeout }), signal);
       check(signal);
-      const params: ExecuteValues[] = [];
+      const params: ExecuteValues[] = mysqlSql?.params ?? [];
       const paginated = supportsPagination(plan.tool);
       const offset = plan.position ?? 0;
       if (typeof offset !== 'number') throw new SafeError('INVALID_ARGUMENT');
       let sql: string;
-      if (plan.tool === 'list_databases') {
+      if (mysqlSql) {
+        sql = mysqlSql.text;
+      } else if (plan.tool === 'list_databases') {
         const excluded = ['__proto__', 'constructor', 'prototype', ...(this.source.excludeDatabases ?? [])].map(databaseKey);
         // Use binary equality after folding ASCII database names for exclusions.
         // The server applies exclusions before LIMIT/OFFSET so pages cannot reveal them.
@@ -182,7 +217,12 @@ export class MysqlReadAdapter implements ReadAdapter {
       const options = { sql, rowsAsArray: true, disableEval: true };
       const command = connection.execute(options, params);
       let names: string[] = [];
-      command.on('fields', (fields: Array<{ name: string }>) => { names = fields.map(field => field.name); });
+      command.on('fields', (fields: Array<{ name: string }>) => {
+        names = fields.map(field => field.name);
+        if (mysqlSql && new Set(names).size !== names.length) {
+          stream?.destroy(new SafeError('INVALID_ARGUMENT', { reason: 'duplicate_result_columns', path: '$.sql' }));
+        }
+      });
       command.on('error', () => {}); // stream handles live errors; late teardown errors stay contained
       stream = command.stream({ highWaterMark: 1 });
       let next = offset;
@@ -201,6 +241,10 @@ export class MysqlReadAdapter implements ReadAdapter {
       finally { stream.destroy(); }
     } catch (error) {
       this.reportConnectionFailure(error, signal);
+      if (mysqlSql && error instanceof Error && 'code' in error) {
+        if (error.code === 'ER_PARSE_ERROR') throw new SafeError('INVALID_ARGUMENT', { reason: 'unsupported_sql', path: '$.sql' });
+        if (error.code === 'ER_QUERY_TIMEOUT') throw new SafeError('REQUEST_CANCELLED', { reason: 'query_timeout' });
+      }
       throw error;
     } finally {
       signal.removeEventListener('abort', abort);

@@ -93,7 +93,7 @@ const mysql = z.object({
     excludeTables: z.record(mysqlDatabase, z.array(identifier).max(128)).optional() }).strict().optional(),
   access: readAccess({ tables: z.array(identifier).max(128).default([]),
     columns: z.record(z.string(), z.array(identifier).min(1).max(128)).default({}),
-    rawSql: z.literal(false).default(false), allowedTools: tools }).prefault({}),
+    rawSql: z.boolean().default(false).describe('Enable user-approved read-only SQL on a dedicated MySQL reader.'), allowedTools: tools }).prefault({}),
 }).strict();
 const redis = z.object({
   ...base, engine: z.literal('redis'), host: z.string().min(1).max(253), port: integer(65535, 6379),
@@ -245,6 +245,9 @@ export function parseV2Config(input: unknown): V2Config {
       invalid(location + '.tls.mode', 'TLS_REQUIRED');
     }
     if (source.engine === 'mysql') {
+      if (source.access.rawSql && (source.access.readScope !== 'database' || source.writes)) {
+        invalid(location + '.access.rawSql', 'MYSQL_RAW_SQL_REQUIRES_DEDICATED_READER');
+      }
       // mysql2 does not consistently verify IP SAN before authentication. Fail closed until supported.
       if (source.tls.mode === 'verify_identity' && isIP(source.host)) invalid(location + '.host', 'MYSQL_TLS_DNS_REQUIRED');
       if (new Set(source.access.tables).size !== source.access.tables.length || Object.keys(source.access.columns).some(t => !source.access.tables.includes(t))) {

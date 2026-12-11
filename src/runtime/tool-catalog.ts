@@ -60,6 +60,10 @@ export const definitions: Array<{ name: string; description: string; engine?: So
     schema: z.object({ ...mysqlReadSource, limit, cursor }).strict() },
   { name: 'mysql_select', engine: 'mysql', description: '在目标数据库的授权表/视图上进行参数化等值查询。不得传 SQL；JSON 列返回保留数字精度的原始 JSON 文本字符串。结果可能因预算截断。',
     schema: mysqlSelect },
+  { name: 'mysql_select_raw_sql', engine: 'mysql', description: '在显式启用的 MySQL 数据源中执行单条只读 SELECT。每次先展示代入参数后的 SQL 预览，由用户在表单中同意后执行。支持授权库间的 JOIN、GROUP BY、HAVING 和 COUNT/SUM/AVG/MIN/MAX。同名结果列用 AS 区分，返回行数受预算限制。',
+    schema: z.object({ ...mysqlReadSource,
+      sql: z.string().min(1).max(8192).describe('单条 SELECT。使用 ? 绑定值。允许限定授权库中的表，支持指定的表达式和排序，禁用注释、执行提示、锁定读和写出。'),
+      params: z.array(scalar).max(128).optional().describe('按从左到右顺序绑定 ? 的 JSON 标量值。'), limit }).strict() },
   { name: 'mysql_describe_table', engine: 'mysql', description: '分页读取授权表/视图的授权列元数据。', schema: z.object({ ...mysqlReadSource, table: name, limit, cursor }).strict() },
   { name: 'mysql_list_indexes', engine: 'mysql', description: '分页读取授权表的索引列、顺序、唯一性和索引类型。设有列名单时，仅返回所有列均获授权的索引。',
     schema: z.object({ ...mysqlTable, limit, cursor }).strict() },
@@ -103,6 +107,7 @@ export function sourceAllows(source: SourceConfig, toolName: string): boolean {
   const tool = definitions.find(t => t.name === toolName);
   if (!tool?.engine || tool.engine !== source.engine) return false;
   if (tool.requiresWrite && !source.writes) return false;
+  if (toolName === 'mysql_select_raw_sql') return source.engine === 'mysql' && source.access.rawSql;
   return toolName !== 'redis_keys' || (source.engine === 'redis' && source.access.allowKeyspaceScan);
 }
 
@@ -130,6 +135,7 @@ export function catalog(sources: readonly SourceConfig[]): Tool[] {
     // Keep read tool schemas stable when a new source (including a new engine) is added.
     const sourceIds = tool.requiresWrite ? sources.filter(source => sourceSupportsTool(source, tool)).map(source => source.id) : undefined;
     if (sourceIds?.length === 0) return [];
+    if (tool.name === 'mysql_select_raw_sql' && !sources.some(source => sourceAllows(source, tool.name))) return [];
     const inputSchema = z.toJSONSchema(tool.schema, { target: 'draft-07', io: 'input' }) as Tool['inputSchema'];
     const properties = inputSchema.properties;
     if (sourceIds && properties?.sourceId && typeof properties.sourceId === 'object') {

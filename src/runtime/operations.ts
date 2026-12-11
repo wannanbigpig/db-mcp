@@ -5,7 +5,8 @@ import { authorizeWrite, mongoInitialVersion, mongoVersionIncrement, type MysqlS
 import { sourceAllows } from './tool-catalog.js';
 import { SafeError, safeError } from './errors.js';
 
-export type RequestWriteApproval = (message: string, signal: AbortSignal, timeoutMs: number) => Promise<'accept' | 'decline' | 'cancel'>;
+export type RequestApproval = (message: string, signal: AbortSignal, timeoutMs: number,
+  kind?: 'mysql_sql') => Promise<'accept' | 'decline' | 'cancel'>;
 
 export class Operations {
   private readonly prepared = new Map<string, {
@@ -116,7 +117,7 @@ export class Operations {
     this.prepared.delete(operationId);
   }
 
-  commit(sourceId: string, operationId: string, callerSignal: AbortSignal, requestApproval?: RequestWriteApproval,
+  commit(sourceId: string, operationId: string, callerSignal: AbortSignal, requestApproval?: RequestApproval,
     requireSourceSelection?: () => Promise<void>): Promise<OperationRecord & { journalDegraded?: boolean }> {
     const { source, record } = this.allowed(sourceId, operationId);
     const observed = this.status(sourceId, operationId);

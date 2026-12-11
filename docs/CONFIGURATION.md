@@ -77,7 +77,7 @@
 | `excludeDatabases` | 可选。MySQL/MongoDB 填库名，Redis 填数字编号。匹配的库不会出现在列表中，直接调用也会被拒绝。禁止排除默认库。 |
 | `access.readScope` | 没有名单时默认 `database`，开放当前所选库内账号可读的范围。填写表、集合、字段或 key 前缀时可显式设为 `allowlist`。 |
 | MySQL `access.tables` / `access.columns` | 名单中的表省略对应的 `columns` 条目时，可读取全部列。启用 `writes.actions` 后，获准的单行写入也可使用该表中符合写入规则的列。显式列名单同时约束读写。 |
-| MySQL `access.rawSql` | 默认且只允许 `false`。使用 `mysql_select` 等结构化工具。 |
+| MySQL `access.rawSql` | 默认 `false`。设置为 `true` 可为符合下文权限要求的只读源启用 `mysql_select_raw_sql`。 |
 | MongoDB `access.collections` / `access.fields` | 限制集合和字段。名单模式下每个集合都要填写字段。可用 `profile.name` 这样的点路径。 |
 | Redis `access.keyPrefixes` / `access.allowKeyspaceScan` | 前者匹配字面 key 前缀。后者默认 `false`，需要调用 `redis_keys` 时才开启。 |
 | `access.allowedTools` | 可选，进一步缩小工具范围。省略时使用该数据源符合权限条件的工具。MySQL 源设置此名单后，可把 `mysql_explain` 或 `mysql_list_indexes` 加入名单来开放对应诊断。 |
@@ -94,6 +94,44 @@
   "limit": 1
 }
 ```
+
+## MySQL 原生只读查询
+
+为 `mysql_select_raw_sql` 配置专用 MySQL 账号和数据源。设置 `access.readScope: "database"` 和 `access.rawSql: true`，并省略 `writes`。若配置了 `access.allowedTools`，将 `mysql_select_raw_sql` 和其他需要的工具加入名单。
+
+`databaseScope: "visible"` 是默认值，允许查询账号有权读取且未被 `excludeDatabases` 排除的库。可通过工具参数 `database` 选择连接的库，也可在 SQL 中用 `库名.表名` 引用多个授权库。`databaseScope: "default"` 将两种方式都限定在配置的默认库。
+
+优先为账号按表、视图或列直接授予所需的 `SELECT`。以下示例为两个库的报表查询授权，假设账号已创建。将授权中的账号和主机替换为数据库实际识别的身份。
+
+```sql
+GRANT SELECT ON `reporting`.`orders` TO 'mcp_report_reader'@'10.0.10.15';
+GRANT SELECT ON `crm`.`customers` TO 'mcp_report_reader'@'10.0.10.15';
+```
+
+每次执行原生查询前，服务会通过 `SHOW GRANTS` 检查该连接的账号授权。账号可持有跨库或全局的直接 `SELECT` 授权。分配了角色、`GRANT OPTION`、写权限、`FILE` 或其他权限的账号会被拒绝。为视图授权前，管理员需核对其底表依赖与执行安全上下文。
+
+```json
+{
+  "id": "reports-sql",
+  "engine": "mysql",
+  "host": "mysql.example.com",
+  "database": "reporting",
+  "databaseScope": "visible",
+  "excludeDatabases": ["audit"],
+  "username": "mcp_report_reader",
+  "passwordRef": "env:DB_MCP_REPORT_READER_PASSWORD",
+  "tls": { "mode": "verify_identity" },
+  "access": {
+    "readScope": "database",
+    "rawSql": true,
+    "allowedTools": ["mysql_list_tables", "mysql_describe_table", "mysql_select_raw_sql"]
+  }
+}
+```
+
+把数据源放进 `sources`，运行 `--check` 验证配置，重启 `db-mcp` 并重新连接客户端以刷新工具列表。调用 `list_sources` 确认该源的 `enabledTools` 包含 `mysql_select_raw_sql`，然后试跑一次查询核对实际授权。 [查询示例](../README.md#工具契约)
+
+当前 MCP 客户端须支持表单。每次 `mysql_select_raw_sql` 执行前，服务都会发起独立表单，展示 `sourceId`、目标库和完整 SQL 预览。预览中的参数值显示在占位符原来的位置，且包含生效的 `LIMIT`。只有在 60 秒内勾选同意并提交，才会用带 `?` 的 SQL 和绑定参数执行查询。取消、拒绝、超时或客户端无法显示表单都会停止本次调用。逐次确认是固定执行条件，每次重试都需要确认。此流程与多数据源选择独立，`mysql_select` 仍走普通读取流程。
 
 ## 写入权限和黑名单
 

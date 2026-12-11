@@ -304,7 +304,7 @@ P0 产出 connector 能力矩阵，逐 engine 记录：锁定版本、TLS DNS/IP
 
 ## 6. 验收矩阵
 
-实施与方案收敛：MySQL TLS 仅支持 DNS，IP 配置失败关闭；MongoDB 仅固定单主机 directConnection，无 SRV/自动故障转移；写入进一步要求副本集可写主节点和 `_id`。MySQL 写入只支持完整 PRIMARY KEY，拒绝其他唯一索引，通过可信管理员 metadata guard 避免无 TRIGGER 权限时的不完整检查。Redis 7+ 写入使用固定原子 CAS/TTL 脚本和独立 socket；不接受模型脚本。原始 SQL 完全不注册。Redis 4.7.1 不使用 driver AbortSignal；读取实际结束前保留额度。stderr 可丢只读 audit，stdout backlog 达到 2 MiB 关闭；可写前置 journal 必须可靠持久化，未知不清理/不重放。生产写入/审批、故障转移、硬 RSS、生产部署/撤权仍未批准/验证，不得宣称 R/W 全矩阵完成。
+实施与方案收敛：MySQL TLS 仅支持 DNS，IP 配置失败关闭；MongoDB 仅固定单主机 directConnection，无 SRV/自动故障转移；写入进一步要求副本集可写主节点和 `_id`。MySQL 写入只支持完整 PRIMARY KEY，拒绝其他唯一索引，通过可信管理员 metadata guard 避免无 TRIGGER 权限时的不完整检查。Redis 7+ 写入使用固定原子 CAS/TTL 脚本和独立 socket；不接受模型脚本。MySQL 原生查询默认关闭。管理员可按第 4.2.1 节显式启用受限的 `mysql_select_raw_sql`，查询须逐次展示代入参数后的 SQL 预览并取得用户确认。Redis 4.7.1 不使用 driver AbortSignal；读取实际结束前保留额度。stderr 可丢只读 audit，stdout backlog 达到 2 MiB 关闭；可写前置 journal 必须可靠持久化，未知不清理/不重放。生产写入/审批、故障转移、硬 RSS、生产部署/撤权仍未批准/验证，不得宣称 R/W 全矩阵完成。
 
 2026-10-10 权限默认收敛：实例和 source 的 tier 缺省均为 `read_only`；原生可写账号不提升应用权限。只有两层显式非生产 `read_write`、完整 journal/写策略及具体动作授权才允许对应受控写入。部分/矛盾写配置失败关闭；不新增万能 admin/full_access 模式，不要求同时开启增改删。验证须包含「同一身份原生可写，但 MCP 缺省/显式只读仍拒写且数据未变」，独立于原生只读账号的负向验收。
 

@@ -26,19 +26,19 @@ export function redisDatabases(source: RedisSource): number[] {
   return [...new Set([source.database, ...databases])].filter(database => !databaseExcluded(source, database)).sort((a, b) => a - b);
 }
 
-export function resolveDatabase(source: SourceConfig, requested: unknown): Database {
+export function resolveDatabase(source: SourceConfig, requested: unknown, path = '$.database'): Database {
   if (requested === undefined || requested === source.database) return source.database;
   if (source.databaseScope !== 'visible') {
-    throw new SafeError('INVALID_ARGUMENT', { reason: 'database_selection_disabled', path: '$.database' });
+    throw new SafeError('INVALID_ARGUMENT', { reason: 'database_selection_disabled', path });
   }
   if (source.engine === 'redis') {
-    if (typeof requested !== 'number' || !redisDatabases(source).includes(requested)) throw databaseDenied();
-  } else if (typeof requested !== 'string' || databaseExcluded(source, requested)) throw databaseDenied();
+    if (typeof requested !== 'number' || !redisDatabases(source).includes(requested)) throw databaseDenied(path);
+  } else if (typeof requested !== 'string' || databaseExcluded(source, requested)) throw databaseDenied(path);
   return requested;
 }
 
-export function databaseDenied(): SafeError {
-  return new SafeError('SCOPE_DENIED', { reason: 'database_denied', path: '$.database' });
+export function databaseDenied(path = '$.database'): SafeError {
+  return new SafeError('SCOPE_DENIED', { reason: 'database_denied', path });
 }
 
 export function* databasePage<T extends Database>(databases: readonly T[], offset: number, limit: number): Iterable<ListRow> {

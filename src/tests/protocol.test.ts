@@ -9,6 +9,7 @@ import { once } from 'node:events';
 import { createInterface } from 'node:readline';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js';
+import { ElicitRequestSchema } from '@modelcontextprotocol/sdk/types.js';
 import { fixtureSourceSelection, sourceSelectionCapabilities } from './helpers/source-selection.js';
 
 for (const scenario of ['explicit', 'omitted-access', 'database-scope'] as const) test('real stdio entry exposes only fixed read tools and redacts startup/call errors: ' +
@@ -74,6 +75,44 @@ for (const scenario of ['explicit', 'omitted-access', 'database-scope'] as const
     const checked = await promisify(execFile)(process.execPath, [path.resolve('dist/index.js'), '--config', filename, '--check'], { env: { TEST_PASSWORD: sentinel } });
     assert.equal(checked.stdout, '');
     assert.ok(checked.stderr.includes('CONFIG_VALID'));
+  } finally { await client.close(); await transport.close(); await rm(dir, { recursive: true }); }
+});
+
+test('real stdio requires the SQL approval checkbox and shows the query with values on every call', { timeout: 15000 }, async () => {
+  const dir = await mkdtemp(path.join(tmpdir(), 'db-mcp-sql-approval-'));
+  const filename = path.join(dir, 'config.json');
+  const config = { version: 4, instance: { name: 'sql-approval', environment: 'test' }, sources: [{
+    id: 'reports', engine: 'mysql', host: '127.0.0.1', port: 1, database: 'test', username: 'reader',
+    passwordRef: 'env:TEST_PASSWORD', tls: { mode: 'disabled' }, access: { rawSql: true }, budgets: { maxRows: 2, connectTimeoutMs: 100 },
+  }] };
+  const transport = new StdioClientTransport({ command: process.execPath, args: [path.resolve('dist/index.js'), '--config', filename],
+    env: { TEST_PASSWORD: 'sql-approval-fixture' }, stderr: 'pipe' });
+  const client = new Client({ name: 'sql-approval-fixture', version: '1' }, { capabilities: sourceSelectionCapabilities });
+  const args = { sourceId: 'reports', sql: "SELECT '?' AS `?`, id FROM reports WHERE name = ? AND active = ? LIMIT 100",
+    params: ["O'Neil?", true] };
+  let approved: boolean | undefined;
+  let confirmations = 0;
+  client.setRequestHandler(ElicitRequestSchema, async ({ params }) => {
+    assert.equal(params.mode, 'form');
+    if (params.mode !== 'form') throw new Error('Expected a form');
+    assert.deepEqual(params.requestedSchema.properties.approved, { type: 'boolean', title: '同意执行本次 SQL 查询' });
+    assert.deepEqual(JSON.parse(params.message.slice(params.message.indexOf('\n') + 1)), {
+      sourceId: 'reports', database: 'test',
+      sql: "SELECT '?' AS `?`, id FROM reports WHERE name = 'O''Neil?' AND active = TRUE LIMIT 2",
+    });
+    confirmations++;
+    return { action: 'accept', content: approved === undefined ? {} : { approved } };
+  });
+  try {
+    await writeFile(filename, JSON.stringify(config));
+    await client.connect(transport);
+    assert.ok((await client.listTools()).tools.some(tool => tool.name === 'mysql_select_raw_sql'));
+    for (approved of [undefined, false, true]) {
+      const result = await client.callTool({ name: 'mysql_select_raw_sql', arguments: args });
+      const code = JSON.parse((result.content as Array<{ text: string }>)[0].text).error.code;
+      assert.equal(code, approved === true ? 'SOURCE_UNAVAILABLE' : 'APPROVAL_DENIED');
+    }
+    assert.equal(confirmations, 3);
   } finally { await client.close(); await transport.close(); await rm(dir, { recursive: true }); }
 });
 

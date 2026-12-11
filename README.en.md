@@ -8,11 +8,11 @@ All three databases support SSH tunnels. On macOS or Linux, supply a bastion IP,
 
 ## Run with npm
 
-Install Node.js 22 or later and npm. These examples pin `@wannanbigpig/db-mcp@4.0.0`, which uses a `"version": 4` configuration. Use an existing v4 configuration or follow the [migration steps](docs/CONFIGURATION.md#从-v2-或-v3-配置迁移) for v2/v3.
+Install Node.js 22 or later and npm. These examples pin `@wannanbigpig/db-mcp@4.1.0`, which uses a `"version": 4` configuration. Use an existing v4 configuration or follow the [migration steps](docs/CONFIGURATION.md#从-v2-或-v3-配置迁移) for v2/v3.
 
 When upgrading from 3.x, use a client that supports MCP forms to access a database for the first time in a multi-source session or to switch sources. Writable sources ask for approval on each commit by default. Administrators can explicitly set `writes.approvalMode` to `full_access` to skip write approval. All sources now connect on first use, including those marked `required: true`. Monitoring that relied on startup probes should run a read against each source it checks.
 
-For a new configuration, start with the [three-engine read-only example](docs/CONFIGURATION.md#三库只读示例) or run `npx --yes @wannanbigpig/db-mcp@4.0.0 --setup` in an interactive terminal. Use the resulting absolute `config.json` path in the MCP entry below.
+For a new configuration, start with the [three-engine read-only example](docs/CONFIGURATION.md#三库只读示例) or run `npx --yes @wannanbigpig/db-mcp@4.1.0 --setup` in an interactive terminal. Use the resulting absolute `config.json` path in the MCP entry below.
 
 Merge this `db-mcp` entry into your client configuration and replace the last argument with your absolute configuration path.
 
@@ -21,7 +21,7 @@ Merge this `db-mcp` entry into your client configuration and replace the last ar
   "mcpServers": {
     "db-mcp": {
       "command": "npx",
-      "args": ["--yes", "@wannanbigpig/db-mcp@4.0.0", "--config", "/absolute/path/db-mcp/config.json"]
+      "args": ["--yes", "@wannanbigpig/db-mcp@4.1.0", "--config", "/absolute/path/db-mcp/config.json"]
     }
   }
 }
@@ -32,7 +32,7 @@ For Codex, merge the following entry into `~/.codex/config.toml`. If the client 
 ```toml
 [mcp_servers.db-mcp]
 command = "npx"
-args = ["--yes", "@wannanbigpig/db-mcp@4.0.0", "--config", "/absolute/path/db-mcp/config.json"]
+args = ["--yes", "@wannanbigpig/db-mcp@4.1.0", "--config", "/absolute/path/db-mcp/config.json"]
 ```
 
 Declare each connection once in `sources`. Omit `writes` for read-only access. Set the default database with `database`, which defaults to DB 0 for Redis, and set `tls.mode` per source. On macOS and Linux, you can keep MySQL/Redis passwords and the MongoDB connection string in the same private config file. Use `chmod 600 /absolute/path/db-mcp/config.json` for inline credentials. See the [configuration reference](docs/CONFIGURATION.md) for secret references, SSH and database selection.
@@ -40,7 +40,7 @@ Declare each connection once in `sources`. Omit `writes` for read-only access. S
 Run the offline config check below. After `CONFIG_VALID`, reload the MCP client, call `list_sources` and try a read against a listed source.
 
 ```bash
-npx --yes @wannanbigpig/db-mcp@4.0.0 --config /absolute/path/db-mcp/config.json --check
+npx --yes @wannanbigpig/db-mcp@4.1.0 --config /absolute/path/db-mcp/config.json --check
 ```
 
 ## Beginner quick start (recommended)
@@ -84,7 +84,7 @@ In your MCP client, call `list_sources` to inspect the configured sources. When 
 - Without a read allowlist, `access.readScope` defaults to `database`. Read access follows native grants for the selected database. By default, the source can select databases the account can read.
 - Sources are read-only by default. In development or test, configure a journal and use `writes.actions` to enable individual write actions.
 - Set `tls.mode` per source. `verify_identity` verifies the certificate and host identity. Read-only sources can explicitly use `disabled` to connect to a plaintext port. Write-enabled sources can disable TLS only on loopback in development or test.
-- No raw SQL, dynamic connections, runtime privilege elevation or model-supplied scripts. Read-only profiles have no write tools; non-production write profiles still require native least privilege.
+- Native MySQL `SELECT` is off by default. Administrators can enable it for a source with a dedicated read-only account. Development and test write profiles support explicitly authorized single-target operations and require native least privilege.
 - Requests, queues, deadlines, item counts and bytes are bounded. Truncated results are explicitly incomplete.
 - stdout carries only MCP. stderr audit excludes arguments, results, credentials, targets and raw exceptions.
 
@@ -190,6 +190,7 @@ Append a read-only source to the same `config.json` and save it. The next `list_
 | `list_databases` | Paginated database choices for an enabled multi-database source |
 | `mysql_list_tables` | Paginated table and view names within the selected database and any configured allowlist |
 | `mysql_select`, `mysql_describe_table` | Reads in the selected database with parameterized equality/NULL filters and permitted sorts, or paginated scoped column metadata |
+| `mysql_select_raw_sql` | A single `SELECT` on an explicitly enabled read-only MySQL source, with aggregation and joins across authorized databases |
 | `mysql_list_indexes` | Paginated index metadata with column order, uniqueness, index type, and estimated cardinality |
 | `mysql_explain` | Estimated plan for a structured `mysql_select` query against an authorized base table |
 | `redis_get`, `redis_get_range` | Bounded GETRANGE fragments, base64 encoded; never unbounded GET |
@@ -211,6 +212,22 @@ Example `mysql_select`:
 ```
 
 `mysql_explain` takes the same arguments, with `limit` applied to the analyzed query. It uses `EXPLAIN FORMAT=TRADITIONAL` and returns the access type and estimated rows. Unrestricted column scope also exposes index choices and optimizer notes. With a column allowlist, the plan omits index and partition details, and `mysql_list_indexes` lists only indexes whose key columns are all allowed. Both tools honor `access.allowedTools`. [MySQL EXPLAIN reference](https://dev.mysql.com/doc/refman/8.4/en/explain.html)
+
+Use `mysql_select_raw_sql` to run joins and aggregations in MySQL. The optional `database` selects the database for unqualified table names. Omit it to use the source's default database. With multi-database access enabled, use `database.table` to join across databases. Each reference must satisfy `excludeDatabases` and the account's MySQL grants. Supply `params` in placeholder order and use `AS` to give result columns distinct names. [Setup and grant requirements](docs/CONFIGURATION.md#mysql-原生只读查询)
+
+```json
+{
+  "sourceId": "reports-sql",
+  "database": "reporting",
+  "sql": "SELECT c.name AS customer, COUNT(*) AS order_count FROM orders AS o JOIN crm.customers AS c ON c.id = o.customer_id WHERE o.created_at >= ? GROUP BY c.id, c.name ORDER BY order_count DESC",
+  "params": ["2026-01-01"],
+  "limit": 50
+}
+```
+
+The tool validates the entire statement and accepts a single `SELECT` without nested queries. It supports `JOIN`, `WHERE`, `GROUP BY`, `HAVING`, `ORDER BY`, `LIMIT`, and common aggregate functions including `COUNT`, `SUM`, `AVG`, `MIN`, and `MAX`. It rejects `UPDATE`, `INSERT`, `DELETE`, multiple statements, comments, optimizer hints, unknown functions, locking reads, and `INTO` before execution. The query runs in a MySQL read-only transaction with time and response byte budgets. The default row budget limits aggregate output to 200 rows.
+
+Each `mysql_select_raw_sql` call opens a separate MCP confirmation form before execution. Review the `sourceId`, target database, and full SQL preview with parameter values in place and the effective `LIMIT`. Check the approval box and submit within 60 seconds. After approval, MySQL executes the query using `?` placeholders and bound parameters. If the client lacks form support or the request is canceled, declined, or times out, the query stops before execution. Each retry requires fresh approval. This confirmation applies only to `mysql_select_raw_sql` and is separate from source selection.
 
 Example `mongodb_find`:
 
@@ -269,7 +286,7 @@ The transport closes when stdout backlog reaches 2 MiB. stderr audit is bounded 
 
 1. Provision narrow native read-only accounts. Rotate historical credentials if they entered Git/chat.
 2. Configure sources with dedicated database accounts. Use a private local file for inline credentials, or use env/file references.
-3. Update client launch arguments and mandatory `sourceId`; replace raw SQL with structured selects, MongoDB operator filters with equality, and Redis GET with fragment handling.
+3. Update client launch arguments and include the required `sourceId`. Use `mysql_select` for structured MySQL reads and enable `mysql_select_raw_sql` when joins or aggregation are needed. Use equality filters for MongoDB and GET fragments for Redis.
 4. Remove dependencies on connect/disconnect, legacy write tools, security-mode switching and unbounded hashes/rankings/aggregation. There are no compatibility aliases. Required development/test writes use a separately deployed controlled profile, not the old dynamic interfaces.
 5. Run configuration checks and isolated TLS/grant/contract tests before administrator deployment. Stop on failure; do not restore unsafe defaults as a rollback.
 

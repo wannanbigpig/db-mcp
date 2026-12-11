@@ -19,6 +19,72 @@ const scoped = (engine: Engine) => engine === 'mysql' ? { tables: ['reports'], c
 const selection = (engine: Engine, target = 'not_prelisted') => engine === 'mysql' ? { tool: 'mysql_select', args: { table: target } } :
   engine === 'mongodb' ? { tool: 'mongodb_find', args: { collection: target } } : { tool: 'redis_get', args: { key: target } };
 
+test('native MySQL reads require explicit opt-in and a dedicated read-only source', async () => {
+  const tool = 'mysql_select_raw_sql';
+  const plain = input('mysql', { allowedTools: [tool, 'mysql_select'] });
+  const raw = input('mysql', { rawSql: true });
+  const rawSource = { ...raw.sources[0], databaseScope: 'default' };
+  const configured = { ...raw, sources: [rawSource] };
+  assert.throws(() => parseV2Config({ ...raw, sources: [{ ...rawSource, access: { rawSql: true, tables: ['reports'] } }] }), {
+    diagnostics: [{ path: '$.sources[0].access.rawSql', reason: 'MYSQL_RAW_SQL_REQUIRES_DEDICATED_READER' }],
+  });
+  assert.throws(() => parseV2Config({ ...raw, instance: { ...raw.instance, journal: { directory: '/tmp/db-mcp-raw-test' } },
+    sources: [{ ...rawSource, writes: { actions: ['update'] } }] }), {
+    diagnostics: [{ path: '$.sources[0].access.rawSql', reason: 'MYSQL_RAW_SQL_REQUIRES_DEDICATED_READER' }],
+  });
+  const active = parseV2Config(configured);
+  const restricted = parseV2Config({ ...raw, sources: [{ ...rawSource, access: { rawSql: true, allowedTools: ['mysql_select'] } }] });
+  const disabled = parseV2Config(plain);
+  assert.equal(catalog(disabled.sources).some(item => item.name === tool), false);
+  assert.equal(catalog(restricted.sources).some(item => item.name === tool), false);
+  assert.equal(catalog(active.sources).find(item => item.name === tool)?.annotations?.readOnlyHint, true);
+  const args = { sourceId: 'mysql', sql: 'SELECT COUNT(*) AS total FROM reports' };
+  for (const config of [disabled, restricted]) {
+    const registry = new SourceRegistry(config, async () => assert.fail('Disabled tools must not connect'));
+    const dispatcher = new Dispatcher(registry);
+    const result = await dispatcher.call(tool, args);
+    assert.equal(JSON.parse(result.content[0].text).error.code, 'SCOPE_DENIED');
+    await registry.close();
+  }
+  assert.equal(authorize(active.sources[0], 'mysql_select', { table: 'reports' }).target, 'reports');
+});
+
+test('native MySQL reads authorize the selected database and all explicit references before connecting', () => {
+  const profile = input('mysql', { rawSql: true });
+  const source = { ...profile.sources[0], excludeDatabases: ['private_db'] };
+  const visible = parseV2Config({ ...profile, sources: [source] }).sources[0];
+  const fixed = parseV2Config({ ...profile, sources: [{ ...source, databaseScope: 'default' }] }).sources[0];
+  const read = (target: SourceConfig, sql: string, database?: string) => authorize(target, 'mysql_select_raw_sql', { sql, database });
+  const join = 'SELECT a.id FROM reports a JOIN another_db.entries b ON b.id = a.id';
+  assert.equal(read(visible, join, 'archive').database, 'archive');
+  assert.equal(read(fixed, 'SELECT id FROM reporting.reports').database, undefined);
+  assert.throws(() => read(fixed, join), { code: 'INVALID_ARGUMENT', details: { reason: 'database_selection_disabled', path: '$.sql' } });
+  assert.throws(() => read(visible, join, 'private_db'), { code: 'SCOPE_DENIED', details: { reason: 'database_denied', path: '$.database' } });
+  for (const sql of ['SELECT id FROM `PRIVATE_DB`.reports', 'SELECT private_db.reports.id FROM reports']) {
+    assert.throws(() => read(visible, sql), { code: 'SCOPE_DENIED', details: { reason: 'database_denied', path: '$.sql' } });
+  }
+});
+
+test('native MySQL reads never connect after approval expires even if the client accepts', async t => {
+  const config = parseV2Config(input('mysql', { rawSql: true }));
+  const registry = new SourceRegistry(config, async () => assert.fail('Expired approval must not connect'));
+  const expired = new AbortController();
+  t.mock.method(AbortSignal, 'timeout', (ms: number) => {
+    assert.equal(ms, 60_000);
+    return expired.signal;
+  });
+  try {
+    const result = await new Dispatcher(registry).call('mysql_select_raw_sql', { sourceId: 'mysql', sql: 'SELECT 1' }, undefined, async () => {
+      expired.abort();
+      return 'accept';
+    });
+    const { error } = JSON.parse(result.content[0].text);
+    assert.equal(error.code, 'REQUEST_CANCELLED');
+    assert.equal(error.details.reason, 'sql_approval_timeout');
+    assert.equal(registry.get('mysql').status, 'disconnected');
+  } finally { await registry.close(); }
+});
+
 test('omitting read restrictions defaults every engine to database-wide reads without granting writes', () => {
   for (const engine of ['mysql', 'mongodb', 'redis'] as const) {
     const config = parseV2Config(input(engine)); const source = config.sources[0];

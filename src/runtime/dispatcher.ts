@@ -2,16 +2,18 @@ import { randomUUID } from 'node:crypto';
 import type { CallToolResult } from '@modelcontextprotocol/sdk/types.js';
 import { SourceRegistry } from './sources.js';
 import { definitions, catalog, sourceToolMetadata } from './tool-catalog.js';
-import { authorize } from './policy.js';
+import { authorize, type ReadPlan } from './policy.js';
 import { clientErrorDetails, readError, SafeError, safeError } from './errors.js';
 import { raceWithAbort } from '../utils/async.js';
 import type { ConfigReload } from './config-reload.js';
-import type { Operations, RequestWriteApproval } from './operations.js';
+import type { Operations, RequestApproval } from './operations.js';
 import { ListCursors, ListProgress, ListRow, supportsPagination, type ListPosition } from './pagination.js';
+import { previewMysqlSql } from './mysql-select-sql.js';
 
 type TextResult = CallToolResult & { content: Array<{ type: 'text'; text: string }> };
 type TruncationReason = 'item_bytes' | 'response_bytes' | 'row_limit' | 'scan_pages';
 const singleResultTools = new Set(['mysql_explain', 'mongodb_find_one', 'redis_get', 'redis_get_range', 'redis_type', 'redis_memory_usage']);
+const sqlApprovalTimeoutMs = 60_000;
 
 export type AuditEvent = { requestId: string; timestamp?: string; operationId?: string; sourceId?: string;
   tool: string; outcome: string; durationMs: number; rows?: number; directAffected?: number };
@@ -134,7 +136,30 @@ export class Dispatcher {
     if (await this.selectSource(signal, requestSelection) !== sourceId) throw new SafeError('SOURCE_SELECTION_MISMATCH');
   }
 
-  async call(name: string, args: unknown, callerSignal?: AbortSignal, requestApproval?: RequestWriteApproval,
+  private async approveMysqlSql(sourceId: string, database: string | number, query: NonNullable<ReadPlan['mysqlSql']>,
+    callerSignal: AbortSignal, requestApproval?: RequestApproval): Promise<void> {
+    callerSignal.throwIfAborted();
+    if (!requestApproval) throw new SafeError('APPROVAL_UNAVAILABLE', { reason: 'sql_approval_unavailable' });
+    const deadline = AbortSignal.timeout(sqlApprovalTimeoutMs);
+    const signal = AbortSignal.any([callerSignal, deadline]);
+    const sql = previewMysqlSql(query.text, query.placeholderOffsets, query.params);
+    const details = JSON.stringify({ sourceId, database, sql }, null, 2)
+      .replace(/[\p{Bidi_Control}\u2028\u2029]/gu, char => '\\u' + char.charCodeAt(0).toString(16).padStart(4, '0'));
+    const message = '请核对以下 MySQL 只读查询预览并决定是否执行。\n' + details;
+    let decision;
+    try {
+      decision = await raceWithAbort(requestApproval(message, signal, sqlApprovalTimeoutMs, 'mysql_sql'), signal);
+      signal.throwIfAborted();
+    } catch {
+      callerSignal.throwIfAborted();
+      if (deadline.aborted) throw new SafeError('REQUEST_CANCELLED', { reason: 'sql_approval_timeout' });
+      throw new SafeError('APPROVAL_UNAVAILABLE', { reason: 'sql_approval_unavailable' });
+    }
+    if (decision === 'cancel') throw new SafeError('REQUEST_CANCELLED');
+    if (decision !== 'accept') throw new SafeError('APPROVAL_DENIED', { reason: 'sql_approval_denied' });
+  }
+
+  async call(name: string, args: unknown, callerSignal?: AbortSignal, requestApproval?: RequestApproval,
     requestSelection?: RequestSourceSelection): Promise<TextResult> {
     const requestId = randomUUID();
     const started = Date.now();
@@ -164,7 +189,7 @@ export class Dispatcher {
         const section = parsed.error.issues.find(issue =>
           (issue.code === 'too_big' && issue.origin === 'number' && issue.maximum === Number.MAX_SAFE_INTEGER) ||
           (issue.code === 'too_small' && issue.origin === 'number' && issue.minimum === Number.MIN_SAFE_INTEGER))?.path[0];
-        if (section === 'where' || section === 'filter' || section === 'key' || section === 'values') {
+        if (section === 'where' || section === 'filter' || section === 'key' || section === 'values' || section === 'params') {
           // Only built-in argument names are safe to echo before authorization.
           throw new SafeError('INVALID_ARGUMENT', { path: `$.${section}.*`, reason: 'UNSAFE_INTEGER' });
         }
@@ -223,6 +248,7 @@ export class Dispatcher {
       const listScope = supportsPagination(name) ? JSON.stringify([name, sourceId, plan.database ?? source.config.database, plan.target, plan.prefix]) : undefined;
       if (listScope && typeof input.cursor === 'string') plan.position = this.cursors.decode(listScope, input.cursor);
       await requireSelection();
+      if (plan.mysqlSql) await this.approveMysqlSql(sourceId, plan.database ?? source.config.database, plan.mysqlSql, controller.signal, requestApproval);
       const lease = await this.registry.acquire(sourceId, controller.signal);
       releaseConnection = lease.release;
       const { connection } = lease;
