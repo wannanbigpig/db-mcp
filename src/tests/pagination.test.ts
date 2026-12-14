@@ -76,6 +76,23 @@ test('response byte truncation resumes at the next unsent list row', async () =>
   } finally { await registry.close(); }
 });
 
+test('combined table metadata shares one response budget across columns and indexes', async () => {
+  const name = 'x'.repeat(530);
+  const registry = fixture([name]);
+  try {
+    const dispatcher = new Dispatcher(registry);
+    const args = { sourceId: 'a', table: 'first', include: ['indexes'] };
+    const first = await dispatcher.call('describe_table', args);
+    const page = JSON.parse(first.content[0].text);
+    assert.deepEqual(page.rows, [{ kind: 'column', name }]);
+    assert.equal(page.reason, 'response_bytes');
+    assert.ok(page.nextCursor);
+    const last = await dispatcher.call('describe_table', { ...args, cursor: page.nextCursor });
+    assert.deepEqual(JSON.parse(last.content[0].text), { rows: [{ kind: 'index', name }], truncated: false });
+    for (const result of [first, last]) assert.ok(Buffer.byteLength(JSON.stringify(result)) <= 1024);
+  } finally { await registry.close(); }
+});
+
 test('single-result tools only mark actual response truncation', async () => {
   const scoped = parseV2Config({
     version: 4, instance: { name: 'read-completion', environment: 'test' },

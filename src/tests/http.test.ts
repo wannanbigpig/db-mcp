@@ -11,6 +11,7 @@ import { createInterface } from 'node:readline';
 import { promisify } from 'node:util';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { StreamableHTTPClientTransport } from '@modelcontextprotocol/sdk/client/streamableHttp.js';
+import { ToolListChangedNotificationSchema } from '@modelcontextprotocol/sdk/types.js';
 import { fixtureSourceSelection, sourceSelectionCapabilities } from './helpers/source-selection.js';
 
 const entry = path.resolve('dist/index.js');
@@ -75,7 +76,7 @@ test('two HTTP sessions share lazy database connections, capacity and hot additi
   const filename = path.join(directory, 'config.json');
   const redis = await startFixture();
   const sources = Array.from({ length: 9 }, (_, index) => source('cache' + index, redis.port));
-  const save = async (current: typeof sources) => {
+  const save = async (current: unknown[]) => {
     await writeFile(filename + '.tmp', JSON.stringify({ ...base, sources: current }));
     await rename(filename + '.tmp', filename);
   };
@@ -112,6 +113,12 @@ test('two HTTP sessions share lazy database connections, capacity and hot additi
       await client.connect(transport);
     }
     const [a, b] = clients;
+    const changes = [0, 0];
+    const notified = clients.map((client, index) => new Promise<void>(resolve => {
+      client.setNotificationHandler(ToolListChangedNotificationSchema, () => { changes[index]++; resolve(); });
+    }));
+    assert.equal(a.getServerCapabilities()?.tools?.listChanged, true);
+    assert.ok(!(await b.listTools()).tools.some(tool => tool.name === 'list_tables'));
     assert.ok(transports[0].sessionId && transports[1].sessionId);
     assert.notEqual(transports[0].sessionId, transports[1].sessionId);
     const call = async (client: Client, name: string, args: Record<string, unknown> = {}) => {
@@ -143,11 +150,41 @@ test('two HTTP sessions share lazy database connections, capacity and hot additi
     assert.equal(names[8].status, 'ready');
     assert.equal((await status(b)).connections.reserved, 8);
 
+    assert.deepEqual(changes, [0, 0]);
+    await save([...sources, { ...source('reports', 1), engine: 'postgres', database: 'reports', username: 'reader' }]);
+    assert.equal((await list(a)).sources[9].status, 'disconnected');
+    await Promise.all(notified);
+    for (const client of clients) assert.ok((await client.listTools()).tools.some(tool => tool.name === 'list_tables'));
+    assert.deepEqual(changes, [1, 1]);
+    assert.equal((await status(b)).connections.reserved, 8);
+
+    const removeNotice = clients.map(client => new Promise<void>(resolve => {
+      client.setNotificationHandler(ToolListChangedNotificationSchema, () => resolve());
+    }));
+    await save(sources.map(s => s.id === 'cache6' ? { ...s, access: { allowedTools: ['redis_get'] } } : s));
+    const before = redis.accepted();
+    assert.equal((await list(b)).selectedSourceId, 'cache8');
+    assert.equal((await list(a)).selectedSourceId, undefined);
+    await Promise.all(removeNotice);
+    for (const client of clients) {
+      assert.ok(!(await client.listTools()).tools.some(tool => tool.name === 'list_tables'));
+      const denied = await client.callTool({ name: 'redis_type', arguments: { sourceId: 'cache6', key: 'fixture' } });
+      assert.equal(JSON.parse((denied.content as [{ text: string }])[0].text).error.code, 'SCOPE_DENIED');
+    }
+    await type(b, 'cache8');
+    assert.equal(redis.accepted(), before);
+    await writeFile(filename, JSON.stringify({ ...base, instance: { ...base.instance, journal: { directory } },
+      sources: [{ ...source('writer', 1), username: 'fixture-writer', writes: { actions: ['insert'] } }] }));
+    assert.equal((await list(a)).configReloadError, 'HTTP_READ_ONLY');
+    assert.equal((await status(b)).tier, 'read_only');
+    assert.ok(!(await b.listTools()).tools.some(tool => tool.name === 'commit_write'));
+    assert.equal((await list(b)).sources[8].status, 'ready');
+
     const unknownSession = await rawStatus(port, { ...header, 'Mcp-Session-Id': 'unknown' });
     assert.equal(unknownSession, 404);
     await transports[0].terminateSession();
     await a.close();
-    assert.equal((await status(b)).connections.reserved, 8);
+    assert.equal((await status(b)).connections.reserved, 7);
     assert.equal((await type(b, 'cache8')).rows[0].type, 'string');
   } finally {
     await Promise.allSettled(clients.map(client => client.close()));

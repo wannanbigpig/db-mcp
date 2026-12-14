@@ -208,7 +208,7 @@ test('Redis WRONGTYPE keeps the source ready, while a terminal socket error mark
     assert.deepEqual(JSON.parse(status.content[0].text).sources, [
       { id: 'cache', engine: 'redis', purpose: '', status: 'unavailable', errorCode: 'SOURCE_UNAVAILABLE',
         readScope: 'database', maxRows: 200, databaseScope: 'visible', defaultDatabase: 0,
-        enabledTools: ['list_databases', 'redis_get', 'redis_get_range', 'redis_type', 'redis_memory_usage'] },
+        enabledTools: ['list_databases', 'ping', 'redis_get', 'redis_get_range', 'redis_type', 'redis_memory_usage'] },
     ]);
     const disconnected = await dispatcher.call('redis_type', args);
     assert.equal(JSON.parse(disconnected.content[0].text).error.code, 'SOURCE_UNAVAILABLE');

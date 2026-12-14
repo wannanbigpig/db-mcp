@@ -10,6 +10,7 @@
     "budgets": { // 可省略。下面是实例级默认值。
       // "maxSources": 4, // 旧配置兼容项。当前连接数量由 maxConnections 管理。
       "maxConnections": 8, // 任一进程内同时预留的数据库连接数，范围 1–32。
+      "idleTimeoutMs": 600000, // 空闲 10 分钟后释放数据库连接和 SSH 隧道。0 关闭定时释放。
       "maxConcurrent": 4, // 并发执行数，范围 1–32。
       "maxQueued": 40, // 等候执行数，范围 1–200。
       "maxRequestBytes": 65536 // 一次请求的 UTF-8 字节数，范围 1024–1048576。
@@ -56,6 +57,7 @@
         "columns": { "reports": ["id", "title", "version"] }, // 可选。已允许表没有对应条目时，读取允许全部列。
         "rawSql": false, // 默认关闭。只读源可按 CONFIGURATION.md 启用 mysql_select_raw_sql，每次执行都需表单确认。
         "allowedTools": [ // 可选。只保留所需工具。list_databases 要求 databaseScope 为 visible。
+          "ping", // 实际检查连接，不需要业务表的读取权限。
           "list_databases",
           "mysql_list_tables",
           "mysql_select",
@@ -100,6 +102,7 @@
         "maxConcurrent": 2, // 单源并发数，范围 1–16，且不能超过对应的实例预算。
         "maxQueued": 20, // 单源队列容量，范围 1–100，且不能超过对应的实例预算。
         "maxConnections": 2, // 单源连接额度，范围 1–8。Redis 和 MongoDB 的实际预留见预算说明。
+        // "idleTimeoutMs": 120000, // 仅此源空闲 2 分钟后释放。省略则继承实例值。
         "connectTimeoutMs": 10000, // 建立连接的超时，范围 1–30000 毫秒。
         "queueTimeoutMs": 2000, // 排队超时，范围 1–10000 毫秒。
         "queryTimeoutMs": 5000, // 查询超时，范围 1–30000 毫秒。
@@ -110,6 +113,7 @@
         "keyPrefixes": ["dev:"], // 字面量前缀，allowlist 必填，最多 16 项。
         "allowKeyspaceScan": true, // 默认 false。使用 redis_keys 才需要开启。
         "allowedTools": [
+          "ping",
           "list_databases",
           "redis_get",
           "redis_get_range",
@@ -154,6 +158,7 @@
         "collections": ["reports"], // MongoDB 集合名单。allowlist 要有集合。
         "fields": { "reports": ["_id", "title", "version", "profile.name"] }, // 每个集合都需有字段名单。
         "allowedTools": [
+          "ping",
           "list_databases",
           "mongodb_list_collections",
           "mongodb_find",

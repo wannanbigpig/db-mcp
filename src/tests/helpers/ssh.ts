@@ -67,6 +67,7 @@ export async function sshFixture(upstream: { host?: string; port: number }, opti
   const config: PinnedSshConfig = { host: '127.0.0.1', port: address.port, username: 'tunnel', hostKeySha256: fingerprint,
     auth: { method: 'password', passwordRef: 'env:DB_MCP_SSH_FIXTURE' } };
   return { config, hostPublicKey: hostKey.public, targets, authAttempts: () => authAttempts,
+    activeConnections: () => connections.size,
     setBackendOnline(online: boolean) {
       backendOnline = online;
       if (!online) for (const socket of sockets) socket.destroy();

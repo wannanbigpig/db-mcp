@@ -1,6 +1,261 @@
-# v2 本地验证记录
+# db-mcp 本地验证记录
 
-以下按日期记录本地回归、隔离三库及打包验收。每次验证的范围以对应记录为准。
+以下按日期记录本地回归、隔离数据库及打包验收。每次验证的范围以对应记录为准。
+
+## 2026-12-14 首次连接排队、超时和关停期间的写入
+
+在 macOS ARM64、Node.js 25.9.0 上，九库集成测试第二轮完整通过 98 项，零跳过。常规回归复跑通过 317 项，默认跳过 13 项。旧版测试通过 30 项。Node.js 22.24.0 和 24.24.0 各通过 81 项专项测试。下述写入排队测试在三个版本均单独通过。重建后比对了测试目录外所有 JavaScript 文件的 SHA-256，和真库验证时一致。各组有重叠。
+
+MySQL、MariaDB、PostgreSQL、Oracle、ClickHouse、SQLite、Redis、MongoDB 和 Elasticsearch 均执行了[并发探测和热更新回归](../src/tests/helpers/idle-ping.ts)。验证首次并发连接、排队期间缩短空闲期限、回收后重新排队、关闭自动释放并取消首个请求。其余三个调用各自保留排队位置，成功后执行中和排队中的计数均为零。
+
+写入验证覆盖 MySQL、MariaDB、SQLite、Redis、MongoDB 和 Elasticsearch 各自支持的操作。PostgreSQL、Oracle 和 ClickHouse 沿用只读模式。MySQL、Redis 和 MongoDB 的直连及 SSH 用例还验证了服务端已执行但回执丢失时不会自动重放。
+
+| 检查项 | 验证方式和结果 |
+| --- | --- |
+| 首次探测与同源读写 | [执行队列测试](../src/tests/cold-queue.test.ts)覆盖队满、跟随者等待、不同源之间的额度分配。SQLite 真实 stdio 下，首次连接和复用连接队满都返回 `queue_full`。两个请求错开进入队列，先到的 `ping` 超时，后到的写预览成功，行版本未变。 |
+| 查询和建连时限 | SQLite 在执行排队后人为延迟配置复查，首次和再次探测均返回 `query_timeout`。Redis 实验中，配置复查用时 26–28 毫秒，超过 18 毫秒的连接时限，实际建连仍成功。查询时限改为 10 毫秒后，复查超时，驱动没有启动。 |
+| SQLite 文件替换 | [真库测试](../src/tests/sqlite-integration.test.ts)覆盖连接复用、空闲释放、容量驱逐、分页和原生 SQL 审批。文件身份变化返回 `SCHEMA_CHANGED` 和 `sqlite_file_changed`，恢复原文件后可重试，旧预览不能写入替换文件。 |
+| 停机时日志仍在写入 | [关停回归](../src/tests/operations-reload.test.ts)和真实 stdio 退出实验验证了发放前清理。人为延迟落盘 500 毫秒，关闭输入后正常退出。重启时日志容量仅为 1，也能立即预览。等待用户选源不会占用日志。 |
+| 取消最后一个连接等待者 | [连接替换测试](../src/tests/source-replacement.test.ts)在取消的同一轮立即释放额度。另在真实 Redis 上将连接上限设为 1，交替修改空闲期限，连续 20 轮取消唯一等待者。服务端原连接 ID 不变，新增连接为零。保留另一名等待者时，只增加一条连接。 |
+| 配置和连接兼容 | 读取 Git HEAD 的四份 v4 示例，均继承 600000 毫秒空闲期限，显式工具白名单没有自动增加 `ping`。覆盖直连、禁用 TLS、单向和双向 TLS、SSH 及 stdio。另用 Redis 验证本机 OpenSSH 空闲断开及重新认证、HTTP 双会话共享和期限热更新。 |
+
+额外的 SQLite 真库实验使用独立临时文件。测试端控制审批、执行名额和回执时序。
+
+- 5 轮并发提交共 45 次调用。15 个操作各审批一次，10 次成功，5 次版本冲突。30 次重复请求没有重复写入，两行版本各增加 5，连接预留和执行队列均归零。
+- 占用唯一执行名额，同一操作并发提交三次，排队时将空闲期限从关闭改为 10 毫秒。分别让 300 毫秒的排队时限、1500 毫秒的查询时限先到期，均只审批一次，三次返回均为 `not_started` 和 `REQUEST_CANCELLED`。释放名额后再提交原操作，行和版本均未变。重新预览提交仅写入一次。
+- 写入落盘后暂停回执 1200 毫秒，热改空闲期限、撤权、删除再添加同名源。待确认期间保持 `unknown_outcome`，迟到回执到达后重复提交未重放。另验证了过期预览释放容量、审批期间过期不发送写入、持锁期间热改空闲期限不打断读写。
+
+首次常规回归中，已有的 30 毫秒队列取消测试在取得预览前超时。跟踪时预览日志落盘用时 50 毫秒。另一次测试虽通过，`pending` 落盘却用了 122 毫秒，提交在排队前就已超时。[修订后的测试](../src/tests/writes.test.ts)保留 30 毫秒限制，确认入队后才推进模拟时钟。即使每次落盘额外延迟 120 毫秒，第 29 毫秒仍有一个请求排队，第 30 毫秒后两个队列均清空，释放名额后写入次数为零。上文两组 SQLite 提交超时仍使用真实时钟。
+
+首次九库回归中，SQLite 解锁后的 `SELECT 1` 超过 500 毫秒，按原时限单独复跑 11 项全部通过。另跟踪 5 次持锁超时，子进程均退出，解锁后查询用时 67–156 毫秒，剩余子进程和排队计数均为零。
+
+```bash
+node --test --test-concurrency=2 dist/tests/{cold-queue,idle,config-reload,config-diagnostics,adapter-outage,ping-admission,operations-reload,source-replacement,sqlite-integration}.test.js
+```
+
+## 2026-12-14 空闲、并发、写入和热更新交叉回归
+
+macOS ARM64，Node.js 25.9.0。常规回归通过 305 项，默认跳过 13 项。启用 Docker 容器和 Oracle 制证配置后，同一份构建的九库集成测试通过 98 项，零跳过。旧版测试通过 30 项。Node.js 22.24.0 和 24.24.0 各通过 69 项专项测试，包含本地 SQLite。各组有重叠。
+
+MySQL、MariaDB、PostgreSQL、Oracle、ClickHouse、SQLite、Redis、MongoDB、Elasticsearch 都执行了 [同一组并发与热更新测试](../src/tests/helpers/idle-ping.ts)。实例和源并发上限都设为 1，首次并发调用三次 `ping`。再让三个请求排队，把空闲期限从关闭改成 10 毫秒，等待 50 毫秒后确认原连接仍在。请求完成并释放连接额度后，关闭定时释放，验证列源不会连接，再次并发探测成功。
+
+| 核对项 | 验证结果 |
+| --- | --- |
+| 冷连接和重连的执行额度 | Redis 双向 TLS 双源排队期间，服务端接收连接总数不变。放行后增加两条连接，空闲回收后重复验证。单测覆盖队满、等待超时、取消、撤权和慢清理。 |
+| 首次失败诊断 | 在隔离 PostgreSQL 内取消临时角色的登录权限，已使用过的源首次及再次探测均返回 `DATABASE_AUTH_FAILED`。证书错误映射另用驱动替身验证。 |
+| SQLite 文件更换 | 容量驱逐和空闲释放后，旧游标与审批中的 SQL 均不能切换到同路径新文件。恢复原文件可继续使用，明确替换源后旧游标失效。 |
+| 列源分页 | 仅修改实例或单源空闲期限，`list_sources` 和表分页可继续。源重新排序或移除不支持的源后，旧列表游标失效。 |
+| 旧配置和连接方式 | 从 Git HEAD 读取四份 v4 示例，均继承 600000 毫秒，明确的工具白名单不会自动放行 `ping`。覆盖直连、关闭 TLS、TLS、双向 TLS、SSH、stdio，以及真实 Redis 上的本机 OpenSSH 和双会话 HTTP 实验。 |
+
+以下为额外的真实 SQLite 实验。为固定事件顺序，测试端人为延迟了关闭、配置复查或驱动回执。
+
+- 连接等待预算设为 800 毫秒，旧连接延迟关闭 430 毫秒，另一个源先取得额度。原请求总计约 801 毫秒后返回 `BUDGET_EXCEEDED`，未重复获得排队时间。
+- 预览期限 1000 毫秒，日志写入后的复查延迟 1100 毫秒。未发放的过期记录被清理，容量仅为 1 时可立即重新预览。审批在到期前约 200 毫秒通过，热改空闲期限为 15 毫秒并延迟复查 360 毫秒，提交返回 `not_started` 和 `PREVIEW_EXPIRED`，数据及版本不变。
+- 持锁 400 毫秒期间把空闲期限从关闭改成 40 毫秒，查询和写入均在解锁后完成。重复提交只增加一次版本号。
+- 写入落盘后暂停回执 1200 毫秒，把空闲期限改成 10 毫秒，预览到期后连接仍保留。删除数据源取消排队中的 `ping`，同一 ID 重新添加后保留 `unknown_outcome` 并阻止新写入。迟到的成功回执更新状态，重复提交未再次执行。
+
+专项复跑命令如下，完整真库测试沿用下文的镜像与 Oracle 制证配置。
+
+```bash
+npm run test:current
+node --test --test-concurrency=2 dist/tests/{idle,config-reload,config-diagnostics,adapter-outage,ping-admission,operations-reload,source-replacement,sqlite-integration}.test.js
+DB_MCP_DOCKER_TESTS=1 node --test --test-concurrency=1 dist/tests/*integration.test.js
+```
+
+## 2026-12-14 空闲释放和九库 ping
+
+在 macOS ARM64、Node.js 25.9.0 上，常规回归通过 293 项，默认跳过 13 项需要容器的用例。九库集成测试启用 Docker 和 Oracle 制证配置，通过 89 项，零跳过。所有数据库和 SSH 环境均为隔离测试实例。
+
+Node.js 22.24.0 和 24.24.0 分别通过 35 项空闲计时、配置校验、热更新及驱动异常测试，均额外通过下述 SQLite 持锁实验。完整 JSONC 示例通过配置解析，三个示例源共用一个 `ping` 工具。
+
+| 场景 | 实测结果 |
+| --- | --- |
+| 九库连通性 | MySQL、MariaDB、PostgreSQL、Oracle、ClickHouse、SQLite、Redis、MongoDB、Elasticsearch 均从 MCP 工具入口验证首次和再次 `ping`。对已连接的 Redis 临时撤销 `PING` 权限，探测返回 `DATABASE_AUTH_FAILED`，恢复授权后同一连接再次成功。移走 SQLite 文件后探测失败且未创建空库，恢复文件后成功。 |
+| Redis 7.4.7、双向 TLS 和 SSH | 仅放行 `ping` 时，未授权读取不会触发 SSH。空闲 250 毫秒后，服务端 SSH 会话数和预留额度均归零，下一次探测重新认证。另用本机 OpenSSH 和 Redis 验证同样的关闭及重连流程。 |
+| 写入保护与热更新 | 有效 Redis 写入预览和等待审批都超过新配置的 100 毫秒空闲期限。提交成功，未重复执行。停止请求后用 Redis `CLIENT LIST` 确认写源连接释放，覆盖值为 `0` 的读源连接 ID 保持不变，移除覆盖值后按原空闲时长释放。 |
+| SQLite 文件锁，额外实测 | 分别持有 `BEGIN EXCLUSIVE` 和 `BEGIN IMMEDIATE`，在查询和提交等待期间把超时从 `0` 改为 40 毫秒。等待 400 毫秒后解锁，查询返回正确记录，更新只增加一个版本，操作完成后预留额度归零。 |
+| 共享 HTTP，额外实测 | 两个会话共用一条 Redis 连接。另一个会话的 `ping` 延长空闲期限，持续列出数据源不会保活。热更新禁用和重新启用计时均按预期生效。 |
+
+默认 600000 毫秒的边界使用可控时钟验证。真库用短超时观察实际断连和重连。适配器测试还模拟了 Redis 对 `PING` 返回 `OK` 的异常情况，修复后首次和后续探测均要求 `PONG`。本机 OpenSSH 的既有测试曾触发一次 3 秒连接超时，未调整限制，单独连续复跑 3 次及常规全量复跑均通过。
+
+复跑计时与权限专项可使用以下命令。九库集成需要下文的 Oracle 制证、Docker 和 ClickHouse 镜像设置。
+
+```bash
+npm run build
+node --test --test-concurrency=2 dist/tests/{idle,config-reload,config-diagnostics,adapter-outage}.test.js
+DB_MCP_DOCKER_TESTS=1 node --test --test-concurrency=1 dist/tests/{classic-tls-integration,reload-integration}.test.js
+```
+
+## 2026-12-14 数据源热更新、撤权与未完成的写入
+
+在 macOS ARM64、Node.js 25.9.0 上，`npm run test:current` 通过 284 项，默认跳过 13 项容器用例。开启 Docker 和 Oracle 制证配置后，九库集成套件通过 87 项，零失败、零跳过。热更新专项使用隔离 MySQL、Redis 和 SQLite，其余数据库通过各自的集成回归。`npm run schema:check` 和打包后的隔离安装、读写及 SSH 配置检查均通过。
+
+| 验证场景 | 实测结果 |
+| --- | --- |
+| MySQL 8.4.8 关闭 TLS，真实 stdio 会话 | 用服务端 `Connections` 计数核实启动、列源、重写相同配置和刷新密码时未额外建连。原路径改密后 `mysql_select` 查询成功。白名单切换为仅允许 `select_rows` 和指定列后，旧工具及未获准列均被拒绝。配置文件损坏时报告 `INVALID_CONFIG`，继续执行刚收紧的权限。 |
+| Redis 7.4.7 强制双向 TLS，真实 stdio 会话 | 新增写源、刷新工具和列出数据源均未增加数据库连接。原路径轮换密码、CA、客户端证书和私钥后，变更源按需重连。证书与私钥暂时不匹配时返回 `DATABASE_TLS_INVALID`，补齐后恢复。用 `CLIENT LIST` 核对未变源的连接 ID 全程不变。 |
+| Redis 写入、工具和键前缀授权 | 收紧权限、移除写源或在审批期间撤权，原预览均未落库。重新授权后原预览仍失效。新增无关数据源不影响已有预览，重复提交成功操作未重复写入。 |
+| SQLite 临时文件，补充实测 | 同一 stdio 会话从空配置新增源，按同一 ID 切换两个文件再切回。撤销列权限后被禁列无法查询，其余列可读，最后可移除全部源。另用 `BEGIN IMMEDIATE` 阻塞写入并在发送前撤权，原行未改变。 |
+| 受控并发与 HTTP 会话 | 用延迟返回的适配器验证撤权后的读取结果不会交付，已发送且结果未明的操作阻止同 ID 后续写入，迟到的确认可更新状态。两个 HTTP 会话共享更新结果，变更源的旧授权失效。 |
+
+早期并行测试中，本机 SSH 和写入预览分别出现过一次 3 秒和 30 毫秒超时。保留原超时和断言，单独复跑及完整回归均通过。
+
+复跑热更新专项需要项目依赖、Docker 和 OpenSSL。MySQL 关闭 TLS 时的配置切换、SQLite 文件切换和锁等待为额外的本地验证。
+
+```bash
+npm run build
+node --test --test-concurrency=2 dist/tests/{config-reload,operations-reload,source-replacement,http,on-demand}.test.js
+DB_MCP_DOCKER_TESTS=1 node --test dist/tests/reload-integration.test.js
+```
+
+## 2026-12-14 七种网络数据库的 TLS 与客户端证书复核
+
+本次使用隔离的 MySQL 8.4.8、MariaDB 11.4.14、PostgreSQL 17.9、ClickHouse 25.8、Redis 7.4.7、MongoDB 7.0.31 和 Elasticsearch 8.17.4。七种驱动分别传入服务端信任库和客户端证书链，未复现下文 Oracle 共用钱包的问题。SQLite 只读写本地文件。
+
+| 验证项 | 实测结果 |
+| --- | --- |
+| 离线材料检查 | 修复前，七库均能加载无效 CA、末尾截断的 CA 包、混入私钥的 CA 文件、附带无关证书的客户端链。修复后均返回 `DATABASE_TLS_INVALID`。合法单向 TLS、共用 CA 和独立 CA 的双向 TLS 配置仍通过。离线加载成功只说明本地材料能被读取，不能据此判断数据库已接受证书。 |
+| 客户端证书链 | 直连与 SSH 均验证共用 CA 及独立签发的客户端链。服务端仅预置信任根，独立签发时中间证书由客户端发送。PostgreSQL 的 [pg_stat_ssl](https://www.postgresql.org/docs/17/monitoring-stats.html#MONITORING-PG-STAT-SSL-VIEW) 显示单向连接的 `client_dn` 和 `issuer_dn` 均为空，双向连接为 `/CN=reader`，签发者分别为 `/CN=fixture-ca` 和 `/CN=client-intermediate`。 |
+| 互信与拒绝 | 七库均拒绝错误的服务端 CA、SSH 转发时不匹配的数据库主机名，以及强制双向认证时缺失的客户端证书。保持账号、客户端私钥和服务端 CA 不变，换用另一套 CA 正常签发的客户端证书。该组合可离线加载，七库均在连接时拒绝，随后使用受信凭据可以正常查询。 |
+| 错误分类 | Elasticsearch 向 Node.js 25.9.0 返回 `ERR_SSL_SSL/TLS_ALERT_CERTIFICATE_UNKNOWN`，修复后返回 `DATABASE_TLS_INVALID`。MongoDB 此时可能只报告断连，MCP 保留 `SOURCE_UNAVAILABLE`，用例必须从隔离实例的 `mongod` 日志确认对应的证书拒绝原因。 |
+
+离线检查按 [Node.js TLS 选项](https://nodejs.org/api/tls.html#tlscreatesecurecontextoptions) 区分 `ca` 和 `cert`。对客户端链中实际提供的相邻证书，同时检查[签发关系](https://nodejs.org/api/crypto.html#x509checkissuedothercert)和[证书签名](https://nodejs.org/api/crypto.html#x509verifypublickey)。仅凭服务端 CA 与客户端签发者同名，不能要求这七种驱动的客户端证书也由该 CA 签发。
+
+在 macOS ARM64 上，Node.js 22.16.0、24.21.0、25.9.0 均通过 5 项证书单测和覆盖七库的双向 TLS 真库用例。22 和 24 各通过 9 项真库测试，零跳过。25 的普通回归通过 266 项，默认跳过 12 项容器测试。随后同一构建开启容器及 Oracle 制证配置，九库联合验收通过 86 项，失败、取消和跳过均为 0，耗时 185.7 秒。
+
+复跑本次证书用例需要 Docker、OpenSSL 和项目依赖。ClickHouse 镜像可按下方九库命令指定。
+
+```bash
+npm run build
+node --test dist/tests/database-tls.test.js
+DB_MCP_DOCKER_TESTS=1 node --test --test-concurrency=1 \
+  dist/tests/classic-tls-integration.test.js \
+  dist/tests/relational-tls-integration.test.js \
+  dist/tests/elasticsearch-integration.test.js
+```
+
+## 2026-12-14 Oracle 客户端证书复核
+
+上次的失败记录显示，`outsider` 的 `select_rows` 返回了 `PROTOCOL=tcps`。数据库执行了查询，但 [NETWORK_PROTOCOL](https://docs.oracle.com/en/database/oracle/oracle-database/26/sqlrf/SYS_CONTEXT.html) 不能标识对端证书。上次临时证书和服务端握手记录没有保留，不能据此认定 Oracle 按名称或序列号缓存、复用了证书。
+
+本次确认了两处项目问题。
+
+1. 原测试生成的两份客户端证书具有相同的签发者名称、主体名称和序列号。用原生成逻辑离线复核，叶证书指纹和签发公钥确实不同。第二份证书与自己的私钥匹配，但第一份 CA 的公钥无法验证其签名。旧代码仍能加载两份配置。修复后，客户端证书链末端遇到同名 CA 时必须通过签发关系和签名校验。错误组合在 `--check` 和连接准备阶段就返回 `DATABASE_TLS_INVALID`，不会发送到数据库。同名 CA 轮换包中有有效签发者时通过。
+2. [Oracle Thin 26.1.0](https://github.com/oracle/node-oracledb/blob/v26.1.0/lib/thin/sqlnet/ntTcp.js) 将同一份钱包交给 Node.js 作为证书链、私钥和信任库。旧代码把服务端 CA 作为普通 PEM 追加，[Node.js 加载附加证书](https://github.com/nodejs/node/blob/v25.9.0/src/crypto/crypto_context.cc#L210-L240)时会将无关 CA 也放入待发送的证书链。用临时证书和本机 OpenSSL 对照，在分开签发的场景下，旧格式发出两张证书，新格式发出一张。新格式对管理员配置的 CA 使用等价于 [OpenSSL `-trustout`](https://docs.openssl.org/3.3/man1/openssl-x509/) 的 PEM 标记，签名内容不变。未修改磁盘证书，也未新增信任根。
+
+隔离的 Oracle Free 23.26.3.0 Lite 实例使用同一监听器和同一组合法凭据。确认服务端钱包信任两个签发机构后，分开传入 TLS 选项的握手成功，旧钱包报 `NJS-506`，仅调整 CA 在钱包中的标记后真实查询返回 `tcps`。这组对照定位了分开签发时的握手问题。历史同名错签配置的回归保护在本地执行，避免把本地拦截误记成服务端拒绝。
+
+真库套件先用 `--check` 确认全部联网样例能在本地加载，再通过 MCP 验证 TCP、单向 TCPS、共用 CA 和分开签发的双向 TCPS。缺少客户端证书、服务端 CA 错误、独立非受信 CA 签发的客户端证书均在连接阶段失败，随后正确凭据仍能查询。复跑可按下方 Oracle 环境变量设置执行 `npm run test:oracle`，构建后运行 `node --test dist/tests/database-tls.test.js` 复核离线用例。
+
+在 macOS ARM64 上，Node.js 22.16.0 和 24.21.0 分别通过 5 项证书与 Oracle 真库测试，均零跳过。Node.js 25.9.0 通过 2 项 Oracle 真库测试，另以临时中间证书验证链末端的同名 CA 检查。普通套件通过 264 项，按默认设置跳过 12 项容器测试。首轮本机 OpenSSH 用例触发过一次 3 秒建连超时，原因未确认。保留原超时和断言，单独连续通过 3 次，随后原并发度的完整普通套件通过。Schema 检查通过。本轮只重跑 Oracle 网络真库，未重跑其他网络数据库。
+
+## 2026-12-13 数据库 TLS 与双向认证
+
+本机 macOS ARM64，Node.js 25.9.0、OpenSSL 3.3.0。九库联合验收通过 86 项，失败、取消和跳过均为 0，耗时 247.8 秒。测试生成独立 CA、服务端证书和客户端证书，只使用临时目录、回环端口、隔离容器和临时 SQLite 文件。八种网络数据库均保留账号凭据，服务端要求验证客户端证书。
+
+| 数据库 | 真实验证 |
+| --- | --- |
+| PostgreSQL 17.9 | 同一实例分账号验证单向 TLS 和强制 mTLS。`pg_stat_ssl` 两次均报告 `ssl=true`，`client_dn` 分别为 `NULL` 和 `/CN=reader`。密码正确但缺少证书时拒绝认证。直连使用文件私钥，SSH 通道使用环境变量提供加密私钥和口令。错误 CA 和主机名均拒绝。 |
+| Oracle Free 23.26.3.0 Lite，node-oracledb 26.1.0 Thin | 两个独立监听器分别要求单向和双向 TCPS。MCP 查询 `SYS_CONTEXT('USERENV','NETWORK_PROTOCOL')` 对应视图列，明文对照为 `tcp`，两个加密连接均为 `tcps`。强制双向时缺少客户端证书、错误服务端 CA、独立非受信 CA 签发的客户端证书均返回 `DATABASE_TLS_INVALID`。 |
+| ClickHouse 25.8 | HTTPS 和强制 mTLS、SSH 转发、加密私钥和口令。错误 CA、主机名和缺少客户端证书均拒绝。 |
+| MySQL 8.4.8、MariaDB 11.4.14、Redis 7.4.7、MongoDB 7.0.31 | 直连读取、缺少证书被拒、经 SSH 审批提交写入、双路径回读。MongoDB 缺证时上报 `SOURCE_UNAVAILABLE`，同时检查了服务端拒绝缺证的日志。 |
+| Elasticsearch 8.17.4 | 分别执行单向 HTTPS 和强制 mTLS 的读写、SSH、字段和索引范围、条件写入与回复丢失用例。缺证与不可信服务端证书均被拒绝。 |
+| SQLite | 继续使用本地文件。元数据、读写、锁等待及恢复通过，不接收 TLS 配置。 |
+
+Oracle 早期负例中，两套测试凭据的签发者名称、客户端名称和序列号相同，服务端曾接受第二套，具体原因未确认。最终负例使用不同的签发者名称、客户端名称和序列号。该结果仅覆盖独立签发者场景。
+
+现役测试按原并发度运行，通过 263 项，默认跳过 12 项容器测试。对应真库测试在上述联合验收中运行。旧版回归 30 项通过。普通套件和真库套件均包含 SQLite，数量有重叠。
+
+联合验收后补强了 Oracle 自签名客户端证书识别，增加一例不具备证书签发用法的自签名叶证书。重新构建并执行完整现役套件后，Oracle 真库单独复验 2 项通过，零跳过。配置 Schema、安装包文件和模块检查、隔离安装通过。逐字段核对中英文 README 示例，替换为临时证书路径后，使用实际中间证书链、加密私钥和口令，从隔离安装的包对八种网络数据库执行 `--check` 均通过。该检查只验证本机配置和凭据。
+
+与容器测试并行的前两轮普通回归中，离线凭据检查曾触发 10 秒超时，写入队列取消用例也曾在 30 毫秒预算的准备阶段未取得 `operationId`。两项分别按原预算和断言单独连续通过 3 次，随后完整回归通过。未确认首次失败的具体原因。Elasticsearch 的一次定向调试直接从 TypeScript 启动，未能拉起用例需要的相邻 `index.js`，联合验收使用构建后的入口通过。
+
+### 复跑
+
+本次使用本机已有的 ARM64 Oracle 镜像。测试通过 Java 19.0.2 和 [Oracle PKI 23.26.3.0.0](https://repo.maven.apache.org/maven2/com/oracle/database/security/oraclepki/23.26.3.0.0/) 创建监听器测试钱包。该 JAR 的 SHA-256 为 `3e180d09700e56f167052c160b3a16ce5a953455187cc60986a853109fff2356`。也可将 `DB_MCP_ORAPKI` 指向本机 `orapki` 可执行文件，该路径本次未实测。二者都未设置时 Oracle 用例跳过 TCPS 子测试。仅客户端连接无需这些制证工具。
+
+```bash
+npm run build
+export DB_MCP_ORACLE_TEST_IMAGE=container-registry.oracle.com/database/free:23.26.3.0-lite-arm64
+export DB_MCP_ORACLE_PKI_JAR=/absolute/path/oraclepki-23.26.3.0.0.jar
+DB_MCP_DOCKER_TESTS=1 \
+DB_MCP_CLICKHOUSE_TEST_IMAGE=mirror.gcr.io/clickhouse/clickhouse-server:25.8-alpine \
+node --test --test-concurrency=1 dist/tests/*integration.test.js
+```
+
+分别运行时，非 Oracle 部分使用 `npm run test:integration`，Oracle 单独使用 `npm run test:oracle`，保留上面的镜像和制证环境变量。需要查看普通测试的跳过数量时，先在新终端移除测试环境变量。
+
+## 2026-12-12 SQLite、MariaDB 和 Elasticsearch 九库联合验收
+
+macOS ARM64，Node.js 25.9.0。现役套件通过 259 项，默认跳过的 7 个容器测试文件在下方联合验收中执行。旧版回归通过 30 项。九种真实数据库联合验收通过 76 项，失败、跳过和取消均为 0，耗时 212.4 秒。SQLite 文件用例同时包含在现役和联合套件中，两个总数有重叠。
+
+| 新接入的数据库 | 实测内容 |
+| --- | --- |
+| SQLite 3.51.3 | 临时文件与真实 stdio，缺失文件、符号链接、组合元数据、BLOB、内嵌 NUL 的文本、大整数、超大行、原生 SQL 确认、单行增删改、版本冲突、锁超时与取消、文件和结构变化 |
+| MariaDB 11.4.14 | TLS 直连及 SSH、表列注释、索引和外键、逐次确认原生 SQL、账号权限、写入审批、增删改、版本冲突、结构变化、锁等待后恢复。共用的 metadata guard 也在 MySQL 8.4.8 上验证 |
+| Elasticsearch 8.17.4 | HTTPS、SSH、stdio、索引和字段范围、映射、全文和区间搜索、计数、聚合、按 ID 读取、单文档增删改、版本条件、模拟服务器已写入但回复丢失时阻止重放 |
+
+Node.js 22.16.0 另跑 SQLite 3.49.1 真库、Elasticsearch 策略和跨驱动契约，共通过 14 项。真实 stdio 会话加载九种数据源、发现工具、列出或选择数据源和读取状态时，数据库与 SSH 计数端口均为零连接。中英文 README 的三库配置示例一致，通过配置解析和离线适配器检查。构建、配置 Schema、隔离安装和安装包内 SQLite 子进程查询通过。
+
+首次现役测试中，本机 OpenSSH 用例有一次触发 3 秒建连超时，返回 `SSH_UNAVAILABLE`。保持原超时和断言，单独连续通过 3 次，随后以原并发度复跑现役套件通过。首次超时的具体原因未确认。
+
+以下命令使用本次验收的镜像和临时 SQLite 文件。Oracle 镜像对应 ARM64 环境。测试仅使用本次建立的隔离实例，完成后已核对测试容器清理结果。
+
+```bash
+npm run build
+DB_MCP_DOCKER_TESTS=1 \
+DB_MCP_CLICKHOUSE_TEST_IMAGE=mirror.gcr.io/clickhouse/clickhouse-server:25.8-alpine \
+DB_MCP_ORACLE_TEST_IMAGE=container-registry.oracle.com/database/free:23.26.3.0-lite-arm64 \
+node --test --test-concurrency=1 dist/tests/*integration.test.js
+```
+
+## 2026-12-12 查询精度与元数据复验
+
+Node.js 25.9.0 下，现役测试通过 244 项。默认跳过的 5 个容器测试文件单独串行执行，MySQL、PostgreSQL、Oracle、ClickHouse、MongoDB 和 Redis 隔离实例共通过 62 项，无跳过。旧版测试通过 30 项。配置 Schema 和打包后的隔离安装检查通过。
+
+| 范围 | 本轮核对内容 |
+| --- | --- |
+| MySQL | 混合表级与列级授权下的外键、视图占位注释、共用表名过滤和旧工具返回值 |
+| PostgreSQL | 引用分区表的外键去重、来源分区的外键、带引号的业务 schema、继承父表的原生查询提示与结构化查询结果 |
+| Oracle | 时间值回填过滤、JSON 大整数和小数、JSON 与 SQL 空值、单项字节上限、列类型参数和表名分页 |
+| ClickHouse | Decimal 等值过滤、非有限浮点数与 NULL 的区分、同名字符串原值和表名分页 |
+| MongoDB 和 Redis | MongoDB 部分索引和稀疏索引标记、字段白名单、Redis 按需连接和受控写入 |
+
+首轮现役测试与数据库容器同时运行时，`cancelled application queue never submits a delayed write` 有一次在预览阶段未取得 `operationId`，尚未进入提交阶段。容器套件结束后，该用例单独连续通过 5 次，随后整套现役测试通过。保留原有 30 毫秒预算和断言。现有日志未能确认首次失败的原因。
+
+## 2026-12-12 多库回归与按需连接
+
+Node.js 25.9.0 下，现役测试通过 242 项，默认跳过的 5 个容器测试文件单独执行。六库联合测试 59 项全部通过，旧版测试 30 项全部通过。加入可写源启动和首次预览的连接断言后，连续两轮写入测试均通过 20 项，整轮分别耗时 23.2 秒和 16.3 秒。配置 Schema 和隔离安装检查通过。
+
+在真实 stdio MCP 进程中，将六种数据库和 SSH 的地址指向本机计数端口。初始化、刷新工具、热添加只读源、列出和选择数据源、读取运行状态的连接数均为零。另用隔离 Redis 的 `INFO stats` 核对累计连接数，首次 `redis_get` 才增加连接，MySQL 和 MongoDB 仍为 `disconnected`。两个 HTTP 会话均在新工具可用时收到一次目录变更通知。
+
+真库回归覆盖 PostgreSQL 的 DOMAIN 非空约束、索引键与 INCLUDE 附带列、部分索引和列白名单。Oracle 和 ClickHouse 的原生查询使用带 `PG_` 或 `pg_` 前缀的业务 schema。Oracle 同时核对了微秒、纳秒、时区及特殊浮点数。MongoDB 按 BSON 中的顺序返回包含数字字段名的复合索引。
+
+复查写入套件超时时，先比对测试起止时间和系统休眠记录。macOS 可用 `pmset -g log` 核实合盖、休眠和唤醒时间。在机器保持唤醒时，使用构建后的 `DB_MCP_DOCKER_TESTS=1 node --test dist/tests/write-integration.test.js` 复测，保留默认的 360 秒整组时限。
+
+## 2026-12-11 共用关系型只读工具
+
+| 数据库 | 隔离实例验收 |
+| --- | --- |
+| MySQL 8.4.8 | 共用工具、中文注释、复合索引和外键、旧工具的返回字段、按工具名精确授权、原生 SQL 逐次确认 |
+| PostgreSQL 17.9 | schema 隔离、元数据分页、中文注释、复合外键、参数绑定、原生权限、原生 SQL 逐次确认、查询取消后释放锁等待 |
+| ClickHouse 25.8.33.6 | 表与列注释、主键和数据跳过索引、列权限、Decimal 和 UInt64 精度、原生查询逐次审批、类型参数绑定、拒绝外部引擎和超权账号、TLS 直连与 SSH 转发 |
+| Oracle AI Database 26ai Free Lite | schema、中文表和列注释、索引、复合外键、等值及 NULL 过滤、带域名的服务名、NUMBER 精度、原生查询逐次审批、重排和重复绑定参数、拒绝超权账号及未授权对象 |
+
+四个 SQL 引擎均逐页验证了 `describe_table` 的 `include` 结果，按顺序与单独读取的表、列、索引、外键对照。ClickHouse 返回外键能力提示。PostgreSQL 的 `mysql_explain` 覆盖列级 SELECT 账号的预估计划，以及对视图请求的拒绝。MongoDB 7.0.31 的 `list_indexes` 覆盖复合索引分页、点路径白名单，以及仅有 `find` 权限时数据库拒绝读取索引。
+
+Oracle 的外键测试在默认 5 秒查询时限下运行。同一个隔离实例的首次请求耗时 1.48 秒，紧接着的相同请求耗时 41 毫秒。列权限过滤后的空页仍能接续到完整的复合外键。
+
+未知驱动测试使用虚构的 `imaginary_db`。通过真实 CLI 和 stdio 验证了配置位置、直接调用的 `UNSUPPORTED_DRIVER` 响应，以及同一进程中正常数据源的读取。现役测试最多并行运行两个测试文件，避免多个启动中的 Node 进程挤占原生 SSH 测试的连接时限。
+
+`npm run test:integration` 会启动隔离的 MySQL、PostgreSQL、ClickHouse、Redis 和 MongoDB，并在结束时清理。ClickHouse 可用 `DB_MCP_CLICKHOUSE_TEST_IMAGE` 指定镜像。
+
+Oracle 验收从指定的本地镜像启动独立实例、创建专用只读账号，并通过 stdio 调用工具。在已加载对应 ARM64 镜像的机器上运行下面的命令。
+
+```bash
+DB_MCP_ORACLE_TEST_IMAGE=container-registry.oracle.com/database/free:23.26.3.0-lite-arm64 \
+npm run test:oracle
+```
 
 ## 2026-11-25 v2.0.0 发布前验证
 

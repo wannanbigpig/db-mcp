@@ -7,7 +7,8 @@ import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js';
-import { ElicitRequestSchema } from '@modelcontextprotocol/sdk/types.js';
+import { ElicitRequestSchema, ToolListChangedNotificationSchema } from '@modelcontextprotocol/sdk/types.js';
+import { fixtureSourceSelection, sourceSelectionCapabilities } from './helpers/source-selection.js';
 import { parseV2Config } from '../config/v2.js';
 import { Dispatcher } from '../runtime/dispatcher.js';
 import { SafeError } from '../runtime/errors.js';
@@ -343,6 +344,69 @@ for (const code of ['SOURCE_SELECTION_DECLINED', 'REQUEST_CANCELLED'] as const) 
   });
 }
 
+test('stdio startup, tool refresh and source selection open no database or SSH sockets', { timeout: 10000 }, async () => {
+  const dir = await mkdtemp(path.join(tmpdir(), 'db-mcp-lazy-stdio-'));
+  const filename = path.join(dir, 'config.json');
+  let connections = 0;
+  const endpoint = createServer(socket => { connections++; socket.destroy(); });
+  const client = new Client({ name: 'lazy-stdio', version: '1' }, { capabilities: sourceSelectionCapabilities });
+  const choose = fixtureSourceSelection(client);
+  const changed = deferred();
+  let changes = 0;
+  client.setNotificationHandler(ToolListChangedNotificationSchema, () => { changes++; changed.resolve(); });
+  try {
+    endpoint.listen(0, '127.0.0.1'); await once(endpoint, 'listening');
+    const port = (endpoint.address() as { port: number }).port;
+    const common = { required: true, host: '127.0.0.1', port, username: 'reader', database: 'sales',
+      passwordRef: 'env:FIXTURE_PASSWORD', tls: { mode: 'disabled' } };
+    const sources = [
+      ...['mysql', 'mariadb', 'postgres', 'oracle', 'clickhouse'].map(engine => ({ ...common, id: engine, engine })),
+      { ...common, id: 'es', engine: 'elasticsearch', database: 'default' },
+      { id: 'filedb', engine: 'sqlite', filename: path.join(dir, 'not-created.db'), required: true },
+      { ...cache('redis'), port, required: true },
+      { id: 'mongo', engine: 'mongodb', required: true, database: 'sales',
+        connectionStringRef: 'env:FIXTURE_MONGO', tls: common.tls },
+      { ...common, id: 'mtls', engine: 'postgres', tls: { mode: 'verify_identity',
+        certFile: path.join(dir, 'missing-client.pem'), keyRef: 'env:MISSING_FIXTURE_KEY' } },
+      { ...common, id: 'tunnel', engine: 'mysql', ssh: { host: common.host, port, username: 'tunnel',
+        hostKeySha256: 'SHA256:' + 'A'.repeat(43), auth: { method: 'password', passwordRef: common.passwordRef } } },
+    ];
+    const save = (entries: unknown[]) => writeFile(filename, JSON.stringify({ version: 4, instance, sources: entries }));
+    await save(sources);
+    await client.connect(new StdioClientTransport({ command: process.execPath,
+      args: [path.resolve('dist/index.js'), '--config', filename], stderr: 'ignore', env: { FIXTURE_PASSWORD: 'fixture-only',
+        FIXTURE_MONGO: 'mongodb://reader:fixture@127.0.0.1:' + port + '/sales' } }));
+    assert.equal(client.getServerCapabilities()?.tools?.listChanged, true);
+    assert.ok(!(await client.listTools()).tools.some(tool => tool.name === 'mysql_select_raw_sql'));
+    const call = async (name: string) => parse(await client.callTool({ name }));
+    const listed = (await call('list_sources')).sources;
+    assert.equal(listed.length, sources.length);
+    assert.ok(!JSON.stringify(listed).includes('not-created.db'));
+    assert.ok(listed.every((source: { status: string }) => source.status === 'disconnected'));
+    for (const { id } of sources) {
+      choose(id);
+      assert.equal((await call('select_source')).sourceId, id);
+    }
+    assert.equal(changes, 0);
+    await save([...sources, { ...common, engine: 'postgres', id: 'sql', access: { rawSql: true } }]);
+    assert.equal((await call('list_sources')).sources.at(-1).status, 'disconnected');
+    await changed.promise;
+    assert.ok((await client.listTools()).tools.some(tool => tool.name === 'mysql_select_raw_sql'));
+    assert.equal(changes, 1);
+    choose('mtls');
+    assert.equal((await call('select_source')).sourceId, 'mtls');
+    const firstQuery = parse(await client.callTool({ name: 'list_tables', arguments: { sourceId: 'mtls' } }));
+    assert.equal(firstQuery.error.code, 'INVALID_CONFIG');
+    assert.doesNotMatch(JSON.stringify(firstQuery), /missing-client|MISSING_FIXTURE_KEY/);
+    assert.equal((await call('server_runtime_status')).connections.reserved, 0);
+    assert.equal(connections, 0);
+  } finally {
+    await client.close();
+    await new Promise<void>(resolve => endpoint.close(() => resolve()));
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
 test('stdio confirms the source before connecting, including sources added after startup', { timeout: 10000 }, async () => {
   const dir = await mkdtemp(path.join(tmpdir(), 'db-mcp-hot-add-'));
   const filename = path.join(dir, 'config.json');
@@ -436,7 +500,7 @@ test('stdio confirms the source before connecting, including sources added after
     const invalid = await list();
     assert.equal(invalid.sources[1].status, 'ready');
     assert.equal(invalid.configReloadError, 'INVALID_CONFIG');
-    await save({ version: 4, instance, sources: [original, { ...sources[1], port: 1 }] });
+    await save({ version: 4, instance: { ...instance, budgets: { maxConnections: 4 } }, sources });
     assert.equal((await list()).configReloadError, 'RESTART_REQUIRED');
     assert.equal((await client.callTool({ name: 'redis_type', arguments: { sourceId: 'first', key: 'fixture' } })).isError, undefined);
     await save({ version: 4, instance, sources: [...sources, { ...cache('second'), port }] });
@@ -461,6 +525,16 @@ test('stdio confirms the source before connecting, including sources added after
     assert.equal(connections, 1);
     assert.equal(prompts, 5);
     assert.deepEqual((await client.listTools()).tools, tools);
+    await save({ version: 4, instance, sources: [original, { ...sources[1], port: 1 }] });
+    const replaced = await list();
+    assert.equal(replaced.configReloadError, undefined);
+    assert.equal(replaced.selectedSourceId, undefined);
+    assert.deepEqual(replaced.sources.map((item: { status: string }) => item.status), ['disconnected', 'disconnected']);
+    await save({ version: 4, instance, sources: [] });
+    assert.deepEqual((await list()).sources, []);
+    await save({ version: 4, instance, sources });
+    assert.equal((await list()).sources[1].status, 'disconnected');
+    assert.equal(connections, 1);
   } finally {
     releaseFirstPrompt.resolve();
     await client.close(); await transport.close();

@@ -9,7 +9,7 @@ import type { WriteOutcome } from './write-policy.js';
 
 export type JournalOptions = { directory: string; maxOperations: number; retentionDays: number; previewTtlMs: number; maxPrepared: number };
 const recordSchema = z.object({ operationId: z.string().uuid(), sourceId: z.string().regex(/^[A-Za-z][A-Za-z0-9_-]{0,63}$/),
-  tool: z.enum(['mysql_prepare_write', 'redis_prepare_write', 'mongodb_prepare_write']),
+  tool: z.enum(['mysql_prepare_write', 'redis_prepare_write', 'mongodb_prepare_write', 'es_prepare_write']),
   state: z.enum(['prepared', 'pending', 'not_started', 'success', 'failed', 'unknown_outcome']),
   createdAt: z.number().int(), expiresAt: z.number().int(), retainUntil: z.number().int(), generation: z.string().uuid(),
   code: z.string().regex(/^[A-Z_]{1,64}$/).optional(), directAffected: z.number().int().min(0).max(1).optional(),
@@ -76,7 +76,7 @@ export class OperationJournal {
       [...this.records.values()].some(record => record.sourceId === sourceId && record.state === 'unknown_outcome');
   }
 
-  private change(fn: (draft: Map<string, OperationRecord>) => OperationRecord): Promise<OperationRecord> {
+  private change<T extends OperationRecord | void>(fn: (draft: Map<string, OperationRecord>) => T): Promise<T> {
     const operation = this.tail.then(async () => {
       if (!this.healthy()) throw new SafeError('JOURNAL_UNAVAILABLE');
       // Updates replace records in the draft. Readers keep using the last snapshot
@@ -85,10 +85,21 @@ export class OperationJournal {
       const result = fn(draft);
       try { await this.persist(draft); } catch { this.failed = true; throw new SafeError('JOURNAL_UNAVAILABLE'); }
       this.records = draft;
-      return { ...result };
+      return result && { ...result };
     });
     this.tail = operation.catch(() => {});
     return operation;
+  }
+
+  // A reload can invalidate many previews at once. Never expire a pending
+  // operation here: only its writer knows whether DML has already been sent.
+  expirePreviews(ids: readonly string[]): Promise<void> {
+    return this.change(draft => {
+      for (const id of ids) {
+        const record = draft.get(id);
+        if (record?.state === 'prepared') draft.set(id, { ...record, state: 'not_started', code: 'PREVIEW_EXPIRED' });
+      }
+    });
   }
 
   prepare(sourceId: string, tool: string, disconnectedPreviews?: ReadonlySet<string>, checkAdmission?: () => void): Promise<OperationRecord> {

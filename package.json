@@ -1,7 +1,7 @@
 {
   "name": "@wannanbigpig/db-mcp",
-  "version": "4.1.0",
-  "description": "MCP server for connecting and querying MySQL, Redis, and MongoDB databases",
+  "version": "4.2.0",
+  "description": "MCP server for connecting and querying MySQL, PostgreSQL, Oracle, ClickHouse, Redis, MongoDB, SQLite, MariaDB and Elasticsearch",
   "repository": {
     "type": "git",
     "url": "git+https://github.com/wannanbigpig/db-mcp.git"
@@ -38,9 +38,10 @@
     "dev": "tsx src/index.ts",
     "watch": "tsc --watch",
     "test": "npm run test:current && npm run test:legacy",
-    "test:integration": "npm run build && DB_MCP_DOCKER_TESTS=1 node --test dist/tests/integration.test.js dist/tests/write-integration.test.js",
+    "test:integration": "npm run build && DB_MCP_DOCKER_TESTS=1 node --test --test-concurrency=1 dist/tests/integration.test.js dist/tests/write-integration.test.js dist/tests/relational-integration.test.js dist/tests/clickhouse-integration.test.js dist/tests/sqlite-integration.test.js dist/tests/mariadb-integration.test.js dist/tests/elasticsearch-integration.test.js dist/tests/classic-tls-integration.test.js dist/tests/relational-tls-integration.test.js dist/tests/reload-integration.test.js",
     "verify:artifact": "npm run build && node scripts/verify-artifact.mjs",
-    "test:current": "npm run build && node --test dist/tests/*.test.js",
+    "test:oracle": "npm run build && node --test dist/tests/oracle-integration.test.js",
+    "test:current": "npm run build && node --test --test-concurrency=2 dist/tests/*.test.js",
     "test:legacy": "tsc -p legacy/tsconfig.json && node --test .legacy-dist/tests/*.test.js",
     "schema:check": "node scripts/generate-config-schema.mjs --check",
     "schema:generate": "npm run build"
@@ -48,6 +49,10 @@
   "keywords": [
     "mcp",
     "mysql",
+    "postgresql",
+    "sqlite",
+    "mariadb",
+    "elasticsearch",
     "redis",
     "mongodb",
     "database",
@@ -56,16 +61,23 @@
   "author": "",
   "license": "MIT",
   "dependencies": {
+    "@clickhouse/client": "1.26.0",
     "@modelcontextprotocol/sdk": "1.32.2",
     "mongodb": "6.21.0",
     "mongodb-connection-string-url": "3.0.2",
     "mysql2": "3.24.5",
+    "oracledb": "26.1.0",
+    "pg": "8.23.1",
+    "pg-cursor": "2.22.1",
     "redis": "4.7.1",
     "ssh2": "1.17.0",
     "zod": "4.6.7"
   },
   "devDependencies": {
     "@types/node": "20.19.25",
+    "@types/oracledb": "26.0.1",
+    "@types/pg": "8.23.1",
+    "@types/pg-cursor": "2.7.2",
     "@types/ssh2": "1.15.6",
     "dotenv": "16.4.5",
     "tsx": "4.20.6",

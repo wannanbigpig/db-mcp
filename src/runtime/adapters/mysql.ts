@@ -2,11 +2,14 @@ import mysql, { type Connection, type ConnectionOptions, type ExecuteValues, typ
 import type { Duplex, Readable } from 'node:stream';
 import type { ReadPlan } from '../policy.js';
 import { ListRow, supportsPagination } from '../pagination.js';
+import { mysqlIdentifierPattern } from '../tool-catalog.js';
 import { databaseDenied, databaseKey, mysqlDatabaseDiscoveryPattern } from '../database-scope.js';
 import type { ReadAdapter } from '../sources.js';
 import { connectionError, SafeError, type ErrorCode } from '../errors.js';
 import type { MysqlStatement, MysqlWritePlan, WriteAdapter, WriteHooks, WriteOutcome, WritePreview } from '../write-policy.js';
 import { abortable, check, digest, quote, versionOf, type EngineSource } from './shared.js';
+
+type MysqlSource = EngineSource<'mysql' | 'mariadb'>;
 
 // SHOW GRANTS (without FOR) also includes MySQL's mandatory roles. Accept only
 // direct SELECT grants, SELECT-only partial revokes and implicit global USAGE.
@@ -16,13 +19,25 @@ const selectTableGrant = /^GRANT SELECT(?:(?:, SELECT)? \(`(?:[^`]|``)+`(?:, `(?
 const selectDatabaseGrant = /^GRANT SELECT ON `(?:[^`]|``)+`\.\*$/u;
 const selectRevoke = /^REVOKE SELECT ON `(?:[^`]|``)+`\.\*$/u;
 
-async function requireNativeReadGrants(connection: Connection, timeout: number, signal: AbortSignal) {
+async function readGrants(connection: Connection, timeout: number, signal: AbortSignal) {
   const options = { sql: 'SHOW GRANTS', rowsAsArray: true, disableEval: true, timeout };
   const [rows] = await abortable(connection.promise().query<RowDataPacket[][]>(options), signal);
+  return rows;
+}
+
+// MariaDB includes the authentication clause in SHOW GRANTS for the current
+// user. Only strip known authentication, TLS and resource restrictions.
+// Role grants, grant options and any unrecognized clauses still fail closed.
+const mariaResourceLimits = / WITH(?: MAX_(?:QUERIES_PER_HOUR|UPDATES_PER_HOUR|CONNECTIONS_PER_HOUR|USER_CONNECTIONS|STATEMENT_TIME) \d+(?:\.\d+)?)+$/u;
+const mariaAuthSuffix = /(?: IDENTIFIED BY PASSWORD '\*[A-F0-9]{40}')?(?: REQUIRE (?:SSL|X509))?$/u;
+
+async function requireNativeReadGrants(connection: Connection, timeout: number, signal: AbortSignal, maria: boolean) {
+  const rows = await readGrants(connection, timeout, signal);
   let hasSelect = false;
   const allowed = rows.every(row => {
-    const grant: unknown = row[0];
-    if (typeof grant !== 'string') return false;
+    const line: unknown = row[0];
+    if (typeof line !== 'string') return false;
+    const grant = maria ? line.replace(mariaResourceLimits, '').replace(mariaAuthSuffix, '') : line;
     const recipient = privilegeRecipient.exec(grant);
     if (!recipient) return false;
     const privilege = grant.slice(0, recipient.index);
@@ -34,6 +49,93 @@ async function requireNativeReadGrants(connection: Connection, timeout: number, 
   });
   if (!allowed || !hasSelect) throw new SafeError('SCOPE_DENIED', { reason: 'unsafe_mysql_grants' });
 }
+
+const mysqlColumnPrivilege = /(?:SELECT|INSERT|UPDATE|REFERENCES) \(`(?:[^`]|``)+`(?:, `(?:[^`]|``)+`)*\)/gu;
+const mysqlObjectGrant = /^(GRANT|REVOKE) ([A-Z_ ]+(?:, [A-Z_ ]+)*) ON (`(?:[^`]|``)+`|\*)\.(`(?:[^`]|``)+`|\*) (?:TO|FROM) /u;
+
+function hasCompleteTableSelect(rows: unknown[][], database: string, table: string): boolean {
+  let granted = false;
+  for (const [line] of rows) {
+    if (typeof line !== 'string') return false;
+    // SHOW GRANTS can combine SELECT and SELECT (columns) on one line.
+    // Keep column grants distinct, including commas inside quoted identifiers.
+    const match = mysqlObjectGrant.exec(line.startsWith('GRANT ') ? line.replace(mysqlColumnPrivilege, 'COLUMN_PRIVILEGE') : line);
+    // An unrecognized revoke could take precedence over a global SELECT grant.
+    if (!match) {
+      if (line.startsWith('REVOKE ')) return false;
+      continue;
+    }
+    const [, action, privileges, schema, target] = match;
+    if (!privileges.split(', ').some(privilege => privilege === 'SELECT' || privilege === 'ALL PRIVILEGES')) continue;
+    if (action === 'REVOKE' && (schema === '*' || schema.toLowerCase() === quote(database).toLowerCase())) return false;
+    if (action === 'GRANT' && (schema === '*' && target === '*' || schema === quote(database) &&
+        (target === '*' || target === quote(table)))) granted = true;
+  }
+  return granted;
+}
+
+const binary = (name: string) => `CAST(${name} AS BINARY)`;
+const exact = (left: string, right: string) => `${binary(left)} = ${binary(right)}`;
+const boundNames = (names: readonly string[]) => names.map(() => 'CAST(? AS BINARY)').join(',');
+const selectable = (alias: string) => `FIND_IN_SET('select', ${alias}.PRIVILEGES) > 0`;
+
+function sourceTarget(alias: string) {
+  return `${exact(`${alias}.TABLE_SCHEMA`, '?')} AND ${exact(`${alias}.TABLE_NAME`, '?')}`;
+}
+
+function groupedMysqlMetadata(source: MysqlSource, plan: ReadPlan, database: string, offset: number) {
+  const foreignKey = plan.tool === 'list_foreign_keys';
+  const catalog = foreignKey ? 'KEY_COLUMN_USAGE' : 'STATISTICS';
+  const name = foreignKey ? 'CONSTRAINT_NAME' : 'INDEX_NAME';
+  const order = foreignKey ? 'ORDINAL_POSITION' : 'SEQ_IN_INDEX';
+  const where = foreignKey ? ' AND REFERENCED_TABLE_NAME IS NOT NULL' : '';
+  const params: ExecuteValues[] = [database, plan.target!];
+  const denied: string[] = [`NOT EXISTS (SELECT 1 FROM information_schema.COLUMNS AS source_column WHERE ` +
+    `${exact('source_column.TABLE_SCHEMA', 'part.TABLE_SCHEMA')} AND ${exact('source_column.TABLE_NAME', 'part.TABLE_NAME')} AND ` +
+    `${exact('source_column.COLUMN_NAME', 'part.COLUMN_NAME')} AND ${selectable('source_column')})`];
+  if (plan.fields) {
+    denied.push(`${binary('part.COLUMN_NAME')} NOT IN (${boundNames(plan.fields)})`);
+    params.push(...plan.fields);
+  }
+  if (foreignKey) {
+    // Only expose relationships inside the selected database. Column grants on
+    // the referenced table must cover every participating column.
+    denied.push(`${binary('part.REFERENCED_TABLE_SCHEMA')} <> ${binary('part.TABLE_SCHEMA')}`,
+      `NOT EXISTS (SELECT 1 FROM information_schema.COLUMNS AS referenced_column WHERE ` +
+      `${exact('referenced_column.TABLE_SCHEMA', 'part.REFERENCED_TABLE_SCHEMA')} AND ` +
+      `${exact('referenced_column.TABLE_NAME', 'part.REFERENCED_TABLE_NAME')} AND ` +
+      `${exact('referenced_column.COLUMN_NAME', 'part.REFERENCED_COLUMN_NAME')} AND ${selectable('referenced_column')})`);
+    if (source.access.readScope === 'allowlist') {
+      denied.push(`${binary('part.REFERENCED_TABLE_NAME')} NOT IN (${boundNames(source.access.tables)})`);
+      params.push(...source.access.tables);
+      for (const table of source.access.tables) {
+        if (!Object.hasOwn(source.access.columns, table)) continue;
+        const columns = source.access.columns[table];
+        denied.push(`(${exact('part.REFERENCED_TABLE_NAME', '?')} AND ${binary('part.REFERENCED_COLUMN_NAME')} NOT IN (${boundNames(columns)}))`);
+        params.push(table, ...columns);
+      }
+    }
+  }
+  const parts = `${exact('part.TABLE_SCHEMA', 'candidate.TABLE_SCHEMA')} AND ${exact('part.TABLE_NAME', 'candidate.TABLE_NAME')} ` +
+    `AND ${exact(`part.${name}`, `candidate.${name}`)}${foreignKey ? ' AND part.REFERENCED_TABLE_NAME IS NOT NULL' : ''}`;
+  // Page complete groups in SQL and only then join their ordered components.
+  const selected = `SELECT DISTINCT ${binary(`candidate.${name}`)} AS group_name ` +
+    `FROM information_schema.${catalog} AS candidate WHERE ${sourceTarget('candidate')}${where} ` +
+    `AND NOT EXISTS (SELECT 1 FROM information_schema.${catalog} AS part WHERE ${parts} AND (${denied.join(' OR ')})) ` +
+    `ORDER BY group_name LIMIT ? OFFSET ?`;
+  params.push(plan.limit + 1, offset, database, plan.target!);
+  const columns = foreignKey ? 'metadata.REFERENCED_TABLE_SCHEMA AS referencedSchema, ' +
+    'metadata.REFERENCED_TABLE_NAME AS referencedTable, metadata.REFERENCED_COLUMN_NAME AS referencedColumn' :
+    'metadata.NON_UNIQUE = 0 AS isUnique, metadata.INDEX_TYPE AS type';
+  const sql = `SELECT /*+ MAX_EXECUTION_TIME(${source.budgets.queryTimeoutMs}) */ ` +
+    `metadata.${name} AS name, metadata.COLUMN_NAME AS columnName, ${columns} FROM (${selected}) AS page ` +
+    `JOIN information_schema.${catalog} AS metadata ON ${binary(`metadata.${name}`)} = page.group_name ` +
+    `WHERE ${sourceTarget('metadata')}${where} ORDER BY page.group_name, metadata.${order}`;
+  return { sql, params };
+}
+
+type MysqlMetadataGroup = { name: string; columns: string[] } & ({ unique: boolean; type: string } |
+  { referencedSchema: string; referencedTable: string; referencedColumns: string[] });
 
 function closeConnection(connection: Connection, reason?: SafeError): Promise<void> | undefined {
   // mysql2 3.24.5 only ends the writable side in destroy(). Its current stream
@@ -50,17 +152,17 @@ export class MysqlReadAdapter implements ReadAdapter {
   private closed = false;
   private unavailable?: (code: ErrorCode) => void;
   readonly writer?: WriteAdapter;
-  constructor(private readonly source: EngineSource<'mysql'>, private readonly options: ConnectionOptions) {
+  constructor(private readonly source: MysqlSource, private readonly options: ConnectionOptions) {
     if (source.writes) this.writer = {
       preview: async (plan, signal) => {
-        if (plan.engine !== 'mysql') throw new SafeError('SCOPE_DENIED');
+        if (plan.engine !== source.engine) throw new SafeError('SCOPE_DENIED');
         const connection = await this.open(signal, { database: plan.database });
         try {
           return await mysqlPreviewTransaction(connection, source, plan, signal);
         } finally { this.connections.delete(connection); }
       },
       write: async (plan, fingerprint, signal, hooks) => {
-        if (plan.engine !== 'mysql') throw new SafeError('SCOPE_DENIED');
+        if (plan.engine !== source.engine) throw new SafeError('SCOPE_DENIED');
         const connection = await this.open(signal, { writing: true, database: plan.database });
         try { return await mysqlWriteTransaction(connection, source, plan, signal, fingerprint, hooks); }
         finally { this.connections.delete(connection); }
@@ -72,7 +174,7 @@ export class MysqlReadAdapter implements ReadAdapter {
 
   private reportConnectionFailure(error: unknown, signal?: AbortSignal): void {
     if (this.closed || signal?.aborted) return;
-    const { code } = connectionError(error, 'mysql');
+    const { code } = connectionError(error, this.source.engine);
     const socketLost = error instanceof Error &&
       ('fatal' in error && error.fatal === true || 'code' in error && error.code === 'ER_SERVER_SHUTDOWN');
     if (socketLost || code === 'DATABASE_TLS_INVALID' || code === 'DATABASE_AUTH_FAILED') this.unavailable?.(code);
@@ -93,6 +195,16 @@ export class MysqlReadAdapter implements ReadAdapter {
     try {
       const connecting = new Promise<void>((resolve, reject) => connection.connect(error => error ? reject(error) : resolve()));
       await (signal ? abortable(connecting, signal) : connecting);
+      if (this.source.engine === 'mariadb') {
+        // MariaDB uses seconds and does not apply MySQL MAX_EXECUTION_TIME
+        // hints. Preserve a shorter server-side limit, including for DML.
+        const seconds = this.source.budgets.queryTimeoutMs / 1000;
+        const setting = connection.promise().query({
+          sql: `SET SESSION max_statement_time = LEAST(IF(@@max_statement_time=0,${seconds},@@max_statement_time),${seconds})`,
+          timeout: this.source.budgets.connectTimeoutMs,
+        });
+        await (signal ? abortable(setting, signal) : setting);
+      }
       if (signal) check(signal);
       return connection;
     } catch (error) {
@@ -121,6 +233,8 @@ export class MysqlReadAdapter implements ReadAdapter {
     const database = typeof plan.database === 'string' ? plan.database : this.source.database;
     const { mysqlSql } = plan;
     const timeout = this.source.budgets.queryTimeoutMs;
+    const grouped = plan.tool === 'list_indexes' || plan.tool === 'list_foreign_keys';
+    const commonMetadata = grouped || plan.tool === 'list_tables' || plan.tool === 'describe_table';
     const connection = await this.open(signal, { database });
     let stream: Readable | undefined;
     const abort = () => {
@@ -131,9 +245,16 @@ export class MysqlReadAdapter implements ReadAdapter {
     signal.addEventListener('abort', abort, { once: true });
     try {
       check(signal);
+      if (plan.tool === 'ping') {
+        await abortable(connection.promise().query({ sql: 'SELECT 1', timeout }), signal);
+        yield { ok: true };
+        return;
+      }
       if (mysqlSql) {
-        await requireNativeReadGrants(connection, timeout, signal);
-        await abortable(connection.promise().query({ sql: 'SET SESSION max_execution_time = ' + timeout, timeout }), signal);
+        await requireNativeReadGrants(connection, timeout, signal, this.source.engine === 'mariadb');
+        if (this.source.engine === 'mysql') {
+          await abortable(connection.promise().query({ sql: 'SET SESSION max_execution_time = ' + timeout, timeout }), signal);
+        }
       }
       // A read-only transaction supplements, but never replaces, the provisioned read-only account.
       await abortable(connection.promise().query({ sql: 'SET SESSION TRANSACTION READ ONLY', timeout }), signal);
@@ -154,6 +275,23 @@ export class MysqlReadAdapter implements ReadAdapter {
           'WHERE SCHEMA_NAME REGEXP ? AND CAST(LOWER(SCHEMA_NAME) AS BINARY) NOT IN (' +
           excluded.map(() => '?').join(',') + ') ORDER BY CAST(SCHEMA_NAME AS BINARY)';
         params.push(mysqlDatabaseDiscoveryPattern, ...excluded);
+      } else if (plan.tool === 'list_tables') {
+        sql = `SELECT /*+ MAX_EXECUTION_TIME(${timeout}) */ t.TABLE_NAME AS name, t.TABLE_TYPE AS type, ` +
+          "CASE WHEN t.TABLE_TYPE <> 'VIEW' THEN NULLIF(t.TABLE_COMMENT, '') END AS comment " +
+          'FROM information_schema.TABLES AS t WHERE ' + exact('t.TABLE_SCHEMA', '?') +
+          (this.source.engine === 'mariadb' ? ' AND BINARY t.TABLE_NAME REGEXP ?' : " AND REGEXP_LIKE(t.TABLE_NAME, ?, 'c')") +
+          ' AND EXISTS (SELECT 1 FROM information_schema.COLUMNS AS c WHERE ' +
+          exact('c.TABLE_SCHEMA', 't.TABLE_SCHEMA') + ' AND ' + exact('c.TABLE_NAME', 't.TABLE_NAME') + ' AND ' + selectable('c') + ')';
+        params.push(database, mysqlIdentifierPattern.source);
+        if (plan.target !== undefined) {
+          sql += ' AND ' + exact('t.TABLE_NAME', '?');
+          params.push(plan.target);
+        }
+        if (this.source.access.readScope === 'allowlist') {
+          sql += ` AND ${binary('t.TABLE_NAME')} IN (${boundNames(this.source.access.tables)})`;
+          params.push(...this.source.access.tables);
+        }
+        sql += ' ORDER BY ' + binary('t.TABLE_NAME');
       } else if (plan.tool === 'mysql_list_tables') {
         sql = 'SELECT /*+ MAX_EXECUTION_TIME(' + this.source.budgets.queryTimeoutMs + ') */ TABLE_NAME, TABLE_TYPE FROM information_schema.TABLES WHERE TABLE_SCHEMA = ?';
         params.push(database);
@@ -163,6 +301,16 @@ export class MysqlReadAdapter implements ReadAdapter {
         }
         // The binary tiebreaker keeps case variants in a repeatable order.
         sql += ' ORDER BY TABLE_NAME, CAST(TABLE_NAME AS BINARY)';
+      } else if (plan.tool === 'describe_table') {
+        sql = `SELECT /*+ MAX_EXECUTION_TIME(${timeout}) */ c.COLUMN_NAME AS name, c.COLUMN_TYPE AS type, c.IS_NULLABLE AS nullable, ` +
+          `NULLIF(c.COLUMN_COMMENT, '') AS comment FROM information_schema.COLUMNS AS c WHERE ` +
+          sourceTarget('c') + ' AND ' + selectable('c');
+        params.push(database, plan.target!);
+        if (plan.fields) {
+          sql += ` AND ${binary('c.COLUMN_NAME')} IN (${boundNames(plan.fields)})`;
+          params.push(...plan.fields);
+        }
+        sql += ' ORDER BY c.ORDINAL_POSITION';
       } else if (plan.tool === 'mysql_describe_table') {
         sql = 'SELECT COLUMN_NAME, DATA_TYPE, IS_NULLABLE FROM information_schema.COLUMNS WHERE TABLE_SCHEMA = ? AND TABLE_NAME = ?';
         params.push(database, plan.target!);
@@ -182,6 +330,16 @@ export class MysqlReadAdapter implements ReadAdapter {
           params.push(...plan.fields);
         }
         sql += ' ORDER BY idx.INDEX_NAME, idx.SEQ_IN_INDEX';
+      } else if (grouped) {
+        if (plan.tool === 'list_foreign_keys') {
+          // KEY_COLUMN_USAGE can omit individual columns under native column
+          // grants. Do not report a composite FK from partial catalog rows.
+          const grants = await readGrants(connection, timeout, signal);
+          if (!hasCompleteTableSelect(grants, database, plan.target!)) return;
+        }
+        const query = groupedMysqlMetadata(this.source, plan, database, offset);
+        sql = query.sql;
+        params.push(...query.params);
       } else {
         const projection = plan.fields?.map(quote).join(',') ?? '*';
         const table = quote(plan.target!);
@@ -205,7 +363,7 @@ export class MysqlReadAdapter implements ReadAdapter {
         sql += ' LIMIT ' + plan.limit;
         if (plan.tool === 'mysql_explain') sql = 'EXPLAIN FORMAT=TRADITIONAL ' + sql;
       }
-      if (paginated) {
+      if (paginated && !grouped) {
         sql += ' LIMIT ? OFFSET ?';
         params.push(plan.limit + 1, offset);
       }
@@ -226,10 +384,25 @@ export class MysqlReadAdapter implements ReadAdapter {
       command.on('error', () => {}); // stream handles live errors; late teardown errors stay contained
       stream = command.stream({ highWaterMark: 1 });
       let next = offset;
+      let group: MysqlMetadataGroup | undefined;
       try {
         for await (const row of stream as AsyncIterable<unknown[]>) {
           check(signal);
           const value = Object.fromEntries(names.map((name, index) => [name, row[index]]));
+          if (grouped) {
+            if (group && group.name !== value.name) yield new ListRow(group, ++next);
+            if (!group || group.name !== value.name) {
+              group = plan.tool === 'list_indexes' ?
+                { name: value.name as string, columns: [], unique: Number(value.isUnique) === 1, type: value.type as string } :
+                { name: value.name as string, columns: [], referencedSchema: value.referencedSchema as string,
+                  referencedTable: value.referencedTable as string, referencedColumns: [] };
+            }
+            group.columns.push(value.columnName as string);
+            if ('referencedColumns' in group) group.referencedColumns.push(value.referencedColumn as string);
+            continue;
+          }
+          if (plan.tool === 'describe_table') value.nullable = value.nullable === 'YES';
+          if ((plan.tool === 'list_tables' || plan.tool === 'describe_table') && value.comment === null) delete value.comment;
           if (plan.hideIndexDetails) {
             // The optimizer can reference indexes or partitions based on hidden
             // fields even when the query only uses authorized fields.
@@ -237,13 +410,17 @@ export class MysqlReadAdapter implements ReadAdapter {
           }
           yield paginated ? new ListRow(value, ++next) : value;
         }
+        if (group) yield new ListRow(group, ++next);
       }
       finally { stream.destroy(); }
     } catch (error) {
       this.reportConnectionFailure(error, signal);
-      if (mysqlSql && error instanceof Error && 'code' in error) {
-        if (error.code === 'ER_PARSE_ERROR') throw new SafeError('INVALID_ARGUMENT', { reason: 'unsupported_sql', path: '$.sql' });
-        if (error.code === 'ER_QUERY_TIMEOUT') throw new SafeError('REQUEST_CANCELLED', { reason: 'query_timeout' });
+      if (this.source.engine === 'mariadb' && error instanceof Error && 'errno' in error && error.errno === 1969) {
+        throw new SafeError('REQUEST_CANCELLED', { reason: 'query_timeout' });
+      }
+      if (error instanceof Error && 'code' in error) {
+        if (mysqlSql && error.code === 'ER_PARSE_ERROR') throw new SafeError('INVALID_ARGUMENT', { reason: 'unsupported_sql', path: '$.sql' });
+        if ((mysqlSql || commonMetadata) && error.code === 'ER_QUERY_TIMEOUT') throw new SafeError('REQUEST_CANCELLED', { reason: 'query_timeout' });
       }
       throw error;
     } finally {
@@ -254,21 +431,21 @@ export class MysqlReadAdapter implements ReadAdapter {
   }
 }
 
-export async function mysqlPreviewTransaction(connection: Connection, source: EngineSource<'mysql'>,
+export async function mysqlPreviewTransaction(connection: Connection, source: MysqlSource,
   plan: MysqlWritePlan, signal: AbortSignal): Promise<WritePreview> {
   const result = await mysqlTransaction(connection, source, plan, signal, { mode: 'preview' });
   if ('fingerprint' in result) return result;
   throw new Error('Unexpected write result for a preview transaction');
 }
 
-export async function mysqlWriteTransaction(connection: Connection, source: EngineSource<'mysql'>,
+export async function mysqlWriteTransaction(connection: Connection, source: MysqlSource,
   plan: MysqlWritePlan, signal: AbortSignal, fingerprint: string, hooks: WriteHooks): Promise<WriteOutcome> {
   const result = await mysqlTransaction(connection, source, plan, signal, { mode: 'write', fingerprint, hooks });
   if ('state' in result) return result;
   throw new Error('Unexpected preview result for a write transaction');
 }
 
-async function mysqlMetadata(connection: Connection, source: EngineSource<'mysql'>, plan: MysqlWritePlan, signal: AbortSignal) {
+async function mysqlMetadata(connection: Connection, source: MysqlSource, plan: MysqlWritePlan, signal: AbortSignal) {
   const database = plan.database ?? source.database;
   const [result] = await abortable(connection.promise().query('CALL ' + quote(source.writes!.metadataGuard) + '(?, ?)', [database, plan.target]), signal);
   const sets = result as unknown as Array<RowDataPacket[]>;
@@ -348,7 +525,7 @@ function mysqlDml(plan: MysqlWritePlan, where: string, stored: string[], variabl
 
 // The transaction acquires a target table metadata/row lock before re-checking the trusted
 // administrator-owned guard. DML identity never needs broad TRIGGER/DDL grants for inspection.
-async function mysqlTransaction(connection: Connection, source: EngineSource<'mysql'>,
+async function mysqlTransaction(connection: Connection, source: MysqlSource,
   plan: MysqlWritePlan, signal: AbortSignal, execution: { mode: 'preview' } | { mode: 'write'; fingerprint: string; hooks: WriteHooks }): Promise<WritePreview | WriteOutcome> {
   let sent = false, committing = false;
   const abort = () => { void closeConnection(connection, new SafeError('REQUEST_CANCELLED')); };
@@ -402,6 +579,7 @@ async function mysqlTransaction(connection: Connection, source: EngineSource<'my
       // destroying this dedicated connection frees the bounded snapshots.
       await execute('SELECT ' + stored.join(',') + lockedWhere + ' INTO ' + variables.join(','), locating);
     }
+    await execution.hooks.beforeSend?.();
     check(signal); execution.hooks.sent(); sent = true;
     const [result] = await execute(statement.sql, statement.params) as [ResultSetHeader, unknown];
     if (plan.action === 'update') {

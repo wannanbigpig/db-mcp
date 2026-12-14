@@ -1,25 +1,64 @@
 import type { SourceConfig } from '../config/v2.js';
+import { authorizeElasticRead, type ElasticReadParams } from './elasticsearch-policy.js';
 import { SafeError } from './errors.js';
 import { parseRedisReadKey } from './redis-key.js';
 import type { ListPosition } from './pagination.js';
 import { mongoCollectionPattern, mongoFieldPattern, mysqlIdentifierPattern, sourceAllows } from './tool-catalog.js';
-import { mysqlDatabasePattern, resolveDatabase, type Database } from './database-scope.js';
+import { mongoDatabasePattern, mysqlDatabasePattern, oracleServiceNamePattern, postgresIdentifierPattern, resolveDatabase, type Database } from './database-scope.js';
 import { parseMysqlSelectSql, type MysqlSqlPlaceholder, type MysqlSqlValue } from './mysql-select-sql.js';
+import { compileNativeSelect, type NativeSelect, parsePostgresSelectSql, type PostgresSqlPlaceholder, type PostgresSqlRelation, type PostgresSqlValue } from './relational-select-sql.js';
 
 export type ReadPlan = {
-  tool: string; database?: Database; target?: string; fields?: string[]; filter?: Record<string, unknown>;
+  tool: string; database?: Database; schema?: string; target?: string; fields?: string[]; filter?: Record<string, unknown>;
   orderBy?: Array<{ field: string; direction: 'asc' | 'desc' }>;
   limit: number; position?: ListPosition; prefix?: string; redisKey?: Buffer; offset?: number; bytes?: number;
   hideIndexDetails?: boolean;
+  elastic?: ElasticReadParams;
   mysqlSql?: { text: string; placeholderOffsets: MysqlSqlPlaceholder[]; params: MysqlSqlValue[] };
+  relationalSql?: NativeSelect;
+  postgresSql?: { text: string; placeholderOffsets: PostgresSqlPlaceholder[]; relations: PostgresSqlRelation[]; params: PostgresSqlValue[] };
 };
 
 export function authorize(source: SourceConfig, tool: string, args: Record<string, unknown>): ReadPlan {
   if (!sourceAllows(source, tool)) throw new SafeError('SCOPE_DENIED');
   const plan: ReadPlan = { tool, limit: Math.min((args.limit as number | undefined) ?? source.budgets.maxRows, source.budgets.maxRows) };
-  if (tool === 'list_databases') return plan;
+  if (tool === 'ping' || tool === 'list_databases') return plan;
+  if (source.engine === 'elasticsearch') return authorizeElasticRead(source, tool, args, plan);
+  if (tool === 'list_indexes') {
+    const mongo = source.engine === 'mongodb';
+    const target = mongo ? 'collection' : 'table';
+    if (args[mongo ? 'table' : 'collection'] !== undefined) throw new SafeError('INVALID_ARGUMENT', { reason: 'unknown_field', path: '$' });
+    if (args[target] === undefined) throw new SafeError('INVALID_ARGUMENT', { reason: 'invalid_type', path: '$.' + target });
+    if (mongo && typeof args.database === 'string' && !mongoDatabasePattern.test(args.database)) {
+      throw new SafeError('INVALID_ARGUMENT', { reason: 'invalid_value', path: '$.database' });
+    }
+  }
+  if ('tables' in source.access && typeof args.database === 'string' &&
+      !(source.engine === 'oracle' ? oracleServiceNamePattern : mysqlDatabasePattern).test(args.database)) {
+    throw new SafeError('INVALID_ARGUMENT', { reason: 'invalid_value', path: '$.database' });
+  }
   const database = resolveDatabase(source, args.database);
   if (database !== source.database) plan.database = database;
+  if ('schemas' in source.access) {
+    if (tool === 'list_schemas') return plan;
+    const schema = args.schema === undefined ? source.access.schemas[0] : args.schema;
+    if (typeof schema !== 'string' || !source.access.schemas.includes(schema)) throw new SafeError('SCOPE_DENIED');
+    plan.schema = schema;
+    if (tool === 'mysql_select_raw_sql') {
+      const params = (args.params ?? []) as PostgresSqlValue[];
+      if (source.engine === 'postgres') {
+        const query = parsePostgresSelectSql(args.sql as string, params.length, plan.limit, schema, source.access.schemas);
+        return { ...plan, postgresSql: { ...query, params } };
+      }
+      if (source.engine === 'oracle' || source.engine === 'clickhouse') {
+        const query = compileNativeSelect(source.engine, args.sql as string, params, plan.limit, schema, source.access.schemas);
+        return { ...plan, relationalSql: query };
+      }
+      throw new SafeError('SCOPE_DENIED');
+    }
+  } else if (args.schema !== undefined) {
+    throw new SafeError('INVALID_ARGUMENT', { reason: 'unknown_field', path: '$' });
+  }
   if (tool === 'mysql_select_raw_sql') {
     const params = (args.params ?? []) as NonNullable<ReadPlan['mysqlSql']>['params'];
     const { text, databases, placeholderOffsets } = parseMysqlSelectSql(args.sql as string, params.length, plan.limit);
@@ -29,20 +68,22 @@ export function authorize(source: SourceConfig, tool: string, args: Record<strin
     }
     return { ...plan, mysqlSql: { text, placeholderOffsets, params } };
   }
-  if (source.engine === 'mysql' || source.engine === 'mongodb') {
-    if (tool === 'mongodb_list_collections' || tool === 'mysql_list_tables') return plan;
-    const target = source.engine === 'mysql' ? args.table : args.collection;
-    if (typeof target !== 'string' || (source.engine === 'mysql' ? !mysqlIdentifierPattern.test(target) :
-      !mongoCollectionPattern.test(target))) throw new SafeError('SCOPE_DENIED');
-    const targets = source.engine === 'mysql' ? source.access.tables : source.access.collections;
-    if (source.access.readScope === 'allowlist' && !targets.includes(target)) throw new SafeError('SCOPE_DENIED');
-    const configuredFields = source.engine === 'mysql' ? source.access.columns : source.access.fields;
-    const allowedFields = source.access.readScope === 'allowlist' && Object.hasOwn(configuredFields, target) ? configuredFields[target] : undefined;
-    const fields = (source.engine === 'mysql' ? args.columns : args.fields) as string[] | undefined;
-    const filter = (source.engine === 'mysql' ? args.where : args.filter) as Record<string, unknown> | undefined;
+  if (source.engine !== 'redis') {
+    if (tool === 'mongodb_list_collections' || tool === 'mysql_list_tables' || tool === 'list_tables') return plan;
+    const target = source.engine === 'mongodb' ? args.collection : args.table;
+    const targetIdentifier = source.engine === 'mongodb' ? mongoCollectionPattern :
+      'schemas' in source.access ? postgresIdentifierPattern : mysqlIdentifierPattern;
+    if (typeof target !== 'string' || !targetIdentifier.test(target)) throw new SafeError('SCOPE_DENIED');
+    const scopeKey = plan.schema === undefined ? target : `${plan.schema}.${target}`;
+    const targets = source.engine === 'mongodb' ? source.access.collections : source.access.tables;
+    if (source.access.readScope === 'allowlist' && !targets.includes(scopeKey)) throw new SafeError('SCOPE_DENIED');
+    const configuredFields = source.engine === 'mongodb' ? source.access.fields : source.access.columns;
+    const allowedFields = source.access.readScope === 'allowlist' && Object.hasOwn(configuredFields, scopeKey) ? configuredFields[scopeKey] : undefined;
+    const fields = (source.engine === 'mongodb' ? args.fields : args.columns) as string[] | undefined;
+    const filter = (source.engine === 'mongodb' ? args.filter : args.where) as Record<string, unknown> | undefined;
     const orderBy = args.orderBy as ReadPlan['orderBy'];
     const used = [...(fields ?? []), ...Object.keys(filter ?? {}), ...(orderBy ?? []).map(item => item.field)];
-    const identifier = source.engine === 'mysql' ? mysqlIdentifierPattern : mongoFieldPattern;
+    const identifier = source.engine === 'mongodb' ? mongoFieldPattern : targetIdentifier;
     const canRead = (field: string) => !allowedFields || allowedFields.includes(field) ||
       (source.engine === 'mongodb' && allowedFields.some(parent => field.startsWith(parent + '.')));
     if (used.length > 256 || used.some(field => !identifier.test(field) || !canRead(field))) {

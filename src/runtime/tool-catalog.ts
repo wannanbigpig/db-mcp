@@ -1,13 +1,14 @@
 import { z } from 'zod';
 import type { Tool } from '@modelcontextprotocol/sdk/types.js';
 import type { SourceConfig } from '../config/v2.js';
+import { elasticDefinitions } from './elasticsearch-policy.js';
 import { maxRedisReadKeyBase64Length, maxRedisReadKeyBytes } from './redis-key.js';
-import { maxRedisDatabaseIndex, mongoDatabasePattern, mysqlDatabasePattern } from './database-scope.js';
+import { maxRedisDatabaseIndex, mongoDatabasePattern, mysqlDatabasePattern, mysqlIdentifierPattern, oracleServiceNamePattern, postgresIdentifierPattern } from './database-scope.js';
 
 const sourceId = z.string().regex(/^[A-Za-z][A-Za-z0-9_-]{0,63}$/)
   .describe('使用已明确的数据源 ID。目标不明确时先用 list_sources 向用户列出候选，再调用 select_source 确认。');
 const name = z.string().regex(/^[A-Za-z0-9_$]+$/).max(128);
-export const mysqlIdentifierPattern = /^(?!(?:__proto__|constructor|prototype)$)[A-Za-z0-9_$]{1,128}$/;
+export { mysqlIdentifierPattern };
 export const mongoCollectionPattern = /^[A-Za-z0-9_.-]{1,128}$/;
 // Each dotted component is an identifier. Reserve special JavaScript object keys in any component.
 export const mongoFieldPattern = /^(?=.{1,128}$)(?!(?:[A-Za-z_][A-Za-z0-9_]*\.)*(?:__proto__|constructor|prototype)(?:\.|$))[A-Za-z_][A-Za-z0-9_]*(?:\.[A-Za-z_][A-Za-z0-9_]*)*$/;
@@ -46,29 +47,65 @@ const mysqlSelect = z.object({
 }).strict();
 const mongoReadSource = { sourceId, database: z.string().regex(mongoDatabasePattern).optional().describe(databaseDescription) };
 const redisReadSource = { sourceId, database: z.number().int().min(0).max(maxRedisDatabaseIndex).optional().describe(databaseDescription) };
+const schema = z.string().regex(postgresIdentifierPattern).optional()
+  .describe('支持 schema 的数据库可使用。省略时选择数据源的 defaultSchema，可通过 list_schemas 查看授权范围。');
+const relationalSource = { sourceId, schema, database: z.string().regex(oracleServiceNamePattern).optional()
+  .describe('省略时使用默认库。固定数据源须使用配置值。Oracle 支持带域名的 SERVICE_NAME。多库数据源可通过 list_databases 查看授权库。') };
+const sqlTable = { ...relationalSource, table: name.describe('从 list_tables 选择表或视图。') };
+const schemaEngines = ['postgres', 'oracle', 'clickhouse'] as const;
+const mysqlEngines = ['mysql', 'mariadb'] as const;
+const writableSqlEngines = [...mysqlEngines, 'sqlite'] as const;
+const relationalEngines = [...writableSqlEngines, ...schemaEngines] as const;
+const foreignKeyEngines = [...writableSqlEngines, 'postgres', 'oracle'] as const;
 
-export const definitions: Array<{ name: string; description: string; engine?: SourceConfig['engine']; mutation?: 'journal' | 'database'; requiresWrite?: boolean; schema: z.ZodObject }> = [
+export type ToolDefinition = { name: string; description: string; engine?: SourceConfig['engine'] | readonly SourceConfig['engine'][];
+  mutation?: 'journal' | 'database'; requiresWrite?: boolean; schema: z.ZodObject };
+
+export const definitions: ToolDefinition[] = [
   { name: 'list_sources', description: '分页查找数据源 ID、用途、默认库、状态、已启用工具、读写权限、行数上限和 Redis 扫描前缀。',
     schema: z.object({ limit: limit.describe('本页最多返回的数据源数，默认 50。'),
       cursor: cursor.describe('首页省略，续页原样传入上一页的 nextCursor。') }).strict() },
   { name: 'select_source', description: '打开数据源选择表单，确认后返回 sourceId。目标不明确或表单未完成时，用 list_sources 在对话中列出所有可选 ID。选择期间不连接数据库。',
     schema: z.object({}).strict() },
-  { name: 'list_databases', description: '分页列出多库数据源允许选择的数据库。MySQL 和 MongoDB 返回库名，Redis 返回库编号。',
+  { name: 'list_databases', description: '分页列出多库数据源允许选择的数据库。MySQL、MariaDB 和 MongoDB 返回库名，Redis 返回库编号。',
     schema: z.object({ sourceId, limit, cursor }).strict() },
   { name: 'server_runtime_status', description: '只读服务的实例级资源额度与队列状态。', schema: z.object({}).strict() },
-  { name: 'mysql_list_tables', engine: 'mysql', description: '分页列出目标数据库内可读取的表/视图，指定白名单时仅返回该范围。',
+  { name: 'ping', engine: [...relationalEngines, 'redis', 'mongodb', 'elasticsearch'],
+    description: '实际连接指定数据源并做只读连通性检查。成功返回一行 {ok:true}，不检查业务表读写权限。',
+    schema: z.object({ sourceId }).strict() },
+  { name: 'list_schemas', engine: schemaEngines, description: '分页列出数据源内获准访问的 schema。',
+    schema: z.object({ sourceId, limit, cursor }).strict() },
+  { name: 'list_tables', engine: relationalEngines, description: '分页列出名称可供结构化工具使用的授权表和视图，以及可用的表注释。',
+    schema: z.object({ ...relationalSource, limit, cursor }).strict() },
+  { name: 'describe_table', engine: relationalEngines, description: '分页读取授权列的名称、类型、可空性和注释。传 include 时按 kind 区分表、列、索引和外键，所有部分共用分页和响应额度。',
+    schema: z.object({ ...sqlTable, limit, cursor,
+      include: z.array(z.enum(['table_comment', 'indexes', 'foreign_keys'])).min(1).max(3).optional()
+        .describe('额外读取的元数据，各项须拥有相应列表工具权限。续页沿用相同选择。'),
+    }).strict() },
+  { name: 'list_indexes', engine: [...relationalEngines, 'mongodb', 'elasticsearch'], description: '分页读取已授权的索引及有序字段。SQL 源传 table，MongoDB 传 collection，Elasticsearch 仅传 sourceId 和分页参数。判断唯一性时请留意 partial 和 sparse 标记。',
+    schema: z.object({ ...relationalSource, database: z.union([relationalSource.database.unwrap(), mongoReadSource.database.unwrap()]).optional()
+      .describe(databaseDescription), table: sqlTable.table.optional(), collection: mongoCollection.optional(), limit, cursor }).strict() },
+  { name: 'list_foreign_keys', engine: foreignKeyEngines, description: '分页读取外键关系。只返回源表和引用表两端列均获授权的完整关系。',
+    schema: z.object({ ...sqlTable, limit, cursor }).strict() },
+  { name: 'select_rows', engine: relationalEngines, description: '在授权表或视图上按列投影、等值过滤和排序。MySQL 和 Oracle 的 JSON 列返回保留数字精度的文本。结果受行数、字节数和执行时间限制。',
+    schema: mysqlSelect.extend({ ...sqlTable,
+      columns: z.array(name).min(1).max(128).optional().describe('只返回需要的授权列，可先调用 describe_table。'),
+    }) },
+  { name: 'mysql_list_tables', engine: mysqlEngines, description: '分页列出目标数据库内可读取的表/视图，指定白名单时仅返回该范围。',
     schema: z.object({ ...mysqlReadSource, limit, cursor }).strict() },
-  { name: 'mysql_select', engine: 'mysql', description: '在目标数据库的授权表/视图上进行参数化等值查询。不得传 SQL；JSON 列返回保留数字精度的原始 JSON 文本字符串。结果可能因预算截断。',
+  { name: 'mysql_select', engine: mysqlEngines, description: '在目标数据库的授权表/视图上进行参数化等值查询。不得传 SQL；JSON 列返回保留数字精度的原始 JSON 文本字符串。结果可能因预算截断。',
     schema: mysqlSelect },
-  { name: 'mysql_select_raw_sql', engine: 'mysql', description: '在显式启用的 MySQL 数据源中执行单条只读 SELECT。每次先展示代入参数后的 SQL 预览，由用户在表单中同意后执行。支持授权库间的 JOIN、GROUP BY、HAVING 和 COUNT/SUM/AVG/MIN/MAX。同名结果列用 AS 区分，返回行数受预算限制。',
-    schema: z.object({ ...mysqlReadSource,
-      sql: z.string().min(1).max(8192).describe('单条 SELECT。使用 ? 绑定值。允许限定授权库中的表，支持指定的表达式和排序，禁用注释、执行提示、锁定读和写出。'),
-      params: z.array(scalar).max(128).optional().describe('按从左到右顺序绑定 ? 的 JSON 标量值。'), limit }).strict() },
-  { name: 'mysql_describe_table', engine: 'mysql', description: '分页读取授权表/视图的授权列元数据。', schema: z.object({ ...mysqlReadSource, table: name, limit, cursor }).strict() },
-  { name: 'mysql_list_indexes', engine: 'mysql', description: '分页读取授权表的索引列、顺序、唯一性和索引类型。设有列名单时，仅返回所有列均获授权的索引。',
+  { name: 'mysql_select_raw_sql', engine: relationalEngines, description: '在启用原生 SQL 的关系型数据源执行单条只读 SELECT。每次展示 SQL 和绑定值，由用户确认。同名结果列用 AS 区分，返回行数受预算限制。',
+    schema: z.object({ ...relationalSource,
+      sql: z.string().min(1).max(8192).describe('单条 SELECT。MySQL、MariaDB 和 SQLite 使用 ?，PostgreSQL 使用 $1，Oracle 使用 :1，ClickHouse 使用 {p1:String} 等类型参数。只允许访问授权对象，禁用注释、执行提示、锁定读和写出。'),
+      params: z.array(scalar).max(128).optional().describe('按位置提供占位符绑定的 JSON 标量值。'), limit }).strict() },
+  { name: 'mysql_describe_table', engine: mysqlEngines, description: '分页读取授权表/视图的授权列元数据。', schema: z.object({ ...mysqlReadSource, table: name, limit, cursor }).strict() },
+  { name: 'mysql_list_indexes', engine: mysqlEngines, description: '分页读取授权表的索引列、顺序、唯一性和索引类型。设有列名单时，仅返回所有列均获授权的索引。',
     schema: z.object({ ...mysqlTable, limit, cursor }).strict() },
-  { name: 'mysql_explain', engine: 'mysql', description: '查看授权基表上 mysql_select 同款查询的预估执行计划。返回访问类型、估算行数和可公开的索引信息。limit 是被分析查询的 LIMIT。仅接受结构化参数。',
-    schema: mysqlSelect.extend({ table: mysqlTable.table, limit: limit.describe('被分析查询的 LIMIT，受数据源 maxRows 限制。') }) },
+  { name: 'mysql_explain', engine: [...writableSqlEngines, 'postgres'], description: '用 select_rows 的结构化参数查看 MySQL、MariaDB、SQLite 或 PostgreSQL 授权基表的预估执行计划。可用计划字段依数据库而异。',
+    schema: mysqlSelect.extend({ schema, table: name.describe('从 list_tables 选择 BASE TABLE。'),
+      columns: z.array(name).min(1).max(128).optional().describe('被分析查询的授权列，可先调用 describe_table。'),
+      limit: limit.describe('被分析查询的 LIMIT，受数据源 maxRows 限制。') }) },
   { name: 'redis_get', engine: 'redis', description: '读取 Redis 字符串值的 Base64 起始片段。hasMore 为 true 时用 nextOffset 调用 redis_get_range。',
     schema: z.object({ ...redisReadSource, key: redisReadKey }).strict() },
   { name: 'redis_get_range', engine: 'redis', description: '按字节读取 Redis 字符串值的 Base64 片段。hasMore 为 false 时读到当前值的末尾。',
@@ -86,7 +123,8 @@ export const definitions: Array<{ name: string; description: string; engine?: So
   { name: 'mongodb_find_one', engine: 'mongodb', description: '有界返回授权集合的至多一个文档，字段范围由服务端决定；结果为 canonical Extended JSON。',
     schema: z.object({ ...mongoReadSource, collection: mongoCollection, filter: mongoFilter, fields: mongoFields }).strict() },
   { name: 'mongodb_list_collections', engine: 'mongodb', description: '分页列出目标数据库内可读取的集合；白名单模式只返回已配置的集合。', schema: z.object({ ...mongoReadSource, limit, cursor }).strict() },
-  { name: 'mysql_prepare_write', engine: 'mysql', requiresWrite: true, mutation: 'journal', description: '开发/测试：预览单目标写入并持久登记新操作；重复预览会生成新 ID。完整主键、版本和字段由服务端验证；预览不是人工审批或备份。',
+  ...elasticDefinitions,
+  { name: 'mysql_prepare_write', engine: writableSqlEngines, requiresWrite: true, mutation: 'journal', description: '开发/测试：预览 MySQL、MariaDB 或 SQLite 单目标写入并持久登记新操作；重复预览会生成新 ID。完整主键、版本和字段由服务端验证；预览不是人工审批或备份。',
     schema: z.object({ ...mysqlReadSource, table: name, action, key: z.record(z.string(), scalar), expectedVersion, values: z.record(z.string(), scalar).optional() }).strict() },
   { name: 'mongodb_prepare_write', engine: 'mongodb', requiresWrite: true, mutation: 'journal', description: '开发/测试：预览 _id 单文档事务写入并持久登记新操作；重复预览会生成新 ID。不接受 upsert、操作符或批量。',
     schema: z.object({ ...mongoReadSource, collection: mongoCollection, action, key: z.object({ _id: mongoValue }).strict(), expectedVersion, values: z.record(z.string(), scalar).optional() }).strict() },
@@ -101,19 +139,28 @@ export const definitions: Array<{ name: string; description: string; engine?: So
   { name: 'operation_status', requiresWrite: true, description: '查询当前授权 source 的已登记操作；未知不通过读回猜测成功，不重放。', schema: z.object({ sourceId, operationId }).strict() },
 ];
 
+export function toolSupportsEngine(tool: ToolDefinition, engine: SourceConfig['engine']): boolean {
+  return typeof tool.engine === 'string' ? tool.engine === engine : tool.engine?.includes(engine) ?? false;
+}
+
 export function sourceAllows(source: SourceConfig, toolName: string): boolean {
   if (source.access.allowedTools && !source.access.allowedTools.includes(toolName)) return false;
   if (toolName === 'list_databases') return source.databaseScope === 'visible';
   const tool = definitions.find(t => t.name === toolName);
-  if (!tool?.engine || tool.engine !== source.engine) return false;
+  if (!tool || !toolSupportsEngine(tool, source.engine)) return false;
   if (tool.requiresWrite && !source.writes) return false;
-  if (toolName === 'mysql_select_raw_sql') return source.engine === 'mysql' && source.access.rawSql;
+  if (toolName === 'es_cluster_health') return source.access.readScope === 'database';
+  if (toolName === 'mysql_select_raw_sql') return 'rawSql' in source.access && source.access.rawSql;
   return toolName !== 'redis_keys' || (source.engine === 'redis' && source.access.allowKeyspaceScan);
+}
+
+function canPrepareWrite(source: SourceConfig): boolean {
+  return !!source.writes && definitions.some(tool => tool.mutation === 'journal' && sourceAllows(source, tool.name));
 }
 
 function sourceSupportsTool(source: SourceConfig, tool: (typeof definitions)[number]): boolean {
   return tool.engine || tool.name === 'list_databases' ? sourceAllows(source, tool.name) :
-    tool.requiresWrite === true && sourceAllows(source, source.engine + '_prepare_write');
+    tool.requiresWrite === true && canPrepareWrite(source);
 }
 
 export function sourceToolMetadata(source: SourceConfig) {
@@ -122,7 +169,8 @@ export function sourceToolMetadata(source: SourceConfig) {
     enabledTools, readScope: source.access.readScope, maxRows: source.budgets.maxRows,
     ...(source.databaseScope === 'visible' ? { databaseScope: source.databaseScope } : {}),
     defaultDatabase: source.database,
-    ...(source.writes && enabledTools.includes(source.engine + '_prepare_write') && {
+    ...('schemas' in source.access ? { defaultSchema: source.access.schemas[0] } : {}),
+    ...(source.writes && canPrepareWrite(source) && {
       writeActions: source.writes.actions, approvalMode: source.writes.approvalMode,
     }),
     ...(source.engine === 'redis' && enabledTools.includes('redis_keys') ?
@@ -130,12 +178,25 @@ export function sourceToolMetadata(source: SourceConfig) {
   };
 }
 
+function sharedToolVisible(tool: ToolDefinition, sources: readonly SourceConfig[]): boolean {
+  return !Array.isArray(tool.engine) || sources.some(source => sourceAllows(source, tool.name));
+}
+
+function writerIds(tool: ToolDefinition, sources: readonly SourceConfig[]) {
+  return tool.requiresWrite ? sources.filter(source => sourceSupportsTool(source, tool)).map(source => source.id) : undefined;
+}
+
+// Read schemas are stable. Both shared tool visibility and writer enums can change.
+export function catalogChanged(previous: readonly SourceConfig[], next: readonly SourceConfig[]): boolean {
+  return definitions.some(tool => sharedToolVisible(tool, previous) !== sharedToolVisible(tool, next) ||
+    (tool.requiresWrite && writerIds(tool, previous)?.join(',') !== writerIds(tool, next)?.join(',')));
+}
+
 export function catalog(sources: readonly SourceConfig[]): Tool[] {
   return definitions.flatMap(tool => {
-    // Keep read tool schemas stable when a new source (including a new engine) is added.
-    const sourceIds = tool.requiresWrite ? sources.filter(source => sourceSupportsTool(source, tool)).map(source => source.id) : undefined;
+    const sourceIds = writerIds(tool, sources);
     if (sourceIds?.length === 0) return [];
-    if (tool.name === 'mysql_select_raw_sql' && !sources.some(source => sourceAllows(source, tool.name))) return [];
+    if (!sharedToolVisible(tool, sources)) return [];
     const inputSchema = z.toJSONSchema(tool.schema, { target: 'draft-07', io: 'input' }) as Tool['inputSchema'];
     const properties = inputSchema.properties;
     if (sourceIds && properties?.sourceId && typeof properties.sourceId === 'object') {

@@ -635,13 +635,21 @@ test('isolated controlled writes: native scopes, CAS/TTL, schema drift, transact
             assert.ok(!JSON.stringify(result).includes(secret));
             return JSON.parse((result.content as Array<{ text: string }>)[0].text);
           };
+          assert.ok((await client.listTools()).tools.some(tool => tool.name === 'commit_write'));
           const sources = await protocolCall('list_sources', {});
           assert.ok(sources.sources.every((source: { approvalMode: string }) => source.approvalMode === 'require_approval'));
+          assert.ok(sources.sources.every((source: { status: string }) => source.status === 'disconnected'));
+          const startup = await protocolCall('server_runtime_status', {});
+          assert.equal(startup.tier, 'read_write');
+          assert.equal(startup.connections.reserved, 0);
           const redisWrite = { sourceId: 'redis', key: 'tenant:protocol', action: 'create', value: 'hello', ttl: { mode: 'clear' } };
           for (const accept of [false, true]) {
             approved = accept;
             const { operationId } = await protocolCall('redis_prepare_write', redisWrite);
             assert.ok(operationId);
+            const writers = (await protocolCall('list_sources', {})).sources;
+            assert.deepEqual(writers.filter((source: { status: string }) => source.status !== 'disconnected')
+              .map((source: { id: string }) => source.id), ['redis']);
             expected = { operationId, engine: 'redis', sourceId: 'redis', database: 0, target: redisWrite.key,
               action: redisWrite.action, value: redisWrite.value, ttl: redisWrite.ttl };
             const result = await protocolCall('commit_write', { sourceId: 'redis', operationId });

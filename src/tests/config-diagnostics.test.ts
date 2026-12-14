@@ -35,13 +35,30 @@ test('configuration diagnostics explain semantic failures without changing safet
   const writer = input(); Object.assign(writer.sources[0], { writes: { actions: ['update'] } });
   assert.deepEqual(diagnostics(writer), [{ path: '$.instance.journal', reason: 'JOURNAL_REQUIRED' }]);
 });
+test('idle timeout inherits the instance default, supports disabling and rejects invalid timer delays', () => {
+  const base = input();
+  assert.equal(parseV2Config(base).instance.budgets.idleTimeoutMs, 600_000);
+  const config = (instance: unknown, source?: unknown) => ({ ...base,
+    instance: { ...base.instance, budgets: { idleTimeoutMs: instance } },
+    sources: [{ ...base.sources[0], budgets: { idleTimeoutMs: source } }],
+  });
+  const override = parseV2Config(config(5_000, 0));
+  assert.equal(override.instance.budgets.idleTimeoutMs, 5_000);
+  assert.equal(override.sources[0].budgets.idleTimeoutMs, 0);
+  assert.equal(parseV2Config(config(0)).sources[0].budgets.idleTimeoutMs, undefined);
+  for (const invalid of [-1, 1.5, '10', 2_147_483_648]) {
+    assert.equal(diagnostics(config(invalid))[0].path, '$.instance.budgets.idleTimeoutMs');
+    assert.equal(diagnostics(config(0, invalid))[0].path, '$.sources[0].budgets.idleTimeoutMs');
+  }
+});
+
 test('production read-only sources independently select the database TLS mode', () => {
   const config = input();
   config.instance.environment = 'production';
   const plain = { ...config.sources[0], host: 'mysql.example' };
   const verified = { ...plain, id: 'verified', host: 'redis.example', engine: 'redis', database: 0, tls: { mode: 'verify_identity' } };
   const parsed = parseV2Config({ ...config, sources: [plain, verified] });
-  assert.deepEqual(parsed.sources.map(source => [source.tls.mode, source.writes ? 'read_write' : 'read_only']),
+  assert.deepEqual(parsed.sources.map(source => ['tls' in source && source.tls.mode, source.writes ? 'read_write' : 'read_only']),
     [['disabled', 'read_only'], ['verify_identity', 'read_only']]);
   assert.throws(() => parseV2Config({ ...config, sources: [{ ...plain, tls: undefined }] }), { code: 'INVALID_CONFIG' });
 });

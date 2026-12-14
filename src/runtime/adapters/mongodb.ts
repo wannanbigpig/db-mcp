@@ -1,3 +1,4 @@
+import type { TlsMaterial } from '../database-tls.js';
 import { checkServerIdentity } from 'node:tls';
 import { isIP } from 'node:net';
 import { BSON, MongoClient, MongoServerError, ObjectId, type Document, type ServerHeartbeatFailedEvent } from 'mongodb';
@@ -5,6 +6,7 @@ import ConnectionString from 'mongodb-connection-string-url';
 import type { V2Config } from '../../config/v2.js';
 import type { ReadPlan } from '../policy.js';
 import { ListRow } from '../pagination.js';
+import { mongoFieldPattern } from '../tool-catalog.js';
 import { databaseDenied, databaseExcluded, databasePage, mongoDatabasePattern } from '../database-scope.js';
 import type { ReadAdapter } from '../sources.js';
 import { connectionError, SafeError, safeError, type ErrorCode } from '../errors.js';
@@ -86,6 +88,33 @@ function prepareBsonForEjson(value: unknown): void {
   }
 }
 
+// JavaScript enumerates integer property names first. Read the BSON field order
+// before looking up the decoded directions of a compound index.
+function indexFields(document: Buffer): string[] {
+  return Array.from(BSON.onDemand.parseToElements(document), ([, start, length]) =>
+    document.toString('utf8', start, start + length));
+}
+
+function mongoIndex(raw: unknown, fields?: string[]) {
+  if (!Buffer.isBuffer(raw)) throw new SafeError('SOURCE_UNAVAILABLE');
+  const index = BSON.deserialize(raw, { raw: true });
+  const directions = BSON.deserialize(index.key);
+  const keys = indexFields(index.key).map(field => [field, directions[field]] as const);
+  const text = keys.some(([, direction]) => direction === 'text');
+  const wildcard = keys.some(([field]) => field === '$**' || field.endsWith('.$**'));
+  // A partial predicate, text language override or wildcard can depend on fields outside the key.
+  if (fields && (text || wildcard || index.partialFilterExpression || keys.some(([field]) =>
+    !mongoFieldPattern.test(field) || !fields.some(parent => field === parent || field.startsWith(parent + '.'))))) return;
+  const columns = keys.flatMap(([field]) => {
+    if (text && field === '_fts') return indexFields(index.weights);
+    return text && field === '_ftsx' ? [] : [field];
+  });
+  const special = keys.find(([, direction]) => typeof direction === 'string');
+  return { name: index.name, columns, unique: index.unique === true || (index.name === '_id_' && directions._id === 1),
+    ...(index.partialFilterExpression && { partial: true }), ...(index.sparse === true && { sparse: true }),
+    type: text ? 'text' : wildcard ? 'wildcard' : special?.[1] ?? 'btree' };
+}
+
 export class MongoReadAdapter implements ReadAdapter {
   private readonly client: MongoClient;
   private unavailable?: (code: ErrorCode) => void;
@@ -93,7 +122,7 @@ export class MongoReadAdapter implements ReadAdapter {
     this.unavailable?.(connectionError(event.failure, 'mongodb').code);
   };
   readonly writer?: WriteAdapter;
-  constructor(private readonly source: EngineSource<'mongodb'>, uri: string, ca?: Buffer, tunnel?: { endpoint: TunnelEndpoint; target: TunnelTarget }) {
+  constructor(private readonly source: EngineSource<'mongodb'>, uri: string, tls: TlsMaterial = {}, tunnel?: { endpoint: TunnelEndpoint; target: TunnelTarget }) {
     let dialUri = uri;
     if (tunnel) {
       const parsed = new ConnectionString(uri);
@@ -102,7 +131,7 @@ export class MongoReadAdapter implements ReadAdapter {
     }
     const hostname = tunnel?.target.host;
     this.client = new MongoClient(dialUri, { directConnection: true, tls: source.tls.mode === 'verify_identity',
-      ...(ca ? { ca } : {}), tlsAllowInvalidCertificates: false,
+      ...tls, tlsAllowInvalidCertificates: false,
       // Node normally verifies the URI host. A loopback transport must verify the
       // original database identity instead, including IP SANs when configured.
       ...(hostname ? { ...(!isIP(hostname) ? { servername: hostname } : {}),
@@ -167,6 +196,12 @@ export class MongoReadAdapter implements ReadAdapter {
 
   async *read(plan: ReadPlan, signal: AbortSignal): AsyncIterable<unknown> {
     check(signal);
+    if (plan.tool === 'ping') {
+      await this.client.db(this.source.database).command({ ping: 1 }, { signal });
+      check(signal);
+      yield { ok: true };
+      return;
+    }
     if (plan.tool === 'list_databases') {
       const offset = plan.position ?? 0;
       if (typeof offset !== 'number') throw new SafeError('INVALID_ARGUMENT');
@@ -201,6 +236,23 @@ export class MongoReadAdapter implements ReadAdapter {
           check(signal);
           if (!item) break;
           if (index >= offset) yield new ListRow({ name: item.name }, index + 1);
+        }
+      } finally { await cursor.close().catch(() => {}); }
+      return;
+    }
+    if (plan.tool === 'list_indexes') {
+      const offset = plan.position ?? 0;
+      if (typeof offset !== 'number') throw new SafeError('INVALID_ARGUMENT');
+      const options = { raw: true, batchSize: Math.min(16, plan.limit + 1), maxTimeMS: this.source.budgets.queryTimeoutMs, signal };
+      const cursor = this.client.db(database).collection(plan.target!).listIndexes(options);
+      let visible = 0;
+      try {
+        for await (const index of cursor) {
+          check(signal);
+          const row = mongoIndex(index, plan.fields);
+          if (!row || ++visible <= offset) continue;
+          yield new ListRow(row, visible);
+          if (visible >= offset + plan.limit + 1) break;
         }
       } finally { await cursor.close().catch(() => {}); }
       return;
@@ -292,6 +344,7 @@ export async function mongoWrite(client: MongoClient, source: EngineSource<'mong
       return { state: 'success', directAffected: 0, effect: 'no_change', version: plan.expectedVersion };
     }
     if (plan.action === 'update' && plan.expectedVersion === Number.MAX_SAFE_INTEGER) throw new SafeError('VERSION_LIMIT_REACHED');
+    await hooks.beforeSend?.();
     check(signal); hooks.sent(); sent = true;
     const options = { session, signal, maxTimeMS: source.budgets.queryTimeoutMs, collation: { locale: 'simple' } };
     if (plan.action === 'insert') {

@@ -55,7 +55,7 @@ export class LocalSshTunnel implements Tunnel {
 
   constructor(private readonly host: string, private readonly target: TunnelTarget,
     private readonly timeoutMs: number, private readonly maxConnections: number,
-    private readonly options: { password?: string; passwordRef?: string; configFile?: string } = {}) {}
+    private readonly options: { password?: string; passwordRef?: string; configFile?: string; tlsSecretEnv?: ReadonlySet<string> } = {}) {}
 
   connect(): Promise<TunnelEndpoint> {
     if (this.starting || this.closing) return Promise.reject(new SafeError('SSH_UNAVAILABLE'));
@@ -72,13 +72,20 @@ export class LocalSshTunnel implements Tunnel {
     if (this.ready) this.onDisconnect?.(code);
   }
 
+  private childEnv(overrides?: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
+    const env = { ...process.env };
+    for (const name of this.options.tlsSecretEnv ?? []) delete env[name];
+    if (this.options.passwordRef?.startsWith('env:')) delete env[this.options.passwordRef.slice(4)];
+    return Object.assign(env, overrides);
+  }
+
   private async start(): Promise<TunnelEndpoint> {
     const { signal } = this.stop;
     // Use a short private directory to fit the Unix socket address limit on macOS and Linux.
     const directory = this.directory = await mkdtemp('/tmp/dbm-ssh-');
     const control = path.join(directory, 'ctl');
     const forwarded = path.join(directory, 'db');
-    const env = { ...process.env, LC_ALL: 'C', SSH_ASKPASS_REQUIRE: 'never' };
+    const env = { LC_ALL: 'C', SSH_ASKPASS_REQUIRE: 'never' };
     const password = this.options.password;
     if (password !== undefined) await this.prepareAskpass(directory, env, password);
     signal.throwIfAborted();
@@ -92,7 +99,7 @@ export class LocalSshTunnel implements Tunnel {
     ];
     const master = this.master = spawn(ssh, [
       ...args, '-M', '-S', control, '-N', '-T', ...sshOptions.flatMap(option => ['-o', option]), '--', this.host,
-    ], { env, stdio: ['ignore', 'ignore', 'pipe'] });
+    ], { env: this.childEnv(env), stdio: ['ignore', 'ignore', 'pipe'] });
     let stderr = '';
     master.stderr.setEncoding('utf8').on('data', (chunk: string) => { stderr = (stderr + chunk).slice(-4096); });
     master.once('error', () => this.fail('SSH_UNAVAILABLE'));
@@ -107,7 +114,7 @@ export class LocalSshTunnel implements Tunnel {
     signal.throwIfAborted();
     const target = isIP(this.target.host) === 6 ? '[' + this.target.host + ']' : this.target.host;
     await run(ssh, ['-F', '/dev/null', '-S', control, '-O', 'forward', '-L',
-      forwarded + ':' + target + ':' + this.target.port, '--', this.host], { signal, maxBuffer: 8192 });
+      forwarded + ':' + target + ':' + this.target.port, '--', this.host], { env: this.childEnv(), signal, maxBuffer: 8192 });
     signal.throwIfAborted();
     this.passwordServer?.close();
     const server = this.server = createServer(socket => this.forward(socket, forwarded));
@@ -146,7 +153,6 @@ export class LocalSshTunnel implements Tunnel {
     await listen(server, socketPath, this.stop.signal);
     Object.assign(env, { SSH_ASKPASS: program, SSH_ASKPASS_REQUIRE: 'force',
       DB_MCP_ASKPASS_NODE: process.execPath, DB_MCP_ASKPASS_SOCKET: socketPath });
-    if (this.options.passwordRef?.startsWith('env:')) delete env[this.options.passwordRef.slice(4)];
   }
 
   private forward(local: Socket, forwarded: string): void {

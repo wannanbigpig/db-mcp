@@ -20,7 +20,7 @@ function reject(response: ServerResponse, status: number, message: string): void
   response.end(JSON.stringify({ jsonrpc: '2.0', id: null, error: { code: -32000, message } }));
 }
 
-export async function listenLocalMcp(port: number, token: string, maxRequestBytes: number, newServer: () => Server, onError: () => void) {
+export async function listenLocalMcp(port: number, token: string, maxRequestBytes: number, newServer: (onClose: () => void) => Server, onError: () => void) {
   const expectedToken = Buffer.from(token);
   const sessions = new Map<string, Session>();
   let origin: URL;
@@ -64,11 +64,10 @@ export async function listenLocalMcp(port: number, token: string, maxRequestByte
       if (method !== 'POST') return reject(response, 400, 'Mcp-Session-Id is required');
       if (sessions.size >= maxSessions) return reject(response, 503, 'MCP session limit reached');
       const id = randomUUID();
-      const server = newServer();
+      const server = newServer(() => { sessions.delete(id); });
       const transport = new StreamableHTTPServerTransport({ sessionIdGenerator: () => id, maxRequestBodySize: maxRequestBytes });
       session = { server, transport, posts: 0, lastUsed: Date.now() };
       sessions.set(id, session);
-      server.onclose = () => { sessions.delete(id); };
       try { await server.connect(transport); }
       catch (error) { await server.close(); throw error; }
     }

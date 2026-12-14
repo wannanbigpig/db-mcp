@@ -18,12 +18,12 @@ try {
     assert.ok(!/from\s+['"]zod\/v3['"]/.test(content), 'Legacy Zod runtime path in artifact: ' + filename);
     assert.ok(!/["'](?:password|passwd)["']\s*:\s*["'][^"']+["']/.test(content), 'Literal password in artifact: ' + filename);
   }
-  const pending = ['dist/index.js'], visited = new Set();
+  const pending = ['dist/index.js', 'dist/runtime/adapters/sqlite-process.js'], visited = new Set();
   while (pending.length) {
     const filename = pending.pop(); if (visited.has(filename)) continue; visited.add(filename);
     assert.ok(paths.has(filename), 'Missing executable module: ' + filename);
     const content = await readFile(filename, 'utf8');
-    for (const match of content.matchAll(/from\s+['"](\.[^'"]+)['"]/g)) pending.push(path.posix.normalize(path.posix.join(path.posix.dirname(filename), match[1])));
+    for (const match of content.matchAll(/(?:from\s+|import\(\s*)['"](\.[^'"]+)['"]/g)) pending.push(path.posix.normalize(path.posix.join(path.posix.dirname(filename), match[1])));
   }
   execFileSync('npm', ['install', '--ignore-scripts', '--no-audit', '--no-fund', '--prefix', dir, path.join(dir, pack.filename)], { stdio: ['ignore', 'pipe', 'pipe'] });
   const installedRoot = path.join(dir, 'node_modules', pack.name);
@@ -82,9 +82,12 @@ try {
   const client = JSON.parse(await readFile(generated.clientConfigPath, 'utf8'));
   assert.deepEqual(client.mcpServers['db-mcp'].args, [installedEntry, '--config', generated.configPath]);
   assert.ok(!JSON.stringify(client).includes('disposable-package-test-value'));
-  for (const engine of ['mysql', 'redis', 'mongodb']) {
-    const profile = await saveSetup({ engine, localDevelopment: true, host: 'localhost', port: 1,
-      ...(engine === 'redis' ? { redisDatabase: 0 } : { database: 'test', username: 'reader' }),
+  const [major, minor] = process.versions.node.split('.').map(Number);
+  const sqliteAvailable = major >= 24 || major === 23 && minor >= 11 || major === 22 && minor >= 16;
+  for (const engine of ['mysql', 'postgres', 'oracle', 'clickhouse', 'redis', 'mongodb', 'mariadb', 'elasticsearch', 'sqlite']) {
+    const profile = await saveSetup(engine === 'sqlite' ? { engine, filename: path.join(dir, 'offline.sqlite') } :
+      { engine, localDevelopment: true, host: 'localhost', port: 1,
+      ...(engine === 'redis' ? { redisDatabase: 0 } : { ...(engine !== 'elasticsearch' && { database: 'test' }), username: 'reader' }),
       password: 'disposable-package-test-value' }, path.join(dir, 'database-scope-' + engine), installedEntry);
     const saved = JSON.parse(await readFile(profile.configPath, 'utf8'));
     assert.deepEqual(saved.sources[0].access, {});
@@ -97,6 +100,20 @@ try {
       assert.equal(source.access.allowKeyspaceScan, false);
     }
     execFileSync(process.execPath, [installedEntry, '--config', profile.configPath, '--check'], { stdio: ['ignore', 'pipe', 'pipe'] });
+    if (engine === 'sqlite' && sqliteAvailable) {
+      // Exercise the child process in the installed package, outside the checkout.
+      const { DatabaseSync } = createRequire(installedEntry)('node:sqlite');
+      const db = new DatabaseSync(source.filename);
+      try { db.exec('CREATE TABLE reports(id INTEGER PRIMARY KEY); INSERT INTO reports VALUES(42)'); }
+      finally { db.close(); }
+      const { createReadAdapter } = await import(pathToFileURL(path.join(installedRoot, 'dist/runtime/adapters.js')).href);
+      const adapter = await createReadAdapter(source, parseV2Config(saved));
+      try {
+        await adapter.connect();
+        const query = adapter.read({ tool: 'select_rows', target: 'reports', limit: 1 }, AbortSignal.timeout(5000));
+        assert.deepEqual(await Array.fromAsync(query), [{ id: 42 }]);
+      } finally { await adapter.close(); }
+    }
   }
   try {
     execFileSync(process.execPath, [installedEntry, '--setup'], { stdio: ['ignore', 'pipe', 'pipe'] });

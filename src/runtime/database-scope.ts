@@ -2,10 +2,16 @@ import type { SourceConfig } from '../config/v2.js';
 import { SafeError } from './errors.js';
 import { ListRow } from './pagination.js';
 
+export const mysqlIdentifierPattern = /^(?!(?:__proto__|constructor|prototype)$)[A-Za-z0-9_$]{1,128}$/;
 const mysqlDatabaseCharacters = '[A-Za-z0-9_$-]{1,128}';
 export const mysqlDatabaseDiscoveryPattern = '^' + mysqlDatabaseCharacters + '$';
 export const mysqlDatabasePattern = new RegExp('^(?!(?:__proto__|constructor|prototype)$)' + mysqlDatabaseCharacters + '$');
+// Oracle Net uses NETWORK_NAME (up to 512 characters), including dot-separated service domains.
+export const oracleServiceNamePattern = /^(?=.{1,512}$)(?!(?:__proto__|constructor|prototype)$)[A-Za-z0-9_$-]+(?:\.[A-Za-z0-9_$-]+)*$/;
 export const mongoDatabasePattern = /^[A-Za-z0-9_-]{1,64}$/;
+// Source configuration and tools use exact, quoted identifiers within PostgreSQL's 63-byte limit.
+export const postgresIdentifierPattern = /^(?!(?:__proto__|constructor|prototype)$)[A-Za-z_][A-Za-z0-9_$]{0,62}$/;
+export const postgresSchemaPattern = /^(?!pg_|information_schema$)(?!(?:__proto__|constructor|prototype)$)[A-Za-z_][A-Za-z0-9_$]{0,62}$/;
 export type Database = string | number;
 
 export function databaseKey(value: Database): Database {

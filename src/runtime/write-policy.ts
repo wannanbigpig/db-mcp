@@ -1,17 +1,19 @@
 import type { SourceConfig } from '../config/v2.js';
+import { authorizeElasticWrite, type ElasticWritePlan } from './elasticsearch-policy.js';
 import { SafeError } from './errors.js';
 import { mongoCollectionPattern, mysqlIdentifierPattern, sourceAllows } from './tool-catalog.js';
 import { databaseKey, resolveDatabase } from './database-scope.js';
 
 type WriteTarget = { tool: string; sourceId: string; target: string };
-type VersionedWritePlan<E extends 'mysql' | 'mongodb'> = WriteTarget & {
+type VersionedWritePlan<E extends 'mysql' | 'mariadb' | 'sqlite' | 'mongodb'> = WriteTarget & {
   engine: E; database?: string; key: Record<string, unknown>; versionColumn: string;
 } & (
   | { action: 'insert'; values: Record<string, unknown>; expectedVersion?: never }
   | { action: 'update'; values: Record<string, unknown>; expectedVersion: number }
   | { action: 'delete'; values?: never; expectedVersion: number }
 );
-export type MysqlWritePlan = VersionedWritePlan<'mysql'>;
+export type MysqlWritePlan = VersionedWritePlan<'mysql'> | VersionedWritePlan<'mariadb'>;
+export type SqliteWritePlan = VersionedWritePlan<'sqlite'>;
 export type MongoWritePlan = VersionedWritePlan<'mongodb'>;
 export const mongoInitialVersion = 0;
 export const mongoVersionIncrement = 1;
@@ -22,14 +24,14 @@ export type RedisWritePlan = WriteTarget & { engine: 'redis'; database?: number 
   | { action: 'replace'; value: string; ttl: RedisTtl; expectedValue: string; expectedTtl: RedisExpectedTtl }
   | { action: 'delete'; value?: never; ttl?: never; expectedValue: string; expectedTtl: RedisExpectedTtl }
 );
-export type WritePlan = MysqlWritePlan | MongoWritePlan | RedisWritePlan;
+export type WritePlan = MysqlWritePlan | SqliteWritePlan | MongoWritePlan | RedisWritePlan | ElasticWritePlan;
 export type WriteOutcome = { state: 'not_started' | 'success' | 'failed' | 'unknown_outcome';
   code?: string; directAffected?: number; effect?: 'inserted' | 'updated' | 'deleted' | 'no_change'; version?: number };
 export type MysqlStatement = { sql: string; params: unknown[] };
 export type WritePreview = { fingerprint: string; condition: 'match' | 'missing' | 'conflict'; mysqlStatement?: MysqlStatement };
-// Call immediately before the first mutating command, before marking it sent.
-// The synchronous gate can reject without DML after asynchronous driver setup.
-export interface WriteHooks { sent(): void }
+// Refresh permissions after asynchronous driver setup. Keep sent() synchronous
+// with the first mutating command so cancellation has a precise boundary.
+export interface WriteHooks { beforeSend?(): Promise<void>; sent(): void }
 export interface WriteAdapter {
   preview(plan: WritePlan, signal: AbortSignal): Promise<WritePreview>;
   write(plan: WritePlan, fingerprint: string, signal: AbortSignal, hooks: WriteHooks): Promise<WriteOutcome>;
@@ -40,8 +42,11 @@ export function authorizeWrite(source: SourceConfig, tool: string, input: Record
   const database = resolveDatabase(source, input.database);
   const action = input.action as WritePlan['action'];
   const permission = action === 'create' ? 'insert' : action === 'replace' ? 'update' : action;
-  if (!source.writes.actions.includes(permission) ||
-      source.writes.excludeDatabases?.some(entry => databaseKey(entry) === databaseKey(database))) throw new SafeError('SCOPE_DENIED');
+  if (!source.writes.actions.includes(permission)) throw new SafeError('SCOPE_DENIED');
+  if (source.engine === 'elasticsearch') return authorizeElasticWrite(source, tool, input);
+  if (source.engine !== 'sqlite' && source.writes.excludeDatabases?.some(entry => databaseKey(entry) === databaseKey(database))) {
+    throw new SafeError('SCOPE_DENIED');
+  }
   if (source.engine === 'redis') {
     const key = input.key as string, writes = source.writes;
     if (typeof key !== 'string' || !['create', 'replace', 'delete'].includes(action) ||
@@ -70,24 +75,30 @@ export function authorizeWrite(source: SourceConfig, tool: string, input: Record
     }
     throw new SafeError('INVALID_ARGUMENT');
   }
-  const target = input[source.engine === 'mysql' ? 'table' : 'collection'];
-  const pattern = source.engine === 'mysql' ? mysqlIdentifierPattern : mongoCollectionPattern;
+  const target = input[source.engine === 'mongodb' ? 'collection' : 'table'];
+  const pattern = source.engine === 'mongodb' ? mongoCollectionPattern : mysqlIdentifierPattern;
   const versionColumn = source.writes.versionColumn;
   if (typeof target !== 'string' || !pattern.test(target) || !['insert', 'update', 'delete'].includes(action) ||
       Object.entries(source.writes.excludeTables ?? {}).some(([db, tables]) => databaseKey(db) === databaseKey(database) &&
-        tables.some(table => table.toLowerCase() === target.toLowerCase()))) throw new SafeError('SCOPE_DENIED');
+        tables?.some(table => table.toLowerCase() === target.toLowerCase()))) throw new SafeError('SCOPE_DENIED');
   const key = input.key as Record<string, unknown>;
   const keys = Object.keys(key ?? {});
   if (!keys.length || keys.length > 8 || keys.some(name => !mysqlIdentifierPattern.test(name) || name === versionColumn || key[name] == null) ||
       (source.engine === 'mongodb' && (keys.length !== 1 || keys[0] !== '_id'))) throw new SafeError('INVALID_ARGUMENT');
   const values = input.values as Record<string, unknown> | undefined;
   const fields = Object.keys(values ?? {});
+  // A lossy conversion would bind different text from the approved row or key.
+  if ((source.engine === 'mariadb' || source.engine === 'sqlite') &&
+      [...Object.values(key), ...Object.values(values ?? {})].some(value =>
+        typeof value === 'string' && Buffer.from(value).toString('utf8') !== value)) {
+    throw new SafeError('INVALID_ARGUMENT');
+  }
   if (action === 'delete' ? values !== undefined : !fields.length || fields.length > 32) throw new SafeError('INVALID_ARGUMENT');
   if (fields.some(name => !mysqlIdentifierPattern.test(name) || name === versionColumn || keys.includes(name) ||
       (source.engine === 'mongodb' && !/^[A-Za-z_][A-Za-z0-9_]*$/.test(name)))) throw new SafeError('SCOPE_DENIED');
   if (source.access.readScope === 'allowlist') {
-    const targets = source.engine === 'mysql' ? source.access.tables : source.access.collections;
-    const readable = source.engine === 'mysql' ? source.access.columns : source.access.fields;
+    const targets = source.engine === 'mongodb' ? source.access.collections : source.access.tables;
+    const readable = source.engine === 'mongodb' ? source.access.fields : source.access.columns;
     if (!targets.includes(target)) throw new SafeError('SCOPE_DENIED');
     if (Object.hasOwn(readable, target)) {
       const allowed = readable[target];
@@ -101,5 +112,5 @@ export function authorizeWrite(source: SourceConfig, tool: string, input: Record
     action === 'update' && values ? { action, values, expectedVersion: input.expectedVersion as number } :
     action === 'delete' ? { action, expectedVersion: input.expectedVersion as number } : undefined;
   if (!changes) throw new SafeError('INVALID_ARGUMENT');
-  return source.engine === 'mysql' ? { ...identity, ...changes, engine: 'mysql' } : { ...identity, ...changes, engine: 'mongodb' };
+  return { ...identity, ...changes, engine: source.engine };
 }

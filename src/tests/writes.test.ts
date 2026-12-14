@@ -111,9 +111,13 @@ test('the maximum safe integer version is valid for compare-and-delete', () => {
 });
 
 test('writes require a journal and exactly one explicit action list', () => {
+  const revoked = configuration('/tmp/db-mcp-explicit-write-test');
+  Reflect.deleteProperty(revoked.sources[0], 'writes');
+  const readOnly = parseV2Config(revoked);
+  assert.equal(readOnly.instance.journal, undefined);
+  assert.equal(readOnly.sources[0].writes, undefined);
   for (const change of [
     (input: ReturnType<typeof configuration>) => Reflect.deleteProperty(input.instance, 'journal'),
-    (input: ReturnType<typeof configuration>) => Reflect.deleteProperty(input.sources[0], 'writes'),
     (input: ReturnType<typeof configuration>) => { input.sources[0].writes.actions = []; },
     (input: ReturnType<typeof configuration>) => { input.sources[0].writes.actions.push('update'); },
     (input: ReturnType<typeof configuration>) => Object.assign(input.sources[0].access, { tier: 'read_write' }),
@@ -467,15 +471,28 @@ test('concurrent commits execute once; uncertainty blocks while saving and late 
   } finally { resume(); complete({ state: 'success' }); await f.cleanup(); }
 });
 
-test('cancelled application queue never submits a delayed write', async () => {
+test('cancelled application queue never submits a delayed write', { timeout: 10000 }, async t => {
+  // A slow journal sync can otherwise expire the preview or pending record
+  // before the commit ever queues. Advance the deadline only once it queues.
+  const realTimeout = setTimeout;
+  t.mock.timers.enable({ apis: ['setTimeout'] });
   let writes = 0, release: () => void = () => {};
   const f = await fixture({ preview: async () => ({ fingerprint: 'fixed', condition: 'match' }), write: async () => { writes++; return { state: 'success' }; } }, 30);
   try {
     const id = await f.prepare();
     const blocked = f.registry.globalLimiter.run(() => new Promise<void>(resolve => { release = resolve; }));
-    const result = JSON.parse((await f.dispatcher.call('commit_write', { sourceId: 'mysql', operationId: id })).content[0].text);
+    const commit = f.dispatcher.call('commit_write', { sourceId: 'mysql', operationId: id });
+    const deadline = Date.now() + 3000;
+    while (!f.registry.globalLimiter.snapshot().queued && Date.now() < deadline) await new Promise(resolve => realTimeout(resolve, 5));
+    t.mock.timers.tick(29);
+    assert.equal(f.registry.globalLimiter.snapshot().queued, 1);
+    t.mock.timers.tick(1);
+    const result = JSON.parse((await commit).content[0].text);
     assert.equal(result.state, 'not_started');
-    release(); await blocked; await new Promise(resolve => setTimeout(resolve, 10)); assert.equal(writes, 0);
+    assert.equal(result.code, 'REQUEST_CANCELLED');
+    assert.equal(f.registry.globalLimiter.snapshot().queued, 0);
+    assert.equal(f.registry.get('mysql').limiter.snapshot().queued, 0);
+    release(); await blocked; await new Promise(resolve => realTimeout(resolve, 10)); assert.equal(writes, 0);
   } finally { release(); await f.cleanup(); }
 });
 

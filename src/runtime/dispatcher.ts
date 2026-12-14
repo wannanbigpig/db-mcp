@@ -3,22 +3,24 @@ import type { CallToolResult } from '@modelcontextprotocol/sdk/types.js';
 import { SourceRegistry } from './sources.js';
 import { definitions, catalog, sourceToolMetadata } from './tool-catalog.js';
 import { authorize, type ReadPlan } from './policy.js';
-import { clientErrorDetails, readError, SafeError, safeError } from './errors.js';
+import { clientErrorDetails, connectionError, readError, SafeError, safeError } from './errors.js';
 import { raceWithAbort } from '../utils/async.js';
 import type { ConfigReload } from './config-reload.js';
 import type { Operations, RequestApproval } from './operations.js';
-import { ListCursors, ListProgress, ListRow, supportsPagination, type ListPosition } from './pagination.js';
+import { ListCursors, ListProgress, ListRow, OversizedItem, supportsPagination, type ListPosition } from './pagination.js';
 import { previewMysqlSql } from './mysql-select-sql.js';
+import { previewPostgresSql } from './relational-select-sql.js';
+import { readTableDescription, tableDescriptionSections } from './table-description.js';
 
 type TextResult = CallToolResult & { content: Array<{ type: 'text'; text: string }> };
 type TruncationReason = 'item_bytes' | 'response_bytes' | 'row_limit' | 'scan_pages';
-const singleResultTools = new Set(['mysql_explain', 'mongodb_find_one', 'redis_get', 'redis_get_range', 'redis_type', 'redis_memory_usage']);
+const singleResultTools = new Set(['ping', 'es_get_document', 'es_count', 'es_cluster_health', 'mysql_explain', 'mongodb_find_one', 'redis_get', 'redis_get_range', 'redis_type', 'redis_memory_usage']);
 const sqlApprovalTimeoutMs = 60_000;
 
 export type AuditEvent = { requestId: string; timestamp?: string; operationId?: string; sourceId?: string;
   tool: string; outcome: string; durationMs: number; rows?: number; directAffected?: number };
 export type AuditSink = (event: AuditEvent) => void;
-type SourceChoice = ReturnType<SourceRegistry['list']>[number] & { defaultDatabase: string | number };
+type SourceChoice = ReturnType<SourceRegistry['listSupported']>[number] & { defaultDatabase: string | number };
 export type RequestSourceSelection = (choices: readonly SourceChoice[], signal: AbortSignal) => Promise<string>;
 
 export function jsonSafe(value: unknown): string {
@@ -51,30 +53,48 @@ function checkShape(value: unknown, depth = 0): void {
 }
 
 export class Dispatcher {
-  private readonly cursors = new ListCursors();
-  private selectedSourceId?: string;
+  private readonly cursorSets = new WeakMap<object, ListCursors>();
+  private selected?: { id: string; revoked: AbortSignal };
   private pendingSelection?: { owner: AbortSignal; result: Promise<string> };
 
-  constructor(private readonly registry: SourceRegistry, private readonly audit: AuditSink = () => {}, private readonly operations?: Operations,
+  constructor(private readonly registry: SourceRegistry, private readonly audit: AuditSink = () => {}, private readonly fixedOperations?: Operations,
     private readonly configReload?: ConfigReload) {}
 
-  tools() { return catalog(this.registry.config.sources); }
+  private get operations() { return this.configReload ? this.configReload.operations : this.fixedOperations; }
+  private get selectedSourceId() { return this.selected?.revoked.aborted ? undefined : this.selected?.id; }
+
+  // A continuation is only valid for the source (or roster) that produced it.
+  private cursors(owner: object) {
+    let set = this.cursorSets.get(owner);
+    if (!set) this.cursorSets.set(owner, set = new ListCursors());
+    return set;
+  }
+
+  tools() { return catalog(this.registry.listSupported().map(source => this.registry.get(source.id).config)); }
+
+  onToolsChanged(listener: () => void) { return this.configReload?.onToolsChanged(listener); }
+
+  async refreshTools() {
+    await this.configReload?.refresh();
+    return this.tools();
+  }
 
   private errorMessage(error: SafeError): string {
     if (!error.code.startsWith('SOURCE_SELECTION_') && error.details?.reason !== 'source_selection_cancelled') return error.message;
     // IDs are ASCII. Reserve space for the error envelope even on small response budgets.
     let listed = '';
-    for (const { id } of this.registry.list()) {
+    for (const { id } of this.registry.listSupported()) {
       const entry = listed ? ', ' + id : id;
       if (listed.length + entry.length > 512) return error.message + '\n可选数据源（部分）：' + listed + '。完整列表请调用 list_sources。';
       listed += entry;
     }
-    return error.message + '\n可选数据源：' + listed;
+    return listed ? error.message + '\n可选数据源：' + listed : error.message;
   }
 
   private sourcePage(input: Record<string, unknown>): TextResult {
     const scope = 'list_sources';
-    const start = typeof input.cursor === 'string' ? this.cursors.decode(scope, input.cursor) as number : 0;
+    const cursors = this.cursors(this.registry.rosterVersion);
+    const start = typeof input.cursor === 'string' ? cursors.decode(scope, input.cursor) as number : 0;
     const sources = this.registry.list();
     const maxBytes = 160 * 1024;
     const configReloadError = this.configReload?.error;
@@ -84,11 +104,11 @@ export class Dispatcher {
       ...(configReloadError ? { configReloadError } : {}),
     });
     const items: unknown[] = [];
-    let bytes = Buffer.byteLength(JSON.stringify(response(page([], this.cursors.encode(scope, sources.length)), maxBytes)));
+    let bytes = Buffer.byteLength(JSON.stringify(response(page([], cursors.encode(scope, sources.length)), maxBytes)));
     const end = Math.min(sources.length, start + ((input.limit as number | undefined) ?? 50));
     for (let index = start; index < end; index++) {
       const source = sources[index];
-      const item = { ...source, ...sourceToolMetadata(this.registry.get(source.id).config) };
+      const item = source.status === 'unsupported' ? source : { ...source, ...sourceToolMetadata(this.registry.get(source.id).config) };
       // The page's JSON is itself inside a JSON string in the MCP response.
       bytes += Buffer.byteLength(JSON.stringify(jsonSafe(item))) - 2 + (items.length ? 1 : 0);
       if (bytes > maxBytes) break;
@@ -96,7 +116,7 @@ export class Dispatcher {
     }
     if (!items.length && start < sources.length) throw new SafeError('BUDGET_EXCEEDED', { reason: 'response_too_large' });
     const next = start + items.length;
-    return response(page(items, next < sources.length ? this.cursors.encode(scope, next) : undefined), maxBytes);
+    return response(page(items, next < sources.length ? cursors.encode(scope, next) : undefined), maxBytes);
   }
 
   private async selectSource(signal: AbortSignal, requestSelection?: RequestSourceSelection): Promise<string> {
@@ -111,20 +131,27 @@ export class Dispatcher {
         if (!owner.aborted || error !== owner.reason) throw error;
       }
     }
-    const choices = this.registry.list().map(source => ({
+    const choices = this.registry.listSupported().map(source => ({
       ...source, defaultDatabase: this.registry.get(source.id).config.database,
     }));
-    if (choices.length === 1) return this.selectedSourceId = choices[0].id;
+    const versions = new Map(choices.map(({ id }) => [id, this.registry.get(id).revoked]));
+    const choose = (id: string) => {
+      const revoked = versions.get(id);
+      if (!revoked || revoked.aborted) throw new SafeError('SOURCE_SELECTION_REQUIRED');
+      this.selected = { id, revoked };
+      return id;
+    };
+    if (choices.length === 1) return choose(choices[0].id);
+    if (!choices.length) throw this.registry.unsupportedSourceError() ?? new SafeError('SOURCE_SELECTION_REQUIRED');
     if (!requestSelection) throw new SafeError('SOURCE_SELECTION_UNAVAILABLE');
     const form = Promise.resolve().then(() => {
       signal.throwIfAborted();
       return requestSelection(choices, signal);
     });
-    const result = raceWithAbort(form, signal).then(selected => {
+    const result = raceWithAbort(form, signal).then(async selected => {
+      await this.configReload?.recheck();
       signal.throwIfAborted();
-      if (!choices.some(source => source.id === selected)) throw new SafeError('SOURCE_SELECTION_REQUIRED');
-      this.selectedSourceId = selected;
-      return selected;
+      return choose(selected);
     }).finally(() => { this.pendingSelection = undefined; });
     this.pendingSelection = { owner: signal, result };
     return result;
@@ -136,16 +163,22 @@ export class Dispatcher {
     if (await this.selectSource(signal, requestSelection) !== sourceId) throw new SafeError('SOURCE_SELECTION_MISMATCH');
   }
 
-  private async approveMysqlSql(sourceId: string, database: string | number, query: NonNullable<ReadPlan['mysqlSql']>,
+  private async approveSql(sourceId: string, database: string | number, plan: ReadPlan,
     callerSignal: AbortSignal, requestApproval?: RequestApproval): Promise<void> {
     callerSignal.throwIfAborted();
     if (!requestApproval) throw new SafeError('APPROVAL_UNAVAILABLE', { reason: 'sql_approval_unavailable' });
     const deadline = AbortSignal.timeout(sqlApprovalTimeoutMs);
     const signal = AbortSignal.any([callerSignal, deadline]);
-    const sql = previewMysqlSql(query.text, query.placeholderOffsets, query.params);
-    const details = JSON.stringify({ sourceId, database, sql }, null, 2)
+    const engine = this.registry.get(sourceId).config.engine;
+    const postgres = plan.postgresSql;
+    const native = plan.relationalSql;
+    const bound = engine === 'sqlite' ? plan.mysqlSql : native;
+    const sql = bound ? bound.text : postgres ? previewPostgresSql(postgres.text, postgres.placeholderOffsets, postgres.params) :
+      previewMysqlSql(plan.mysqlSql!.text, plan.mysqlSql!.placeholderOffsets, plan.mysqlSql!.params);
+    const details = JSON.stringify({ sourceId, database, ...(postgres || native ? { schema: plan.schema } : {}), sql, ...(bound && { params: bound.params }) }, null, 2)
       .replace(/[\p{Bidi_Control}\u2028\u2029]/gu, char => '\\u' + char.charCodeAt(0).toString(16).padStart(4, '0'));
-    const message = '请核对以下 MySQL 只读查询预览并决定是否执行。\n' + details;
+    const dialect = engine === 'sqlite' ? 'SQLite' : engine === 'mariadb' ? 'MariaDB' : 'MySQL';
+    const message = '请核对以下 ' + (native?.engine ?? (postgres ? 'PostgreSQL' : dialect)) + ' 只读查询预览并决定是否执行。\n' + details;
     let decision;
     try {
       decision = await raceWithAbort(requestApproval(message, signal, sqlApprovalTimeoutMs, 'mysql_sql'), signal);
@@ -175,12 +208,25 @@ export class Dispatcher {
     if (callerSignal?.aborted) cancel();
     try {
       if (!tool) throw new SafeError('SCOPE_DENIED');
-      if (tool.requiresWrite && !this.operations) throw new SafeError('SCOPE_DENIED');
-      checkShape(args);
-      if (Buffer.byteLength(jsonSafe(args ?? {})) > this.registry.config.instance.budgets.maxRequestBytes) {
-        throw new SafeError('BUDGET_EXCEEDED', { reason: 'request_too_large' });
+      if (this.configReload) await this.configReload.refresh();
+      controller.signal.throwIfAborted();
+      const operations = this.operations;
+      const deniedWrite = tool.requiresWrite && !operations;
+      const sourceScoped = Object.hasOwn(tool.schema.shape, 'sourceId');
+      const rawSourceId = sourceScoped && args && typeof args === 'object' && Object.hasOwn(args, 'sourceId') ?
+        (args as { sourceId: unknown }).sourceId : undefined;
+      if (!deniedWrite) {
+        checkShape(args);
+        if (Buffer.byteLength(jsonSafe(args ?? {})) > this.registry.config.instance.budgets.maxRequestBytes) {
+          throw new SafeError('BUDGET_EXCEEDED', { reason: 'request_too_large' });
+        }
       }
-      if (Object.hasOwn(tool.schema.shape, 'sourceId') &&
+      if (typeof rawSourceId === 'string') {
+        const unsupported = this.registry.unsupportedSourceError(rawSourceId);
+        if (unsupported) { sourceId = rawSourceId; throw unsupported; }
+      }
+      if (deniedWrite) throw new SafeError('SCOPE_DENIED');
+      if (sourceScoped &&
           (args == null || (typeof args === 'object' && !Array.isArray(args) && !Object.hasOwn(args, 'sourceId')))) {
         throw new SafeError('SOURCE_SELECTION_REQUIRED');
       }
@@ -210,8 +256,6 @@ export class Dispatcher {
         throw new SafeError('INVALID_ARGUMENT', { path, reason });
       }
       const input = parsed.data as Record<string, unknown>;
-      if (this.configReload) await this.configReload.refresh();
-      controller.signal.throwIfAborted();
       if (name === 'select_source') {
         sourceId = await this.selectSource(controller.signal, requestSelection);
         this.emit({ requestId, sourceId, tool: name, outcome: 'success', durationMs: Date.now() - started });
@@ -219,23 +263,28 @@ export class Dispatcher {
       }
       if (name === 'list_sources' || name === 'server_runtime_status') {
         const result = name === 'list_sources' ? this.sourcePage(input) :
-          response({ tier: this.operations ? 'read_write' : 'read_only', concurrency: this.registry.globalLimiter.snapshot(),
+          response({ tier: operations ? 'read_write' : 'read_only', concurrency: this.registry.globalLimiter.snapshot(),
             connections: this.registry.connectionStatus(),
             ...(this.configReload?.error ? { configReloadError: this.configReload.error } : {}),
-            ...(this.operations ? { journalHealthy: this.operations.journal.healthy(), writeBlockedSources: this.operations.blockedSources() } : {}) });
+            ...(operations ? { journalHealthy: operations.journal.healthy(), writeBlockedSources: operations.blockedSources() } : {}) });
         this.emit({ requestId, tool: name, outcome: 'success', durationMs: Date.now() - started });
         return result;
       }
       const source = this.registry.get(input.sourceId as string);
       sourceId = source.config.id;
-      const requireSelection = () => this.requireSelectedSource(source.config.id, controller.signal, requestSelection);
+      const authorized = AbortSignal.any([controller.signal, source.revoked]);
+      const requireSelection = async () => {
+        await this.requireSelectedSource(source.config.id, authorized, requestSelection);
+        authorized.throwIfAborted();
+      };
       if (tool.requiresWrite) {
         if (Buffer.byteLength(jsonSafe(input)) > source.config.budgets.maxRequestBytes) {
           throw new SafeError('BUDGET_EXCEEDED', { reason: 'request_too_large' });
         }
-        const data = name === 'operation_status' ? this.operations!.status(sourceId, input.operationId as string) :
-          name === 'commit_write' ? await this.operations!.commit(sourceId, input.operationId as string, controller.signal, requestApproval, requireSelection) :
-          await this.operations!.prepare(name, input, controller.signal, requireSelection);
+        const data = name === 'operation_status' ? operations!.status(sourceId, input.operationId as string) :
+          name === 'commit_write' ? await operations!.commit(sourceId, input.operationId as string, controller.signal, requestApproval, requireSelection) :
+          await operations!.prepare(name, input, controller.signal, requireSelection);
+        if (name !== 'commit_write') source.revoked.throwIfAborted();
         const result = response(data, source.config.budgets.maxResponseBytes);
         this.emit({ requestId, sourceId, tool: name, outcome: typeof data === 'object' && data && 'state' in data ? String(data.state) : 'success',
           ...(typeof data === 'object' && data && 'operationId' in data && typeof data.operationId === 'string' ? { operationId: data.operationId } : {}),
@@ -245,23 +294,37 @@ export class Dispatcher {
       const plan = authorize(source.config, name, input);
       const budgets = source.config.budgets;
       if (Buffer.byteLength(jsonSafe(input)) > budgets.maxRequestBytes) throw new SafeError('BUDGET_EXCEEDED', { reason: 'request_too_large' });
-      const listScope = supportsPagination(name) ? JSON.stringify([name, sourceId, plan.database ?? source.config.database, plan.target, plan.prefix]) : undefined;
-      if (listScope && typeof input.cursor === 'string') plan.position = this.cursors.decode(listScope, input.cursor);
+      const sections = name === 'describe_table' && Array.isArray(input.include) ?
+        tableDescriptionSections(source.config, input.include) : undefined;
+      const listScope = supportsPagination(name) ? JSON.stringify([name, sourceId, plan.database ?? source.config.database,
+        plan.target, plan.prefix, ...(plan.schema === undefined ? [] : [plan.schema]),
+        ...(sections ? [sections.map(section => section.kind)] : [])]) : undefined;
+      if (listScope && typeof input.cursor === 'string') plan.position = this.cursors(source).decode(listScope, input.cursor);
       await requireSelection();
-      if (plan.mysqlSql) await this.approveMysqlSql(sourceId, plan.database ?? source.config.database, plan.mysqlSql, controller.signal, requestApproval);
-      const lease = await this.registry.acquire(sourceId, controller.signal);
+      if (plan.mysqlSql || plan.postgresSql || plan.relationalSql) {
+        await this.approveSql(sourceId, plan.database ?? source.config.database, plan, authorized, requestApproval);
+        await this.configReload?.recheck();
+        authorized.throwIfAborted();
+      }
+      const lease = await this.registry.acquire(sourceId, authorized, source, name === 'ping');
+      const probed = name === 'ping' && lease.freshlyConnected;
       releaseConnection = lease.release;
       const { connection } = lease;
       const sourceUnavailable = () => new SafeError('SOURCE_UNAVAILABLE', {
         reason: source.status === 'reconnecting' ? 'source_reconnecting' :
           source.status === 'ready' ? 'source_connection_lost' : 'source_unavailable',
       });
-      const signal = AbortSignal.any([controller.signal, connection.signal]);
+      const signal = AbortSignal.any([authorized, connection.signal]);
       const checkConnection = () => {
-        if (connection.signal.aborted) throw sourceUnavailable();
+        source.revoked.throwIfAborted();
+        if (connection.signal.aborted) {
+          const failure = connection.signal.reason;
+          if (name === 'ping' && failure instanceof SafeError && failure.code !== 'SOURCE_UNAVAILABLE') throw failure;
+          throw sourceUnavailable();
+        }
       };
-      const deadline = Date.now() + budgets.queryTimeoutMs;
-      timer = setTimeout(expire, budgets.queryTimeoutMs);
+      const deadline = Date.now() + lease.queryTimeoutMs;
+      timer = setTimeout(expire, lease.queryTimeoutMs);
       const rows: Array<{ json: string; wireBytes: number; next?: ListPosition }> = [];
       const envelopeBytes = readEnvelopeBytes();
       let rowBytes = 0;
@@ -273,11 +336,18 @@ export class Dispatcher {
         if (Date.now() >= deadline) throw timeoutError();
       };
       const execute = async () => {
+        if (!probed && this.configReload) await this.configReload.recheck();
         check();
-        for await (const item of connection.adapter.read(plan, signal)) {
+        // connect() already performed the driver's live probe on this acquisition.
+        // A ready adapter alone proves nothing, so reusing it always probes again.
+        const stream = probed ? [{ ok: true }] :
+          sections ? readTableDescription(connection.adapter, plan, sections, source.config.engine, signal) :
+          connection.adapter.read(plan, signal);
+        for await (const item of stream) {
           check();
           if (item instanceof ListProgress) { progress = item.next; reason = item.reason; break; }
           if (rows.length >= plan.limit) { reason = 'row_limit'; break; }
+          if (item instanceof OversizedItem) { reason = 'item_bytes'; break; }
           const row = item instanceof ListRow ? item : undefined;
           const json = jsonSafe(row ? row.value : item);
           if (Buffer.byteLength(json) > budgets.maxItemBytes) { reason = 'item_bytes'; break; }
@@ -292,15 +362,22 @@ export class Dispatcher {
           }
         }
       };
-      // Both limiters remain held until the real adapter operation settles, even after timeout.
-      const operation = this.registry.globalLimiter.runCancellable(execute, signal, budgets.queueTimeoutMs, source.limiter).finally(lease.release);
-      releaseConnection = undefined;
+      // Keep the lease through the final permission check. Normal idle eviction
+      // must not invalidate a completed query while another source waits.
+      const operation = lease.run(execute, signal);
       try { await raceWithAbort(operation, signal); }
-      catch (error) { checkConnection(); throw readError(error, source.config.engine); }
+      catch (error) {
+        // Cancellation can return before the adapter has finished cleanup.
+        releaseConnection = undefined;
+        void operation.then(lease.release, lease.release);
+        checkConnection();
+        throw name === 'ping' ? connectionError(error, source.config.engine) : readError(error, source.config.engine);
+      }
+      if (this.configReload) await this.configReload.recheck();
       check();
       const continuation = () => {
         const position = progress ?? rows.at(-1)?.next;
-        return reason && listScope && position !== undefined ? this.cursors.encode(listScope, position) : undefined;
+        return reason && listScope && position !== undefined ? this.cursors(source).encode(listScope, position) : undefined;
       };
       let nextCursor = continuation();
       while (reason && readEnvelopeBytes(reason, nextCursor) + rowBytes > budgets.maxResponseBytes) {

@@ -96,7 +96,7 @@ test('omitting read restrictions defaults every engine to database-wide reads wi
     assert.equal(plan.fields, undefined);
     if (source.engine === 'mysql') { assert.deepEqual(source.access.tables, []); assert.deepEqual(source.access.columns, {}); }
     else if (source.engine === 'mongodb') { assert.deepEqual(source.access.collections, []); assert.deepEqual(source.access.fields, {}); }
-    else { assert.deepEqual(source.access.keyPrefixes, []); assert.equal(source.access.allowKeyspaceScan, false); }
+    else { assert.equal(source.engine, 'redis'); assert.deepEqual(source.access.keyPrefixes, []); assert.equal(source.access.allowKeyspaceScan, false); }
   }
 });
 

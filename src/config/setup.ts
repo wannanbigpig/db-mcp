@@ -6,19 +6,24 @@ import path from 'node:path';
 import { createInterface } from 'node:readline';
 import { PassThrough, Writable } from 'node:stream';
 import { StringDecoder } from 'node:string_decoder';
-import { parseV2Config, type V2Config } from './v2.js';
+import { defaultRelationalSchema, isCatalogEngine, parseV2Config, secretRef, type V2Config } from './v2.js';
 import { createReadAdapter, readCAFile, validateMongoURI } from '../runtime/adapters.js';
+import { elasticFieldPattern, elasticIndexPattern } from '../runtime/elasticsearch-policy.js';
 import { SafeError } from '../runtime/errors.js';
-import { mongoDatabasePattern, mysqlDatabasePattern } from '../runtime/database-scope.js';
+import { mongoDatabasePattern, mysqlDatabasePattern, oracleServiceNamePattern, postgresSchemaPattern, postgresIdentifierPattern } from '../runtime/database-scope.js';
 
 type SetupSshAuth = { method: 'password'; password: string } |
   { method: 'private_key'; privateKeyFile: string; passphrase?: string };
 export type SetupAnswers = {
-  engine: 'mysql' | 'redis' | 'mongodb'; localDevelopment: boolean; host: string; port: number;
-  database?: string; username: string; password: string; objects?: Array<{ name: string; fields: string[] }>;
+  engine: Exclude<V2Config['sources'][number]['engine'], 'sqlite'>; localDevelopment: boolean; host: string; port: number;
+  database?: string; schema?: string; username: string; password: string; objects?: Array<{ name: string; fields: string[] }>;
   keyPrefixes?: string[]; readScope?: 'database' | 'allowlist'; caFile?: string; authSource?: string; redisDatabase?: number;
+  certFile?: string; keyRef?: string; passphraseRef?: string;
   ssh?: { host: string; password?: string } |
     { host: string; port: number; username: string; hostKeySha256: string; auth: SetupSshAuth };
+};
+type SetupInput = SetupAnswers | {
+  engine: 'sqlite'; filename: string; objects?: SetupAnswers['objects']; readScope?: SetupAnswers['readScope'];
 };
 type SetupResult = { configPath: string; clientConfigPath: string };
 const packageInfo = createRequire(import.meta.url)('../../package.json') as { name: string; version: string };
@@ -40,6 +45,7 @@ export interface SetupPrompt {
   readonly signal?: AbortSignal;
 }
 export function defaultSetupDirectory(): string { return path.join(homedir(), '.config', 'db-mcp'); }
+const defaultPorts = { mysql: 3306, mariadb: 3306, elasticsearch: 9200, redis: 6379, mongodb: 27017, postgres: 5432, oracle: 1521, clickhouse: 8123 };
 const loopback = (host: string) => ['localhost', '127.0.0.1', '::1'].includes(host);
 const validHost = (value: string) => value.length <= 253 && (isIP(value) !== 0 ||
   /^(?=.{1,253}$)[A-Za-z0-9](?:[A-Za-z0-9.-]*[A-Za-z0-9])?$/.test(value));
@@ -51,12 +57,23 @@ const prefix = (value: string) => value.length > 0 && value.length <= 128 && !/[
 const passwordValid = (value: string) => value.length > 0 && Buffer.byteLength(value) <= 65536 && !/[\0\r\n]/.test(value);
 
 // The wizard translates answers into a read-only configuration.
-export function createSetupConfig(answers: SetupAnswers, secretPath: string): {
+export function createSetupConfig(answers: SetupInput, secretPath: string): {
   config: V2Config; input: unknown; secret: string; sshSecrets: Array<{ filename: string; value: string }>;
 } {
   try {
+    if (answers.engine === 'sqlite') {
+      const objects = answers.objects ?? [];
+      const allowlist = (answers.readScope ?? (answers.objects ? 'allowlist' : 'database')) === 'allowlist';
+      if ((allowlist !== !!objects.length) || objects.some(item => !item.fields.length)) throw new Error();
+      const access = allowlist ? { tables: objects.map(item => item.name),
+        columns: Object.fromEntries(objects.map(item => [item.name, item.fields])) } : {};
+      const input = { version: 4, instance: { name: 'db-mcp-read', environment: 'production' },
+        sources: [{ id: 'sqlite', engine: 'sqlite', filename: answers.filename, access }] };
+      return { config: parseV2Config(input), input, secret: '', sshSecrets: [] };
+    }
     if (!validHost(answers.host) || !passwordValid(answers.password) || !path.isAbsolute(secretPath) ||
-        (answers.localDevelopment && (!loopback(answers.host) || answers.caFile)) ||
+        (answers.localDevelopment && (!loopback(answers.host) || answers.caFile || answers.certFile !== undefined ||
+          answers.keyRef !== undefined || answers.passphraseRef !== undefined)) ||
         (answers.objects !== undefined && !Array.isArray(answers.objects)) ||
         (answers.keyPrefixes !== undefined && !Array.isArray(answers.keyPrefixes))) throw new Error();
     // Existing callers that supply any range keep their restrictions. Only an
@@ -65,7 +82,10 @@ export function createSetupConfig(answers: SetupAnswers, secretPath: string): {
     if (!['database', 'allowlist'].includes(readScope) ||
         (readScope === 'database' && (answers.objects?.length || answers.keyPrefixes?.length))) throw new Error();
     const tls = answers.localDevelopment ? { mode: 'disabled' } :
-      { mode: 'verify_identity', ...(answers.caFile ? { caFile: answers.caFile } : {}) };
+      { mode: 'verify_identity', ...(answers.caFile ? { caFile: answers.caFile } : {}),
+        ...(answers.certFile !== undefined && { certFile: answers.certFile }),
+        ...(answers.keyRef !== undefined && { keyRef: answers.keyRef }),
+        ...(answers.passphraseRef !== undefined && { passphraseRef: answers.passphraseRef }) };
     const sshSecrets: Array<{ filename: string; value: string }> = [];
     const sshSecret = (name: string, value: string) => {
       if (!passwordValid(value)) throw new Error();
@@ -100,7 +120,19 @@ export function createSetupConfig(answers: SetupAnswers, secretPath: string): {
           new Set(answers.objects.map(object => object.name)).size !== answers.objects.length)) throw new Error();
       const fields = Object.fromEntries((answers.objects ?? []).map(object => [object.name, object.fields]));
       const objects = (answers.objects ?? []).map(object => object.name);
-      if (answers.engine === 'mysql') {
+      if (answers.engine === 'postgres' || isCatalogEngine(answers.engine)) {
+        const fallback = defaultRelationalSchema(answers.engine, answers.database ?? '', answers.username);
+        const schema = answers.schema ?? fallback;
+        const tableColumns = Object.fromEntries((answers.objects ?? []).map(object => [schema + '.' + object.name, object.fields]));
+        source = { ...common, host: answers.host, ...(answers.port === defaultPorts[answers.engine] ? {} : { port: answers.port }),
+          database: answers.database, username: answers.username, passwordRef: 'file:' + secretPath,
+          access: { ...(schema === fallback ? {} : { schemas: [schema] }),
+            ...(readScope === 'allowlist' && { readScope, tables: Object.keys(tableColumns), columns: tableColumns }) } };
+      } else if (answers.engine === 'elasticsearch') {
+        source = { ...common, host: answers.host, ...(answers.port === 9200 ? {} : { port: answers.port }),
+          username: answers.username, passwordRef: 'file:' + secretPath,
+          access: readScope === 'allowlist' ? { readScope, indices: objects, fields } : {} };
+      } else if (answers.engine === 'mysql' || answers.engine === 'mariadb') {
         source = { ...common, host: answers.host, ...(answers.port === 3306 ? {} : { port: answers.port }),
           database: answers.database, username: answers.username, passwordRef: 'file:' + secretPath,
           access: readScope === 'allowlist' ? { readScope, tables: objects, columns: fields } : {} };
@@ -157,7 +189,7 @@ async function writePrivate(filename: string, value: string): Promise<void> {
   finally { await handle.close(); }
 }
 
-export async function saveSetup(answers: SetupAnswers, directory: string, entrypoint: string,
+export async function saveSetup(answers: SetupInput, directory: string, entrypoint: string,
   executable = process.execPath, signal?: AbortSignal): Promise<SetupResult> {
   let profile: string | undefined;
   try {
@@ -170,7 +202,9 @@ export async function saveSetup(answers: SetupAnswers, directory: string, entryp
     const configPath = path.join(profile, 'config.json'), clientConfigPath = path.join(profile, 'client.json');
     const encoded = JSON.stringify(input, null, 2) + '\n';
     if (Buffer.byteLength(encoded) > 1024 * 1024) throw new SetupError('WRITE_FAILED');
-    cancelled(signal); await writePrivate(path.join(profile, 'secret'), secret); cancelled(signal);
+    cancelled(signal);
+    if (answers.engine !== 'sqlite') await writePrivate(path.join(profile, 'secret'), secret);
+    cancelled(signal);
     for (const item of sshSecrets) { await writePrivate(item.filename, item.value); cancelled(signal); }
     await writePrivate(configPath, encoded); cancelled(signal);
     // Validate references and CA readability with the same adapter factory as --check.
@@ -345,52 +379,106 @@ export async function runSetup(prompt: SetupPrompt, directory: string, entrypoin
         prompt.write(hint + '\n');
       }
     };
-    const engineChoice = await ask('数据库类型：1 MySQL / 2 Redis / 3 MongoDB', v => ['1', '2', '3'].includes(v), '请输入 1、2 或 3。', { defaultValue: '1' });
-    const engine = ({ '1': 'mysql', '2': 'redis', '3': 'mongodb' } as const)[engineChoice as '1' | '2' | '3'];
-    const localDevelopment = await ask('用途：1 真实业务/线上（验证 TLS）/ 2 本机开发测试（仅回环，禁用 TLS）', v => ['1', '2'].includes(v), '请输入 1 或 2；不要将生产库标为开发库。', { defaultValue: '1' }) === '2';
-    const useSsh = !localDevelopment && await ask('连接方式：1 直接连接 / 2 SSH 通道（跳板机）', value => ['1', '2'].includes(value),
-      '请输入 1 或 2。SSH 服务器必须能访问数据库。', { defaultValue: '1' }) === '2';
+    const engines = ['mysql', 'redis', 'mongodb', 'postgres', 'oracle', 'clickhouse', 'sqlite', 'mariadb', 'elasticsearch'] as const;
+    const engineChoice = await ask('数据库类型：1 MySQL / 2 Redis / 3 MongoDB / 4 PostgreSQL / 5 Oracle / 6 ClickHouse / 7 SQLite / 8 MariaDB / 9 Elasticsearch',
+      value => /^[1-9]$/.test(value), '请输入 1 至 9。', { defaultValue: '1' });
+    const engine = engines[Number(engineChoice) - 1];
+    const usesSchemas = engine === 'postgres' || isCatalogEngine(engine);
+    const askScope = async () => {
+      const readScope: 'allowlist' | 'database' = (await ask('库内读取范围：1 全部可读 / 2 指定名单', value => ['1', '2'].includes(value),
+        '请输入 1 或 2。', { defaultValue: '1' })) === '1' ? 'database' : 'allowlist';
+      const list = (value: string) => [...new Set(value.split(',').map(item => item.trim()).filter(Boolean))];
+      let objects: SetupAnswers['objects'], keyPrefixes: string[] | undefined;
+      if (readScope === 'allowlist' && engine === 'redis') {
+        keyPrefixes = list(await ask('允许读取的 key 前缀（例 reports:，多个用逗号分隔，不含 *）', value => {
+          const values = list(value); return values.length > 0 && values.length <= 16 && values.every(prefix);
+        }, '请填写 1 到 16 个字面量前缀，不能用通配符；不会开放扫描。'));
+      } else if (readScope === 'allowlist') {
+        if (engine === 'mongodb' || engine === 'elasticsearch') prompt.write('提示：允许一个父字段会包含它的全部子字段；只需某个子字段时请填写 profile.name 这样的完整路径。\n');
+        const validName = usesSchemas ? (value: string) => postgresIdentifierPattern.test(value) :
+          engine === 'elasticsearch' ? (value: string) => elasticIndexPattern.test(value) : engine === 'mongodb' ? collection : identifier;
+        const validField = engine === 'elasticsearch' ? (value: string) => elasticFieldPattern.test(value) :
+          engine === 'mongodb' ? mongoField : validName;
+        const names = list(await ask(engine === 'elasticsearch' ? '允许读取的索引（多个用逗号分隔）' :
+          engine !== 'mongodb' ? '允许读取的表/视图（例 reports，多个用逗号分隔）' : '允许读取的集合（例 reports，多个用逗号分隔）', value => {
+          const values = list(value); return values.length > 0 && values.length <= 128 && values.every(validName);
+        }, '请填写明确的表、索引或集合名称，不能用 * 代替整个数据库。'));
+        objects = [];
+        for (const name of names) objects.push({ name, fields: list(await ask(name + ' 允许读取的字段（例 ' + (engine === 'mongodb' ? '_id,name' : 'id,name') + '，逗号分隔）', value => {
+          const values = list(value); return values.length > 0 && values.length <= 128 && values.every(validField);
+        }, '字段必须明确列出，不能留空或用 *。')) });
+      }
+      return { readScope, objects, keyPrefixes };
+    };
+    const confirmAndSave = async (answers: SetupInput) => {
+      if ((await ask('保存只读配置并生成客户端启动项？y/n', value => ['y', 'n'].includes(value.toLowerCase()), '请输入 y 或 n。', { defaultValue: 'y' })).toLowerCase() !== 'y') throw new SetupError('CANCELLED');
+      const result = await saveSetup(answers, directory, entrypoint, executable, prompt.signal);
+      prompt.write('\n只读配置已生成：' + result.configPath + '\n客户端启动项：' + result.clientConfigPath +
+        '\n打开 client.json，只复制 mcpServers 中的 db-mcp 条目到现有客户端，勿覆盖整个配置；然后重载客户端。\n' +
+        '本次仅做配置/秘密引用检查，未连接 SSH 或数据库，未验证真实 TLS/账号权限。首次接入后调用 list_sources 和一次受限查询。\n');
+      return result;
+    };
+    if (engine === 'sqlite') {
+      const filename = await ask('已有 SQLite 数据库文件的绝对路径', value => path.isAbsolute(value) && !value.includes('\0'),
+        '请填写本机数据库文件的绝对路径。');
+      const { readScope, objects } = await askScope();
+      return await confirmAndSave({ engine, filename, readScope, objects });
+    }
+    const mysqlFamily = engine === 'mysql' || engine === 'mariadb';
+    const usage = await ask('用途：1 真实业务/线上（验证 TLS）/ 2 本机开发测试（仅回环，禁用 TLS）/ 3 双向 TLS（mTLS）',
+      v => ['1', '2', '3'].includes(v), '请输入 1、2 或 3。', { defaultValue: '1' });
+    const localDevelopment = usage === '2', mutual = usage === '3';
+    const useSsh = !localDevelopment && engine !== 'oracle' &&
+      await ask('连接方式：1 直接连接 / 2 SSH 通道（跳板机）', value => ['1', '2'].includes(value),
+        '请输入 1 或 2。SSH 服务器必须能访问数据库。', { defaultValue: '1' }) === '2';
     prompt.write(useSsh ? '数据库地址由 SSH 服务器解析并访问；请填写它能访问且与数据库 TLS 证书匹配的原地址。\n' :
       '数据库地址由运行 db-mcp 的本机解析并访问。\n');
     const host = await ask('数据库地址（不含协议或端口）', value => validHost(value) &&
-      (!localDevelopment || loopback(value)) && (localDevelopment || engine !== 'mysql' || !isIP(value)),
-      localDevelopment ? '本机开发仅接受 localhost、127.0.0.1 或 ::1。' : engine === 'mysql' ? 'MySQL TLS 请填写证书匹配的 DNS 名称，不接受 IP。' : '请输入有效的主机名或 IP；TLS 证书须匹配它。', { defaultValue: 'localhost' });
+      (!localDevelopment || loopback(value)) && (localDevelopment || !mysqlFamily || !isIP(value)),
+      localDevelopment ? '本机开发仅接受 localhost、127.0.0.1 或 ::1。' : mysqlFamily ? 'MySQL / MariaDB TLS 请填写证书匹配的 DNS 名称，不接受 IP。' : '请输入有效的主机名或 IP；TLS 证书须匹配它。', { defaultValue: 'localhost' });
     const port = Number(await ask('端口', value => /^\d+$/.test(value) && Number(value) >= 1 && Number(value) <= 65535,
-      '端口须为 1 到 65535 的整数。', { defaultValue: engine === 'mysql' ? '3306' : engine === 'redis' ? '6379' : '27017' }));
+      '端口须为 1 到 65535 的整数。', { defaultValue: String(engine === 'clickhouse' && !localDevelopment ? 8443 : defaultPorts[engine]) }));
     let database: string | undefined, redisDatabase: number | undefined;
     if (engine === 'redis') redisDatabase = Number(await ask('Redis 默认库编号', value => /^\d+$/.test(value) && Number(value) <= 15, '请输入 0 到 15。', { defaultValue: '0' }));
-    else database = await ask('默认数据库名', value => (engine === 'mysql' ? mysqlDatabasePattern : mongoDatabasePattern).test(value), '请填写数据库名，不是连接 URI。');
+    else if (engine === 'oracle') database = await ask('Oracle SERVICE_NAME', value => oracleServiceNamePattern.test(value),
+      '请填写服务名，例如 sales.us.example.com。主机和端口单独填写。');
+    else if (engine === 'clickhouse') database = await ask('ClickHouse 数据库名', value => postgresIdentifierPattern.test(value),
+      '请输入不超过 63 个字符的库名，以英文字母或下划线开头，只含英文字母、数字、下划线或 $。');
+    else if (engine === 'postgres') database = await ask('数据库名', value =>
+      value.length <= 63 && mysqlDatabasePattern.test(value), '请填写固定连接的数据库名。');
+    else if (engine !== 'elasticsearch') database = await ask('默认数据库名', value => (mysqlFamily ? mysqlDatabasePattern : mongoDatabasePattern).test(value), '请填写数据库名，不是连接 URI。');
+    const usernameLimit = usesSchemas ? 63 : 128;
     const username = await ask(engine === 'redis' ? 'Redis 用户名（已有默认账号可直接回车）' : '专用数据库账号（请向管理员索取，不使用 root）',
-      value => value.length > 0 && value.length <= 128 && !/[\x00-\x1f\x7f]/.test(value) && value.toLowerCase() !== 'root',
-      '请填写有效账号；不支持 root。Redis 只读连接可使用 default。', engine === 'redis' ? { defaultValue: 'default' } : undefined);
+      value => value.length > 0 && value.length <= usernameLimit && (engine !== 'elasticsearch' || !value.includes(':')) && !/[\x00-\x1f\x7f]/.test(value) && value.toLowerCase() !== 'root',
+      '请填写不超过 ' + usernameLimit + ' 个字符的有效账号，不支持 root。' + (engine === 'redis' ? 'Redis 只读连接可使用 default。' : ''),
+      engine === 'redis' ? { defaultValue: 'default' } : undefined);
+    const schema = usesSchemas && engine !== 'clickhouse' ? await ask('可读 schema', value =>
+      (engine === 'postgres' ? postgresSchemaPattern : postgresIdentifierPattern).test(value),
+      '请填写用户 schema 名称。', { defaultValue: defaultRelationalSchema(engine, database ?? '', username) }) : undefined;
     const password = await ask('密码（隐藏输入，保留首尾空格）', passwordValid, '密码不能为空、含 NUL/换行或超过 64 KiB。', { secret: true });
-    prompt.write('新配置可选择账号有权访问的库。需要只开放默认库时，在配置中设置 databaseScope 为 default。默认读取所选库内账号可见的全部内容，可能包含敏感数据；需要缩小范围时请选择 2 指定名单。Redis 仍不会自动扫描 key。\n');
-    const readScope = (await ask('库内读取范围：1 全部可读 / 2 指定名单', value => ['1', '2'].includes(value),
-      '请输入 1 或 2。', { defaultValue: '1' })) === '1' ? 'database' : 'allowlist';
-    const list = (value: string) => [...new Set(value.split(',').map(item => item.trim()).filter(Boolean))];
-    let objects: SetupAnswers['objects'], keyPrefixes: string[] | undefined;
-    if (readScope === 'allowlist' && engine === 'redis') {
-      keyPrefixes = list(await ask('允许读取的 key 前缀（例 reports:，多个用逗号分隔，不含 *）', value => {
-        const values = list(value); return values.length > 0 && values.length <= 16 && values.every(prefix);
-      }, '请填写 1 到 16 个字面量前缀，不能用通配符；不会开放扫描。'));
-    } else if (readScope === 'allowlist') {
-      if (engine === 'mongodb') prompt.write('提示：允许一个父字段会包含它的全部子字段；只需某个子字段时请填写 profile.name 这样的完整路径。\n');
-      const names = list(await ask(engine === 'mysql' ? '允许读取的表/视图（例 reports，多个用逗号分隔）' : '允许读取的集合（例 reports，多个用逗号分隔）', value => {
-        const values = list(value); return values.length > 0 && values.length <= 128 && values.every(engine === 'mysql' ? identifier : collection);
-      }, '请填写明确的表/集合名称，不能用 * 代替整个数据库。'));
-      objects = [];
-      for (const name of names) objects.push({ name, fields: list(await ask(name + ' 允许读取的字段（例 ' + (engine === 'mysql' ? 'id,name' : '_id,name') + '，逗号分隔）', value => {
-        const values = list(value); return values.length > 0 && values.length <= 128 && values.every(engine === 'mysql' ? identifier : mongoField);
-      }, '字段必须明确列出，不能留空或用 *；MongoDB 父字段会包含其全部子字段。')) });
-    }
+    if (engine === 'elasticsearch') prompt.write('使用账号可见的普通索引。选择指定名单可限制索引和字段。\n');
+    else if (usesSchemas) prompt.write('当前连接固定到所选数据库和 schema，可进一步限制允许的表和列。\n');
+    else prompt.write('新配置可选择账号有权访问的库。需要只开放默认库时，在配置中设置 databaseScope 为 default。默认读取所选库内账号可见的全部内容，可能包含敏感数据；需要缩小范围时请选择 2 指定名单。Redis 仍不会自动扫描 key。\n');
+    const { readScope, objects, keyPrefixes } = await askScope();
     let authSource: string | undefined, caFile: string | undefined;
     if (engine === 'mongodb') authSource = await ask('MongoDB 认证库（账号创建的位置）', value => /^[A-Za-z0-9_-]{1,64}$/.test(value), '请向管理员确认认证库名称。', { defaultValue: database });
-    if (!localDevelopment) caFile = await ask('CA 证书文件绝对路径（系统信任证书可直接回车）', async value => {
-      if (!value) return true;
+    if (!localDevelopment && (engine !== 'oracle' || mutual)) caFile = await ask(engine === 'oracle' ?
+      'Oracle 双向 TLS 的 CA 证书文件绝对路径（必填）' : 'CA 证书文件绝对路径（系统信任证书可直接回车）', async value => {
+      if (!value) return engine !== 'oracle';
       if (!path.isAbsolute(value)) return false;
       try { await readCAFile(value); return true; }
       catch { return false; }
     }, '请提供可读取的普通 CA 文件绝对路径，大小不超过 1 MiB。') || undefined;
+    let certFile: string | undefined, keyRef: string | undefined, passphraseRef: string | undefined;
+    if (mutual) {
+      certFile = await ask('客户端 PEM 证书链绝对路径（客户端证书在前）', value => path.isAbsolute(value),
+        '请填写客户端证书文件绝对路径。');
+      const hint = '仅填写 file:/绝对路径 或 env:变量名，不能粘贴密钥或口令。';
+      prompt.write(hint + '\n');
+      keyRef = await ask('客户端 PEM 私钥引用', value => secretRef.safeParse(value).success, hint);
+      passphraseRef = await ask('私钥解密口令引用（未加密直接回车）',
+        value => !value || secretRef.safeParse(value).success, hint) || undefined;
+    }
     let ssh: SetupAnswers['ssh'];
     if (useSsh) {
       const sshHost = await ask('SSH IP、域名或 ~/.ssh/config 别名', validHost, '请填写有效的 SSH IP、域名或别名。');
@@ -400,13 +488,8 @@ export async function runSetup(prompt: SetupPrompt, directory: string, entrypoin
         password: await ask('SSH 密码（隐藏输入）', passwordValid, '密码不能为空、含换行或超过 64 KiB。', { secret: true }),
       } : {}) };
     }
-    if ((await ask('保存只读配置并生成客户端启动项？y/n', value => ['y', 'n'].includes(value.toLowerCase()), '请输入 y 或 n。', { defaultValue: 'y' })).toLowerCase() !== 'y') throw new SetupError('CANCELLED');
-    const result = await saveSetup({ engine, localDevelopment, host, port, database, redisDatabase, username, password,
-      readScope, objects, keyPrefixes, authSource, caFile, ssh }, directory, entrypoint, executable, prompt.signal);
-    prompt.write('\n只读配置已生成：' + result.configPath + '\n客户端启动项：' + result.clientConfigPath +
-      '\n打开 client.json，只复制 mcpServers 中的 db-mcp 条目到现有客户端，勿覆盖整个配置；然后重载客户端。\n' +
-      '本次仅做配置/秘密引用检查，未连接 SSH 或数据库，未验证真实 TLS/账号权限。首次接入后调用 list_sources 和一次受限查询。\n');
-    return result;
+    return await confirmAndSave({ engine, localDevelopment, host, port, database, schema, redisDatabase, username, password,
+      readScope, objects, keyPrefixes, authSource, caFile, certFile, keyRef, passphraseRef, ssh });
   } catch (error) {
     if (error instanceof SetupError || error instanceof SafeError) throw error;
     throw new SetupError('CANCELLED');

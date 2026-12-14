@@ -1,3 +1,4 @@
+import type { TlsMaterial } from '../database-tls.js';
 import { checkServerIdentity } from 'node:tls';
 import { isIP } from 'node:net';
 import { createClient, commandOptions, ErrorReply, type RedisClientOptions } from 'redis';
@@ -23,14 +24,14 @@ export class RedisReadAdapter implements ReadAdapter {
   private connectionLost = false;
   private unavailable?: (code: ErrorCode) => void;
   readonly writer?: WriteAdapter;
-  constructor(private readonly source: EngineSource<'redis'>, password: string, ca?: Buffer, endpoint?: TunnelEndpoint) {
+  constructor(private readonly source: EngineSource<'redis'>, password: string, tls: TlsMaterial = {}, endpoint?: TunnelEndpoint) {
     this.databases = redisDatabases(source);
     const options: RedisClientOptions = { username: !source.writes && source.username === 'default' ? undefined : source.username, password, database: source.database,
       disableOfflineQueue: true, disableClientInfo: true,
       // AUTH + optional SELECT share the driver's initialization queue; reserve both without widening ACL.
       commandsQueueMaxLength: Math.max(2, source.budgets.maxConcurrent),
       socket: { host: endpoint?.host ?? source.host, port: endpoint?.port ?? source.port, connectTimeout: source.budgets.connectTimeoutMs, reconnectStrategy: false,
-        ...(source.tls.mode === 'verify_identity' ? { tls: true, ca, rejectUnauthorized: true,
+        ...(source.tls.mode === 'verify_identity' ? { tls: true, ...tls, rejectUnauthorized: true,
           ...(!isIP(source.host) ? { servername: source.host } : {}),
           checkServerIdentity: (_hostname: string, certificate: Parameters<typeof checkServerIdentity>[1]) => checkServerIdentity(source.host, certificate),
           minVersion: 'TLSv1.2' as const } : {}) },
@@ -71,6 +72,7 @@ export class RedisReadAdapter implements ReadAdapter {
           await abortable(client.connect(), signal); check(signal);
           const database = plan.database ?? source.database;
           if (database !== 0 || database !== source.database) await this.selectDatabase(client, database);
+          await hooks.beforeSend?.();
           check(signal); hooks.sent(); sent = true;
           const reply = await abortable(client.sendCommand(redisWriteArguments(plan, Math.min(4096, source.budgets.maxItemBytes))), signal) as string[];
           if (!Array.isArray(reply) || reply.length !== 1) return { state: 'unknown_outcome', code: 'WRITE_OUTCOME_UNKNOWN' };
@@ -93,8 +95,13 @@ export class RedisReadAdapter implements ReadAdapter {
     };
   }
   onUnavailable(callback: (code: ErrorCode) => void): void { this.unavailable = callback; }
+  private async probe(): Promise<void> {
+    if (await this.client.ping() !== 'PONG') throw new SafeError('SOURCE_UNAVAILABLE');
+  }
+
   async connect(): Promise<void> {
-    await this.client.connect(); await this.client.ping();
+    await this.client.connect();
+    await this.probe();
     if (this.writer) {
       const info = await this.client.info('server');
       if (Number(/redis_version:(\d+)\./.exec(info)?.[1] ?? 0) < 7) throw new SafeError('SCHEMA_UNSAFE');
@@ -164,6 +171,12 @@ export class RedisReadAdapter implements ReadAdapter {
   async *read(plan: ReadPlan, signal: AbortSignal): AsyncIterable<unknown> {
     check(signal);
     if (this.closed) throw new SafeError('SERVER_CLOSED');
+    if (plan.tool === 'ping') {
+      await this.sharedCommand(() => this.probe());
+      check(signal);
+      yield { ok: true };
+      return;
+    }
     const database = typeof plan.database === 'number' ? plan.database : this.source.database;
     const listing = plan.tool === 'list_databases';
     const dedicated = listing ? this.databases.length > 1 : database !== this.source.database;

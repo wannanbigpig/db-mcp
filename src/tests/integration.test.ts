@@ -148,6 +148,16 @@ test('isolated real databases: TLS, native read-only grants, scopes, bounded dat
         await redisAdmin!.select(0);
         await redisAdmin!.sendCommand(['ACL', 'SETUSER', 'reader', '-select', '+select|0', '+select|1', '+select|2', '+select|4']);
 
+        // A cumulative counter catches short-lived probes even if the socket has already closed.
+        const redisConnections = async () => {
+          const stats = await redisAdmin!.info('stats');
+          const count = /^total_connections_received:(\d+)/m.exec(stats);
+          assert.ok(count);
+          return Number(count[1]);
+        };
+        const sourceStates = (page: { sources: Array<{ id: string; status: string }> }) =>
+          Object.fromEntries(page.sources.map(source => [source.id, source.status]));
+        const disconnected = { mysql: 'disconnected', redis: 'disconnected', mongo: 'disconnected' };
         for (const explicit of [true, false]) await t.test(explicit ? 'explicit Redis range' : 'automatic Redis discovery', async () => {
           const filename = path.join(dir, 'multi.json');
           const redisDefault = !explicit ? 1 : 0;
@@ -169,8 +179,11 @@ test('isolated real databases: TLS, native read-only grants, scopes, bounded dat
           const client = new Client({ name: 'db-mcp-multi-database-test', version: '1.0.0' }, { capabilities: sourceSelectionCapabilities });
           const choose = fixtureSourceSelection(client);
           try {
+            const initialConnections = await redisConnections();
             await client.connect(transport);
+            assert.equal(await redisConnections(), initialConnections, 'MCP initialization opened a Redis connection');
             const { tools } = await client.listTools();
+            assert.equal(await redisConnections(), initialConnections, 'tools/list opened a Redis connection');
             const databasesTool = tools.find(tool => tool.name === 'list_databases');
             const sourceSchema = databasesTool?.inputSchema.properties?.sourceId as { enum?: string[] } | undefined;
             assert.equal(sourceSchema?.enum, undefined);
@@ -187,6 +200,24 @@ test('isolated real databases: TLS, native read-only grants, scopes, bounded dat
             };
             const discovered = await call('list_sources', {});
             assert.deepEqual(discovered.sources.map((entry: { defaultDatabase: string | number }) => entry.defaultDatabase), ['test', redisDefault, 'test']);
+            assert.deepEqual(sourceStates(discovered), disconnected);
+            assert.equal(await redisConnections(), initialConnections, 'list_sources opened a Redis connection');
+            const { connections } = await call('server_runtime_status', {});
+            assert.equal(connections.reserved, 0);
+            assert.equal(connections.queued, 0);
+            assert.equal(await redisConnections(), initialConnections, 'server_runtime_status opened a Redis connection');
+            choose('redis');
+            assert.deepEqual(await call('select_source', {}), { sourceId: 'redis' });
+            assert.deepEqual(sourceStates(await call('list_sources', {})), disconnected);
+            assert.equal(await redisConnections(), initialConnections, 'select_source opened a Redis connection');
+
+            const redisArgs = { sourceId: 'redis', key: 'tenant1:one' };
+            const [defaultValue, alternateValue] = !explicit ? ['database-1', 'hello'] : ['hello', 'database-1'];
+            const firstRead = await call('redis_get', redisArgs);
+            assert.equal(Buffer.from(firstRead.rows[0].value, 'base64').toString(), defaultValue);
+            assert.ok(await redisConnections() > initialConnections);
+            assert.deepEqual(sourceStates(await call('list_sources', {})), { ...disconnected, redis: 'ready' });
+
             for (const sourceId of ['mysql', 'mongo', 'redis']) {
               const names: Array<number | string> = [];
               let cursor: string | undefined;
@@ -201,7 +232,6 @@ test('isolated real databases: TLS, native read-only grants, scopes, bounded dat
             }
             const mysqlArgs = { sourceId: 'mysql', table: 'reports', columns: ['name'], where: { id: 1 } };
             const mongoArgs = { sourceId: 'mongo', collection: 'reports', filter: { id: 1 } };
-            const redisArgs = { sourceId: 'redis', key: 'tenant1:one' };
             for (const [name, args] of [['mysql_select', mysqlArgs], ['mongodb_find_one', mongoArgs]] as const) {
               assert.equal((await call(name, args)).rows[0].name, 'hello');
               assert.equal((await call(name, { ...args, database: 'multi-reports' })).rows[0].name, 'multi-reports');
@@ -211,7 +241,6 @@ test('isolated real databases: TLS, native read-only grants, scopes, bounded dat
             }
             const values = await Promise.all([{}, { database: redisAlternate }, {}, { database: redisAlternate }].map(
               options => call('redis_get', { ...redisArgs, ...options })));
-            const [defaultValue, alternateValue] = !explicit ? ['database-1', 'hello'] : ['hello', 'database-1'];
             assert.deepEqual(values.map(value => Buffer.from(value.rows[0].value, 'base64').toString()),
               [defaultValue, alternateValue, defaultValue, alternateValue]);
             for (const database of [2, 3]) await call('redis_get', { ...redisArgs, database }, 'SCOPE_DENIED');
@@ -245,6 +274,7 @@ test('isolated real databases: TLS, native read-only grants, scopes, bounded dat
               const { connectionStringRef, ...settings } = source;
               return { ...settings, connectionString: process.env[envNames[2]] };
             }
+            assert.ok('passwordRef' in source);
             const { passwordRef, ...settings } = source;
             return { ...settings, password: secret };
           });
@@ -1018,6 +1048,64 @@ test('isolated real databases: TLS, native read-only grants, scopes, bounded dat
         assert.deepEqual(observed, { database: ['Reports', 'reports'], allowlist: ['reports'],
           database_columns: ['id', 'name', 'password'], allowlist_columns: ['id', 'name', 'password'] });
       });
+      await t.test('shared MySQL metadata pages usable tables and preserves foreign keys under mixed SELECT grants', async () => {
+        const sql = (statement: string) => mysqlAdmin!.query(statement);
+        await sql("CREATE TABLE test.catalog_parent (id INT PRIMARY KEY) COMMENT='VIEW'");
+        await sql('CREATE TABLE test.catalog_child (id INT PRIMARY KEY, parent_id INT, ' +
+          'CONSTRAINT fk_parent FOREIGN KEY (parent_id) REFERENCES test.catalog_parent(id))');
+        await sql('CREATE TABLE test.`catalog-order` (id INT)');
+        await sql('CREATE TABLE test.`constructor` (id INT)');
+        await sql('CREATE VIEW test.catalog_view AS SELECT id FROM test.catalog_parent');
+        for (const user of ['catalog_reader', 'column_reader']) {
+          await mysqlAdmin!.query("CREATE USER '" + user + "'@'%' IDENTIFIED BY ?", [secret]);
+          await sql("GRANT SELECT ON test.catalog_parent TO '" + user + "'@'%'");
+        }
+        await sql("GRANT SELECT (id, parent_id) ON test.catalog_child TO 'column_reader'@'%'");
+        for (const table of ['catalog_child', 'catalog_view', 'catalog-order', 'constructor']) {
+          await sql('GRANT SELECT ON test.' + mysql.escapeId(table) + " TO 'catalog_reader'@'%'");
+        }
+        await sql("GRANT SELECT (id, parent_id) ON test.catalog_child TO 'catalog_reader'@'%'");
+        const original = config.sources.find(item => item.engine === 'mysql')!;
+        const target = new SourceRegistry(parseV2Config({ ...config, sources: ['catalog_reader', 'column_reader'].map(username => ({
+          ...original, id: username, username, access: {}, budgets: { ...original.budgets, maxRows: 20 },
+        })) }), createAdapterFactory());
+        try {
+          const application = new Dispatcher(target);
+          const run = async (name: string, args: Record<string, unknown> = {}) => {
+            const result = await application.call(name, { sourceId: 'catalog_reader', ...args });
+            assert.equal(result.isError, undefined, result.content[0].text);
+            return JSON.parse(result.content[0].text);
+          };
+          const tables = [];
+          let cursor: string | undefined;
+          do {
+            const page = await run('list_tables', { limit: 1, cursor });
+            assert.equal(page.rows.length, 1);
+            tables.push(...page.rows);
+            cursor = page.nextCursor;
+          } while (cursor);
+          assert.deepEqual(tables, [
+            { name: 'catalog_child', type: 'BASE TABLE' },
+            { name: 'catalog_parent', type: 'BASE TABLE', comment: 'VIEW' },
+            { name: 'catalog_view', type: 'VIEW' },
+          ]);
+          const legacy = await run('mysql_list_tables');
+          assert.deepEqual(legacy.rows.map((row: { TABLE_NAME: string }) => row.TABLE_NAME).sort(),
+            ['catalog-order', 'catalog_child', 'catalog_parent', 'catalog_view', 'constructor']);
+          const view = await run('describe_table', { table: 'catalog_view', include: ['table_comment'] });
+          assert.deepEqual(view.rows[0], { kind: 'table', name: 'catalog_view', type: 'VIEW' });
+          const key = { name: 'fk_parent', columns: ['parent_id'], referencedSchema: 'test',
+            referencedTable: 'catalog_parent', referencedColumns: ['id'] };
+          for (const sourceId of ['catalog_reader', 'column_reader']) {
+            const input = { sourceId, table: 'catalog_child' };
+            const visible = sourceId === 'catalog_reader';
+            assert.deepEqual((await run('list_foreign_keys', input)).rows, visible ? [key] : []);
+            const description = await run('describe_table', { ...input, include: ['foreign_keys'] });
+            assert.deepEqual(description.rows.filter((row: { kind: string }) => row.kind === 'foreign_key'),
+              visible ? [{ kind: 'foreign_key', ...key }] : []);
+          }
+        } finally { await target.close(); }
+      });
       await t.test('MySQL metadata pages advance through the authorized table and column order', async () => {
         await mysqlAdmin!.query('CREATE TABLE test.metadata_page_a (z_first INT, hidden_column INT, a_second TEXT)');
         await mysqlAdmin!.query('CREATE TABLE test.metadata_page_b (id INT)');
@@ -1075,6 +1163,80 @@ test('isolated real databases: TLS, native read-only grants, scopes, bounded dat
           assert.equal(end.rows.length, 1);
           assert.equal(end.truncated, false); assert.equal(end.nextCursor, undefined);
           assert.deepEqual([...start.rows, ...end.rows].map(row => row.name).sort(), permitted);
+        } finally { await target.close(); }
+      });
+      await t.test('shared list_indexes pages only authorized MongoDB indexes and requires native listIndexes', async () => {
+        const indexDb = mongoAdmin!.db('index_pages');
+        const collection = await indexDb.createCollection('items');
+        await collection.createIndex({ 'profile.name': -1, 'tag.id': 1 }, { name: 'compound', unique: true });
+        await collection.createIndex({ 'profile.age': 1 }, { name: 'age', unique: true, sparse: true });
+        await collection.createIndex({ 'profile.score': 1, 'tag.private': 1 }, { name: 'private_compound' });
+        await collection.createIndex({ tag: 1 }, { name: 'private_parent' });
+        await collection.createIndex({ 'profile.rank': 1 }, { name: 'private_partial', unique: true, partialFilterExpression: { secret: true } });
+        await collection.createIndex({ '$**': 1 }, { name: 'private_wildcard' });
+        await collection.createIndex({ secret: 'text' }, { name: 'private_text' });
+        await collection.createIndex([['profile.name', 1], ['10', -1], ['2', 1]], { name: 'numeric_keys' });
+        await indexDb.createCollection('restricted');
+        await indexDb.command({ createRole: 'index_reader', privileges: [
+          { resource: { db: indexDb.databaseName, collection: 'items' }, actions: ['listIndexes'] },
+          { resource: { db: indexDb.databaseName, collection: 'restricted' }, actions: ['find'] },
+        ], roles: [] });
+        await indexDb.command({ createUser: 'index_reader', pwd: secret, roles: ['index_reader'] });
+        process.env[envNames[5]] = 'mongodb://index_reader:' + secret + '@localhost:' + mongoPort + '/index_pages';
+        const source = { ...base, engine: 'mongodb', database: indexDb.databaseName, connectionStringRef: 'env:' + envNames[5] };
+        const target = new SourceRegistry(parseV2Config({ ...config, sources: [
+          { ...source, id: 'index', access: { allowedTools: ['list_indexes'], collections: ['items', 'restricted'],
+            fields: { items: ['profile', 'tag.id'], restricted: ['_id'] } } },
+          { ...source, id: 'full', access: { allowedTools: ['list_indexes'], readScope: 'database' } },
+        ] }), createAdapterFactory());
+        try {
+          const application = new Dispatcher(target);
+          const args = { sourceId: 'index', collection: 'items', limit: 1 };
+          const query = async (input: Record<string, unknown>) => {
+            const result = await application.call('list_indexes', input);
+            assert.equal(result.isError, undefined, result.content[0].text);
+            return JSON.parse(result.content[0].text);
+          };
+          const first = await query(args);
+          assert.ok(first.nextCursor);
+          const last = await query({ ...args, cursor: first.nextCursor });
+          assert.equal(last.nextCursor, undefined);
+          assert.equal(first.rows.length, 1); assert.equal(last.rows.length, 1);
+          assert.deepEqual([...first.rows, ...last.rows].sort((a, b) => a.name.localeCompare(b.name)), [
+            { name: 'age', columns: ['profile.age'], unique: true, type: 'btree', sparse: true },
+            { name: 'compound', columns: ['profile.name', 'tag.id'], unique: true, type: 'btree' },
+          ]);
+          for (const input of [{ ...args, table: 'items' }, { sourceId: 'index', table: 'items' }, { sourceId: 'index' },
+            { ...args, schema: 'invalid' }, { ...args, database: 'invalid.name' }, { ...args, sourceId: 'full', cursor: first.nextCursor }]) {
+            const rejected = await application.call('list_indexes', input);
+            assert.equal(JSON.parse(rejected.content[0].text).error.code, 'INVALID_ARGUMENT');
+          }
+          const denied = await application.call('list_indexes', { ...args, collection: 'outside' });
+          assert.equal(JSON.parse(denied.content[0].text).error.code, 'SCOPE_DENIED');
+          const native = await application.call('list_indexes', { ...args, collection: 'restricted' });
+          assert.equal(JSON.parse(native.content[0].text).error.details.reason, 'query_rejected');
+          const find = await application.call('mongodb_find', { sourceId: 'index', collection: 'items' });
+          assert.equal(JSON.parse(find.content[0].text).error.code, 'SCOPE_DENIED');
+          const indexes = [];
+          let cursor: string | undefined;
+          do {
+            const page = await query({ sourceId: 'full', collection: 'items', limit: 2, ...(cursor && { cursor }) });
+            indexes.push(...page.rows);
+            cursor = page.nextCursor;
+          } while (cursor);
+          assert.equal(indexes.length, 9);
+          assert.deepEqual(indexes.find(index => index.name === 'private_partial'), {
+            name: 'private_partial', columns: ['profile.rank'], unique: true, type: 'btree', partial: true,
+          });
+          assert.deepEqual(indexes.find(index => index.name === 'age'), {
+            name: 'age', columns: ['profile.age'], unique: true, type: 'btree', sparse: true,
+          });
+          assert.deepEqual(indexes.find(index => index.name === 'numeric_keys'), {
+            name: 'numeric_keys', columns: ['profile.name', '10', '2'], unique: false, type: 'btree',
+          });
+          assert.deepEqual(indexes.find(index => index.name === '_id_'), { name: '_id_', columns: ['_id'], unique: true, type: 'btree' });
+          assert.deepEqual(indexes.find(index => index.name === 'private_text'), { name: 'private_text', columns: ['secret'], unique: false, type: 'text' });
+          assert.deepEqual(indexes.find(index => index.name === 'private_wildcard'), { name: 'private_wildcard', columns: ['$**'], unique: false, type: 'wildcard' });
         } finally { await target.close(); }
       });
       await t.test('MongoDB returns lossless canonical BSON values and optionally rejects collection scans', async () => {
@@ -1253,6 +1415,7 @@ test('isolated real databases: TLS, native read-only grants, scopes, bounded dat
               finally { await new Promise<void>((resolve, reject) => endpoint.close(error => error ? reject(error) : resolve())); }
               continue;
             }
+            assert.ok(source.engine === 'mongodb' || source.engine === 'mysql' || source.engine === 'redis');
             const engine = source.engine === 'mongodb' ? 'mongo' : source.engine;
             const port = Number((await docker(['port', engineContainers.get(engine)!, String({ mysql: 3306, redis: 6379, mongo: 27017 }[engine])])).split(':').at(-1));
             await until(() => new Promise<void>((resolve, reject) => {

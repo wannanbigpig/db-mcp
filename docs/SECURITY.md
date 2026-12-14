@@ -1,6 +1,6 @@
 # 安全部署、能力边界与运维
 
-本文件描述 v2 默认安全只读运行时；开发/测试独立 write profile 已实现，见 [写入与恢复指南](WRITES.md)。生产写入、可信审批 token、远程网关仍不支持。部署前以 [验证记录](VALIDATION.md) 核对已测范围。
+db-mcp 4.2 使用 v4 配置，默认只读。开发和测试环境可在独立 stdio 实例上启用受控写入，见 [写入与恢复指南](WRITES.md)。生产写入、可信审批 token、远程网关仍不支持。部署前以 [验证记录](VALIDATION.md) 核对已测范围。
 
 内网数据源可配置 [SSH 通道](SSH.md)。按配置固定跳板机和数据库目标，首次建连时校验 SSH 主机密钥。数据库连接使用该数据源配置的 TLS 模式，数据库操作仍受读取范围和写入权限约束。
 
@@ -8,24 +8,24 @@
 
 管理员配置与可信数据库对象定义属于可信控制面；MCP 工具参数、数据库文档/值/名称属于数据面。数据不能更改配置、连接目标、秘密引用或权限。
 
-本服务是本机 stdio 子进程，不是多用户 HTTP 网关。无远程认证、OAuth、多用户 session 或用户到 source 的映射；不要直接用 stdio 转 HTTP 后暴露公网。同用户 Agent 若有 shell/文件读取权限，可以访问进程环境/秘密文件，这不在 MCP 工具隔离所能保证的范围内。需要真正隔离时使用专用 OS 用户/容器、只向 MCP 进程挂载秘密、网络 egress 白名单及独立数据库账号；还须核对 Agent 是否具有相同容器、进程、主机或密钥管理权限。
+服务支持本机 stdio 子进程和[本机只读 Streamable HTTP](CONFIGURATION.md#多会话共享本机只读服务)。HTTP 服务监听 `127.0.0.1`，使用 Bearer 令牌，同一用户的多个会话共享数据源权限。服务不提供多用户权限隔离、远程认证或 OAuth。不要将服务暴露到公网。同用户 Agent 若有 shell/文件读取权限，可以访问进程环境/秘密文件，这不在 MCP 工具隔离所能保证的范围内。需要真正隔离时使用专用 OS 用户/容器、只向 MCP 进程挂载秘密、网络 egress 白名单及独立数据库账号；还须核对 Agent 是否具有相同容器、进程、主机或密钥管理权限。
 
 数据库凭据及连接信息由管理员配置，MCP 工具只接收数据源 ID。日志不得记录完整配置、URI、参数、结果或 raw exception；关闭 Node/驱动 debug、生产 core dump 和不受控进程环境收集。应用 audit 记录不等同于不可篡改安全日志，也不证明数据库执行完成。
 
 ## 秘密与配置
 
-- 配置必须由管理员维护，设置为不可由 Agent 改写；所有 source 有稳定 ID 和用途。服务不执行配置热重载。
+- 配置由管理员维护，禁止 Agent 改写。给每个数据源分配稳定 ID 和用途。服务在请求时[复查配置和已使用的凭据文件](CONFIGURATION.md#热更新与撤权)。变更未能加载时，原配置继续生效。撤权后应核对 `configReloadError` 和目标源权限。
 - 本机单文件配置可使用数据库 `password` 或 `connectionString`。含凭据的配置按私有文件读取，要求当前 UID 拥有、权限为 0600 或更严、无末级符号链接。
 - env：启动器从秘密管理系统注入父环境；不要把实际密码写到 shell 历史、MCP JSON、源码或日志。
 - file：绝对路径、常规文件、当前 UID、0600 或更严、最大 64 KiB；拒绝末级符号链接。**不保证祖先目录无符号链接**，部署必须控制整条路径、目录 ownership 和 mount。容器/平台的符号链接型 projected secret 需管理员安全复制到私有 regular-file mount，不能为了兼容关闭检查。
 - file resolver 去除一个尾随换行，不 trim 空格。env 不作 newline 修剪。不支持空值、NUL 或无效 UTF-8 文件内容。
 - 不提供秘密枚举接口，也不自动请求 Keychain/云凭证。JS 字符串无法保证安全擦除，内存驻留仍是进程权限边界。
-- `--check` 无数据库连接，只核对配置、引用及 URI；不能当作 TLS/权限验收。
+- `--check` 离线核对配置、引用、URI、客户端私钥解密和证书配对。真实握手和账号权限需连接测试库验证。
 
 ### 轮换流程
 
 1. 管理员按数据库/秘密系统策略生成新独立身份/凭证；不把新值发给模型。
-2. 更新受控秘密及配置，重启 MCP 子进程，关闭全部旧连接。Redis `ACL SETUSER ... off` 不能被视为已撤销所有既有会话；必要时由管理员在服务端撤销/终止会话。
+2. 更新受控秘密文件或配置，调用 `list_sources` 触发重载，核实受影响的源已断开、没有 `configReloadError`。进程继承的环境变量变化时重启对应实例。Redis `ACL SETUSER ... off` 不能被视为已撤销所有既有会话；必要时由管理员在服务端撤销/终止会话。
 3. 以无敏感参数的受限读取核对新身份与范围；撤销旧凭证，检查数据库审计及残留会话。
 4. 若新配置失败，停止服务修复；仅可回到已满足同等安全边界的构建/凭证，不恢复动态全权连接。
 
@@ -33,13 +33,13 @@
 
 ## 应用权限先于数据库权限
 
-每个数据源默认只读。配置中的 `writes.actions` 决定源开放的写动作，启动后冻结。直接调用未开放的动作或指向黑名单目标会在数据库操作前被拒绝。数据库账号的原生授权仍独立生效。启用写入要求开发或测试环境、有效 journal 以及引擎的定位和并发条件。
+每个数据源默认只读。配置中的 `writes.actions` 决定源开放的写动作。写权限支持热更新。变更或移除数据源时，该源的旧预览失效。已发出的写入仍需核对最终结果。直接调用未开放的动作或指向黑名单目标会在数据库操作前被拒绝。数据库账号的原生授权仍独立生效。启用写入要求开发或测试环境、有效 journal 以及引擎的定位和并发条件。
 
 ### 默认读取范围
 
-没有表、字段或 key 前缀名单时，`access.readScope` 默认是 `database`。单个连接默认开放账号可读且未被排除的库。设置 `databaseScope: "default"` 可只开放配置的默认库。视图和函数可能间接访问其他数据库，需由管理员审查。
+没有读取名单时，`access.readScope` 默认是 `database`。MySQL、MariaDB、Redis 和 MongoDB 默认开放账号可读且未被排除的库，设置 `databaseScope: "default"` 可只开放配置的默认库。其他 SQL 源使用配置的数据库，Elasticsearch 按索引授权。视图和函数可能间接访问其他数据库，需由管理员审查。
 
-有 `tables` / `columns`、`collections` / `fields` 或 `keyPrefixes` 时，省略 `readScope` 会推导为 `allowlist`。空名单或读取模式冲突会拒绝启动。MySQL 未为指定表配置列名单时允许读取该表的全部列，MongoDB 要求为每个集合声明字段。
+有 `tables` / `columns`、`collections` / `fields`、`indices` / `fields` 或 `keyPrefixes` 时，省略 `readScope` 会推导为 `allowlist`。空名单或读取模式冲突会拒绝启动。MySQL 未为指定表配置列名单时允许读取该表的全部列，MongoDB 要求为每个集合声明字段。
 
 `allowKeyspaceScan` 默认关闭。启用后，`redis_keys` 可在所选库按读取范围执行有界扫描。MySQL 和 MongoDB 的列表工具会应用配置的读取名单。
 
@@ -113,17 +113,19 @@ filter 只接受等值标量和 `$oid`，不接受 `$where`、任意聚合/opera
 
 ## TLS 与版本能力
 
-每个数据源显式选择 `tls.mode`。只读源可将其设为 `disabled` 使用明文端口。写入源使用明文时，目标必须是开发或测试环境的回环地址。
+每个网络数据源显式选择 `tls.mode`。只读源可将其设为 `disabled` 使用明文端口。写入源使用明文时，目标必须是开发或测试环境的回环地址。
 
 | 组件 | 锁定版本 | 当前实现 |
 | --- | --- | --- |
-| MCP TypeScript SDK | 1.32.2 | stdio、取消 signal；自有逐帧有界传输使用 SDK 编解码，无 HTTP |
+| MCP TypeScript SDK | 1.32.2 | stdio 逐帧有界传输、本机只读 Streamable HTTP、请求取消 |
 | Zod | 4.6.7 | 配置/工具/journal 校验均使用 v4，JSON Schema 使用原生转换 |
 | mysql2 | 3.24.5 | `verify_identity` 使用可信 CA 和匹配证书的 DNS 主机名，使用 prepared stream |
 | node-redis | 4.7.1 | CA + checkServerIdentity(source.host)，DNS/IP；离线队列/重连关闭，内部队列有上限 |
 | MongoDB Node driver | 6.21.0 | CA + DNS/IP 验证，不接受 URI 安全覆盖；单主机固定 pool + 监控保留 |
 
-不能为了连接方便使用 rejectUnauthorized:false、tlsInsecure 或允许无效证书/hostname。CA 缺省使用系统信任，私有 CA 必须配置绝对路径 caFile。CA/证书文件由管理员维护；不能由模型指定。
+持续校验服务端证书和主机名，禁止使用 `rejectUnauthorized: false` 或 `tlsInsecure`。管理员在数据源中维护 CA、客户端证书和私钥引用，MCP 工具不接受这些参数。私有 CA 使用 `tls.caFile`，Oracle 单向 TCPS 使用 `NODE_EXTRA_CA_CERTS`。Oracle 双向 TCPS 必须提供 `tls.caFile`。
+
+需要[双向 TLS](../README.md#双向-tlsmtls)时，同时设置 `tls.certFile` 与 `tls.keyRef`，在服务端强制验证客户端证书。加密私钥使用独立的 `tls.passphraseRef`。建议将私钥和口令放入独立的私有文件，避免将原文写入配置、日志或聊天。明确引用的证书和私钥文件支持[热更新](CONFIGURATION.md#热更新与撤权)。
 
 MySQL 驱动 IP SAN 路径无法按 DNS 验证逻辑推定，当前 fail closed；使用真实 DNS/受控解析与证书 SAN，不通过临时关闭证书校验绕过。证书过期、错误 DNS、错误 IP SAN、不可信 CA 的验收以实际驱动和隔离数据库为准，见验证记录。
 
@@ -133,7 +135,7 @@ source 的 maxConcurrent 还受 maxConnections 限制，实例总并发/队列�
 
 读取、写预览与提交均联合获取实例/source 执行额度：不为等待 source 的请求预留实例执行名额。等待项同时受两级队列上限约束；取消或 queueTimeoutMs 到期时从两级队列一起移除，不能迟到执行。active 表示已同时取得额度的操作，queued 包括等待任一级额度的请求。
 
-MySQL 按源连接上限预留额度。Redis 保留一个默认库连接，多库或可写源另计专用连接。MongoDB 单主机按 maxPoolSize 加两个监控连接计。进程在首次建连前预留全部额度，适配器确认关闭后才归还。可回收的空闲源按最近使用时间排序，活动请求和有效写预览保护其连接。
+MySQL 按源连接上限预留额度。Redis 保留一个默认库连接，多库或可写源另计专用连接。MongoDB 单主机按 maxPoolSize 加两个监控连接计。进程在首次建连前预留全部额度，适配器确认关闭后才归还。空闲源默认 10 分钟后释放连接和 SSH 隧道，连接额度不足时也会按最近使用时间回收。请求清理完成、写入预览过期或释放、提交结束后才计空闲时间。显式调用 `ping` 要求该源允许此工具，并遵守选源、连接数及并发限制。
 
 MongoDB 读取在类型提升前保留 BSON，再转换为 canonical Extended JSON；编码后再计算单项/响应字节预算。可选 requireIndexedReads 只检查读取前的 winning plan，拒绝集合扫描/未知计划；不锁定预检后的索引或计划变化。
 
@@ -147,6 +149,6 @@ stdout backlog 达到 2 MiB 关闭 stdio；stderr 超过背压阈值停止写新
 
 ## 发布与安全回滚
 
-先通过 schema/单测/MCP 冒烟/原生权限/TLS/隔离三库测试及打包文件审查，再由管理员部署。`npm audit` 只表示已知公开依赖漏洞扫描，不代表无漏洞；固定版本和 lockfile 不代替安全更新流程。发布前需要补足验证记录中的未测项。
+部署前核对 schema、单元测试、MCP 冒烟、原生权限、TLS、[隔离数据库验证](VALIDATION.md)及打包文件审查结果。`npm audit` 只表示已知公开依赖漏洞扫描，不代表无漏洞；固定版本和 lockfile 不代替安全更新流程。发布前需要补足验证记录中的未测项。
 
-发布 whitelist 不包含 1.x handler/connector/security/config-loader、测试、`.env`、本地配置或秘密。旧模块仍在仓库供回归测试，不能被误当作 v2 API 使用。write profile 默认关闭，生产组合拒绝；已验证 W 子集和故障证据见验证记录，不能把开发/测试通过视为生产批准。
+发布 whitelist 不包含 1.x handler/connector/security/config-loader、测试、`.env`、本地配置或秘密。旧模块仍在仓库供回归测试，不属于当前 API。写入默认关闭，生产实例拒绝启用写入。开发及测试环境的验收结果不构成生产批准。

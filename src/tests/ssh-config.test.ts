@@ -51,6 +51,7 @@ test('SSH rejects missing host pins, inline secrets, ambiguous auth and dynamic 
 test('a read-only SSH source preserves its explicitly chosen database TLS mode and host pin', () => {
   const candidate = input(); Reflect.set(candidate.sources[0], 'tls', { mode: 'disabled' });
   const source = parseV2Config(candidate).sources[0];
+  assert.ok('tls' in source);
   assert.equal(source.tls.mode, 'disabled');
   assert.ok(source.ssh && 'hostKeySha256' in source.ssh);
   assert.equal(source.ssh.hostKeySha256, ssh.hostKeySha256);

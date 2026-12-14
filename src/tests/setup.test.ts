@@ -7,6 +7,7 @@ import { createSetupConfig, saveSetup, runSetup, type SetupAnswers, type SetupPr
 import { parseV2Config } from '../config/v2.js';
 import { resolveSecret } from '../config/secrets.js';
 import { validateMongoURI } from '../runtime/adapters.js';
+import { createTlsFixture } from './helpers/tls.js';
 import { clientKey, sshFixture } from './helpers/ssh.js';
 
 const password = '  fixture-only-密码@:/?#%+$  ';
@@ -120,7 +121,8 @@ test('Redis setup can use the existing default account without enabling writes o
 test('production setup verifies TLS identity and never silently relaxes MySQL IP verification', () => {
   for (const engine of ['mysql', 'redis', 'mongodb'] as const) {
     const { config } = createSetupConfig(baseAnswers(engine), secretPath);
-    assert.equal(config.instance.environment, 'production'); assert.equal(config.sources[0].tls.mode, 'verify_identity');
+    assert.equal(config.instance.environment, 'production');
+    assert.ok('tls' in config.sources[0]); assert.equal(config.sources[0].tls.mode, 'verify_identity');
   }
   assert.throws(() => createSetupConfig({ ...baseAnswers(), host: '127.0.0.1' }, secretPath), { code: 'INVALID_CONFIG' });
 });
@@ -129,7 +131,8 @@ test('plaintext setup requires explicit local development and an actual loopback
   for (const engine of ['mysql', 'redis', 'mongodb'] as const) {
     const answers = { ...baseAnswers(engine), localDevelopment: true, host: engine === 'mongodb' ? '::1' : 'localhost' };
     const { config, secret } = createSetupConfig(answers, secretPath);
-    assert.equal(config.instance.environment, 'development'); assert.deepEqual(config.sources[0].tls, { mode: 'disabled' });
+    assert.equal(config.instance.environment, 'development');
+    assert.ok('tls' in config.sources[0]); assert.deepEqual(config.sources[0].tls, { mode: 'disabled' });
     if (config.sources[0].engine === 'mongodb') {
       assert.equal(new URL(secret).hostname, '[::1]'); assert.equal(validateMongoURI(secret, config.sources[0], config), secret);
     }
@@ -299,6 +302,67 @@ test('MongoDB setup accepts blank answers for the default port, authentication d
   } finally { await rm(dir, { recursive: true, force: true }); }
 });
 
+test('setup validates fixed database names and account length before asking for the password', async () => {
+  for (const [choice, engine, database] of [['4', 'postgres', 'sales-north'], ['5', 'oracle', 'sales.example.com'],
+    ['6', 'clickhouse', 'pg_sales']] as const) {
+    const dir = await mkdtemp(path.join(tmpdir(), 'db-mcp-setup-fixed-'));
+    const username = 'r'.repeat(63);
+    const values = [choice, '2', 'localhost', '', ...(engine === 'clickhouse' ? ['sales-north', '9sales'] : []),
+      database, username + 'x', username, ...(engine === 'clickhouse' ? [] : ['sales']), password, '', ''];
+    const mock = mockPrompt(values);
+    try {
+      const result = await runSetup(mock.prompt, dir, entrypoint, executable);
+      assert.equal(values.length, 0);
+      assert.equal(mock.calls.filter(call => call.label.includes('专用数据库账号')).length, 2);
+      assert.equal(mock.calls.filter(call => call.options?.secret).length, 1);
+      if (engine === 'clickhouse') assert.equal(mock.calls.filter(call => call.label.includes('数据库名')).length, 3);
+      const source = parseV2Config(JSON.parse(await readFile(result.configPath, 'utf8'))).sources[0];
+      assert.equal(source.engine, engine);
+      assert.equal(source.database, database);
+      assert.ok('username' in source && source.username === username);
+    } finally { await rm(dir, { recursive: true, force: true }); }
+  }
+});
+
+test('mutual TLS setup verifies client files offline and stores references only', { skip: !process.getuid }, async () => {
+  const dir = await mkdtemp(path.join(tmpdir(), 'db-mcp-setup-mtls-'));
+  try {
+    const { caFile, certFile, keyFile } = await createTlsFixture(path.join(dir, 'certificates'));
+    const keyRef = 'file:' + keyFile;
+    for (const oracle of [false, true]) {
+      const values = [...(oracle ? ['5', '3'] : ['4', '3', '1']), 'localhost', oracle ? '2484' : '5432',
+        'sales', 'reader', 'reports', password, '1', ...(oracle ? [''] : []), caFile, certFile, 'invalid', keyRef, '', 'y'];
+      const mock = mockPrompt(values);
+      const result = await runSetup(mock.prompt, dir, entrypoint, executable);
+      assert.equal(values.length, 0);
+      const saved = await readFile(result.configPath, 'utf8');
+      assert.deepEqual(JSON.parse(saved).sources[0].tls, { mode: 'verify_identity', caFile, certFile, keyRef });
+      assert.doesNotMatch(saved + mock.messages.join('') + await readFile(result.clientConfigPath, 'utf8'), /PRIVATE KEY|BEGIN CERTIFICATE/);
+    }
+    assert.throws(() => createSetupConfig({ ...baseAnswers(), localDevelopment: true, host: 'localhost', certFile, keyRef },
+      secretPath), { code: 'INVALID_CONFIG' });
+  } finally { await rm(dir, { recursive: true, force: true }); }
+});
+
+test('Oracle setup accepts a domain-qualified SERVICE_NAME and saves the schema separately', async () => {
+  const dir = await mkdtemp(path.join(tmpdir(), 'db-mcp-setup-oracle-service-'));
+  const service = 'sales.us.example.com';
+  const values = ['5', '2', 'localhost', '', 'sales..example.com', service, 'mcp_reader', 'REPORTING', password, '', ''];
+  const mock = mockPrompt(values);
+  try {
+    const result = await runSetup(mock.prompt, dir, entrypoint, executable);
+    assert.equal(values.length, 0);
+    assert.equal(mock.calls[3].options?.defaultValue, '1521');
+    assert.equal(mock.calls.filter(call => call.label.includes('Oracle SERVICE_NAME')).length, 2);
+    const config = parseV2Config(JSON.parse(await readFile(result.configPath, 'utf8')));
+    const source = config.sources[0];
+    assert.equal(source.engine, 'oracle');
+    if (source.engine !== 'oracle') throw new Error();
+    assert.equal(source.database, service);
+    assert.deepEqual(source.access.schemas, ['REPORTING']);
+  } finally { await rm(dir, { recursive: true, force: true }); }
+});
+
 test('the default database setup skips object and prefix questions while retaining hidden passwords and privacy notice', async () => {
   for (const engine of ['mysql', 'redis', 'mongodb'] as const) {
     const dir = await mkdtemp(path.join(tmpdir(), 'db-mcp-setup-database-defaults-'));
@@ -358,6 +422,7 @@ test('SSH setup stores separate private secrets and verifies references without 
       const ref = auth.method === 'password' ? auth.passwordRef : auth.passphraseRef!;
       assert.equal((await stat(ref.slice(5))).mode & 0o777, 0o600);
       assert.equal(await resolveSecret(ref), method === 'password' ? 'fixture-ssh-password' : 'fixture-key-passphrase');
+      assert.ok('tls' in config.sources[0]);
       assert.equal(config.sources[0].tls.mode, 'verify_identity');
       assert.equal(fixture.authAttempts(), 0); assert.equal(fixture.targets.length, 0);
     }
@@ -396,5 +461,44 @@ test('SSH wizard defaults to local keys and stores only the SSH alias', async ()
     assert.equal(values.length, 0);
     assert.equal(mock.calls.filter(call => call.options?.secret).length, 1);
     assert.ok(!(await readdir(path.dirname(result.configPath))).some(filename => filename.startsWith('ssh-')));
+  } finally { await rm(dir, { recursive: true, force: true }); }
+});
+
+test('wizard keeps SQLite offline without credentials, and scopes MariaDB and Elasticsearch profiles', async () => {
+  const dir = await mkdtemp(path.join(tmpdir(), 'db-mcp-wizard-engines-'));
+  const filename = path.join(dir, 'not-created.db');
+  try {
+    const entries = [
+      ['sqlite', ['7', filename, '2', 'orders', 'id,name', 'y']],
+      ['mariadb', ['8', '2', 'localhost', '', 'test', 'reader', password, '2', 'orders', 'id,name', 'y']],
+      ['elasticsearch', ['9', '2', 'localhost', '', 'reader', password, '2', 'order-log', '@timestamp,trace-id', 'y']],
+    ] as const;
+    for (const [engine, answers] of entries) {
+      const values = [...answers];
+      const mock = mockPrompt(values);
+      const profile = await runSetup(mock.prompt, dir, entrypoint, executable);
+      assert.equal(values.length, 0);
+      const file = await readFile(profile.configPath, 'utf8');
+      assert.ok(!file.includes(password));
+      const { sources: [source] } = parseV2Config(JSON.parse(file));
+      assert.equal(source.engine, engine);
+      assert.equal(source.writes, undefined);
+      assert.equal(source.access.readScope, 'allowlist');
+      assert.equal(mock.calls.filter(call => call.options?.secret).length, engine === 'sqlite' ? 0 : 1);
+      if (source.engine === 'sqlite') {
+        assert.equal(source.filename, filename);
+        assert.deepEqual(source.access.columns.orders, ['id', 'name']);
+        assert.deepEqual((await readdir(path.dirname(profile.configPath))).sort(), ['client.json', 'config.json']);
+        await assert.rejects(stat(filename), { code: 'ENOENT' });
+      } else if (source.engine === 'mariadb') {
+        assert.equal(source.port, 3306);
+        assert.deepEqual(source.access.columns.orders, ['id', 'name']);
+      } else if (source.engine === 'elasticsearch') {
+        assert.equal(source.port, 9200);
+        assert.deepEqual(source.access.fields['order-log'], ['@timestamp', 'trace-id']);
+      }
+    }
+    assert.throws(() => createSetupConfig({ engine: 'sqlite', filename, readScope: 'allowlist', objects: [] }, secretPath),
+      { code: 'INVALID_CONFIG' });
   } finally { await rm(dir, { recursive: true, force: true }); }
 });

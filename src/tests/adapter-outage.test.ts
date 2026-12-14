@@ -13,7 +13,7 @@ import { SafeError } from '../runtime/errors.js';
 import { SourceRegistry } from '../runtime/sources.js';
 import type { MysqlWritePlan, RedisWritePlan } from '../runtime/write-policy.js';
 
-async function redisFixture(type: (peer: Socket) => void) {
+async function redisFixture(type: (peer: Socket) => void, ping = () => 'PONG') {
   const peers = new Set<Socket>();
   const info = 'redis_version:7.4.0\r\n';
   const server = createServer(peer => {
@@ -30,7 +30,7 @@ async function redisFixture(type: (peer: Socket) => void) {
         const command = lines[2];
         lines.splice(0, frameLines);
         if (command === 'TYPE') type(peer);
-        else peer.write(command === 'AUTH' ? '+OK\r\n' : command === 'PING' ? '+PONG\r\n' :
+        else peer.write(command === 'AUTH' ? '+OK\r\n' : command === 'PING' ? '+' + ping() + '\r\n' :
           command === 'INFO' ? '$' + Buffer.byteLength(info) + '\r\n' + info + '\r\n' : '-ERR unsupported fixture command\r\n');
       }
       pending = lines.join('\r\n');
@@ -56,6 +56,25 @@ function redisConfig(port: number, queryTimeoutMs: number, tier: 'read_write' | 
 }
 
 const typeArgs = { sourceId: 'cache', key: 'fixture:key' };
+
+test('Redis ping requires PONG on first contact and on a reused session', async t => {
+  let reply = 'OK', count = 0;
+  const server = await redisFixture(() => assert.fail('ping must not inspect keys'), () => { count++; return reply; });
+  const config = redisConfig(server.port, 1000);
+  const source = config.sources[0];
+  assert.equal(source.engine, 'redis');
+  const registry = new SourceRegistry(config, async () => new RedisReadAdapter(source, 'fixture-only'));
+  t.after(async () => { await registry.close(); await server.close(); });
+  const app = new Dispatcher(registry);
+  const ping = async () => JSON.parse((await app.call('ping', { sourceId: 'cache' })).content[0].text);
+  assert.equal((await ping()).error?.code, 'SOURCE_UNAVAILABLE');
+  reply = 'PONG';
+  registry.replaceSources(config, new Set(['cache']));
+  assert.deepEqual((await ping()).rows, [{ ok: true }]);
+  reply = 'OK';
+  assert.equal((await ping()).error?.code, 'SOURCE_UNAVAILABLE');
+  assert.equal(count, 3);
+});
 
 test('a MongoDB writer retries a replica-set member after an election and rejects unsupported topologies', async t => {
   const config = parseV2Config({ version: 4, instance: { name: 'mongo-election', environment: 'test',

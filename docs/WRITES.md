@@ -1,6 +1,6 @@
 # 开发/测试受控写入与恢复
 
-仅用于管理员明确隔离的 development/test 数据库、独立 stdio 实例和独立写账号。生产 `read_write`、`admin`、原始 SQL、DDL、批量、动态连接和模型提交脚本均不支持。不要把生产库标成 test 来绕过限制。逐笔审批在发起提交的 MCP 客户端中完成。
+仅用于管理员明确隔离的 development/test 数据库、独立 stdio 实例和独立写账号。生产 `read_write`、`admin`、原生 SQL 写入、DDL、批量、动态连接和模型提交脚本均不支持。不要把生产库标成 test 来绕过限制。逐笔审批在发起提交的 MCP 客户端中完成。
 
 ## 配置与上线前准备
 
@@ -8,13 +8,13 @@
 
 `writes.approvalMode` 默认为 `require_approval`，已配置 `writes` 的旧配置也采用该默认值。客户端须支持 MCP 表单确认。管理员可显式配置 `full_access` 免除人工批准，提交仍受动作、目标范围、原生授权和版本条件约束。
 
-同一个 `sourceId` 可通过 `database` 写入其他已开放的库。源级 `excludeDatabases` 拒绝读和写。`writes.excludeDatabases` 只禁止写入，`writes.excludeTables` 按库禁止指定表或集合的写入。Redis 用 `writes.excludeKeyPrefixes` 屏蔽指定前缀。允许的动作仍要满足账号原生权限、已配置的读取名单、精确定位和版本或值条件。Redis 写入须使用非 `default` 的专用 ACL 用户。
+多库数据源可通过 `database` 写入其他已开放的库。SQLite 固定为 `main`，Elasticsearch 使用 `index`。源级 `excludeDatabases` 拒绝读和写。`writes.excludeDatabases` 只禁止写入，`writes.excludeTables` 按库禁止指定表或集合的写入。Redis 用 `writes.excludeKeyPrefixes` 屏蔽指定前缀。允许的动作仍要满足账号原生权限、已配置的读取名单、精确定位和版本或值条件。Redis 写入须使用非 `default` 的专用 ACL 用户。
 
 journal 目录必须由管理员提前建立，位于仓库和发布目录之外，是当前 UID 所有的真实目录、0700 或更严；整个路径由可信运维控制。仅支持提供 `getuid`/Unix 文件语义的环境，Windows 不开放 write profile。不要放在不能提供可靠 rename/fsync 的共享/NFS 文件系统。本次验证的是本机 macOS 文件系统，不证明所有容器/磁盘故障下的 durability。
 
-`--check` 只做配置/秘密引用/URI 检查，不连接数据库，不证明 journal 可写或原生权限合规。普通启动打开 journal 后再连接固定数据库；必需 source 失败则关闭实例。既有 journal 的 instance name 必须匹配，变更名称需管理员管理已有记录，不能覆盖记录重新开始。
+`--check` 只做配置/秘密引用/URI 检查，不连接数据库，不证明 journal 可写或原生权限合规。启动时打开 journal，首次调用目标源的读取或预览工具时才连接该源。既有 journal 的 instance name 必须匹配，变更名称需管理员管理已有记录，不能覆盖记录重新开始。
 
-### MySQL 8.4 / mysql2 3.24.5
+### MySQL 8.4、MariaDB 11.4 / mysql2 3.24.5
 
 名单模式下，`access.tables` 中的表省略对应的 `access.columns` 条目时，已启用的写动作可使用表中符合以下规则的列。填写列名单时，定位主键、版本列和所有赋值列均须在名单内。每次写入仍只定位一行。
 
@@ -30,6 +30,41 @@ journal 目录必须由管理员提前建立，位于仓库和发布目录之外
 
 提交在既有行锁内先检查**本次更新涉及字段**的原值二进制表示总长度，不超过 source `maxItemBytes` 才用固定会话变量保存；超限为 DML 前 `not_started / BUDGET_EXCEEDED`，即使新值很小也不绕过。原字段内容不返回 Node、不做摘要落盘、不进入日志或 journal，连接销毁后释放变量；这不是整行大小或服务器 RSS 的保证。变量只在独立 SELECT 中写入，UPDATE 中只读。数值/字符串/二进制/时间/JSON 类型按存储表示比较：FLOAT/DOUBLE 先提升 DOUBLE，ENUM/SET 比较序号/位集，TIMESTAMP 使用原生 UNIX_TIMESTAMP 而非受时区影响的显示文本；geometry 和未知类型的 update 失败关闭，不宣称支持全部字段类型或物理存储字节等价。代表性原生测试范围见 [VALIDATION.md](VALIDATION.md)。会话变量不构成数据库管理员或持有 Performance Schema 观察权限者的秘密隔离，仍须限制管理/诊断权限。[会话变量](https://dev.mysql.com/doc/refman/8.4/en/user-variables.html)、[UNIX_TIMESTAMP](https://dev.mysql.com/doc/refman/8.4/en/date-and-time-functions.html#function_unix-timestamp)
 
+MariaDB 同样调用 `mysql_prepare_write`。安装 [mysql-write-guard.sql](mysql-write-guard.sql) 时请保留带版本号的条件注释，它们按数据库提供索引表达式元数据。只读原生 SQL 要用独立账号，授权检查支持可识别的直接 SELECT 授权和常规 `mysql_native_password` 认证信息。带额外角色或无法识别的授权会被拒绝。
+
+### SQLite
+
+SQLite 没有网络账号。使用独立的开发或测试文件，运行进程需要写入文件及其所在目录的权限。读取和预览只读打开已有文件，提交以读写方式重新打开同一个文件，使用 `BEGIN IMMEDIATE` 核对文件身份、结构版本、主键和预期行版本。不要在预览期间替换文件或重建同一主键的行。
+
+- 使用 `mysql_prepare_write`，传完整非空的整数或文本主键和业务字段。版本列默认为 `version`，必须声明为非空整数且不能属于主键。新增时版本从 0 开始，更新和删除传 `expectedVersion`。更新实际值不变时回滚并返回 `no_change`。
+- 只写普通表。带触发器、可能造成级联修改、向生成列或外键列赋值的操作会被拒绝。服务自动检查 SQLite 元数据，无需安装存储过程。`writes.excludeTables` 用 `{"main":["audit"]}` 排除表。
+
+### Elasticsearch
+
+配置现有普通索引，使用独立账号和最小索引权限。读取和预览需要 `read` 和 `view_index_metadata`。按动作授予 `create_doc`、`index` 或 `delete`，不要授予创建索引或更改映射的权限。保持索引、路由和映射稳定，变更前停止写入并丢弃预览。服务在提交前复查索引 UUID 和映射，复查与远端写入之间没有跨请求事务。
+
+- `es_prepare_write` 只接受具体索引上的单个文档 ID。插入要求该 ID 不存在，更新和删除必须提供从 `es_get_document` 或 `es_search` 获得的 `_seq_no`、`_primary_term`，参数名为 `ifSeqNo`、`ifPrimaryTerm`。版本变化时重新读取、复核并预览。
+- 只为已映射的顶层标量字段赋值。需要自定义路由、有摄取流水线或禁用完整 `_source` 的索引不支持写入。出现字段名单时不能删除整份文档。`writes.excludeIndices` 可以进一步禁止向指定索引写入。
+- 表单确认、过期、重复提交和未知结果处理与其他数据库共用。提交后查询最新文档使用 `es_get_document`，搜索依赖索引刷新。
+
+下面是已有测试实例中一个数据源的配置片段。实例还需要私有 journal 目录。
+
+```json
+{
+  "id": "dev-search", "engine": "elasticsearch", "host": "localhost",
+  "username": "mcp_writer", "passwordRef": "env:DB_MCP_ES_PASSWORD",
+  "tls": { "mode": "disabled" },
+  "access": { "indices": ["orders"] },
+  "writes": { "actions": ["insert", "update", "delete"] }
+}
+```
+
+以单次更新为例，调用 `es_prepare_write` 时替换为刚读到的版本值。
+
+```json
+{ "sourceId": "dev-search", "index": "orders", "id": "42", "action": "update", "ifSeqNo": 12, "ifPrimaryTerm": 1, "values": { "status": "paid" } }
+```
+
 ### MongoDB 7.0 / driver 6.21.0
 
 仅固定单主机、可写主节点的副本集支持写入；standalone/mongos/view/time-series/clustered collection 不支持。仍不提供自动发现和故障转移。只接受 `_id` 精确定位，不把声明唯一的其他字段或 partial/sparse 唯一索引当作唯一证明。
@@ -44,7 +79,7 @@ MongoDB 数据源的写入字段示例
 
 在固定 collection 授予必要 find/insert/update/remove/listIndexes，数据库授予 listCollections 用于真实 UUID/对象元数据；不授 dbOwner/root/dropCollection 等管理能力。元数据仅内部使用，不通过普通列表工具枚举其他集合。数据库账号的集合权限独立生效。
 
-MySQL/MongoDB 的整数版本是业务合作协议，不是永久记录身份：所有其他修改方也须推进版本，不能在有效预览期间删除重建、复用同一定位键并把版本重置（ABA）；MCP 自身的 delete + insert 重用同键也可能产生该风险。默认示例关闭 delete。管理员若不能保证版本协议/键代次，就不要开放对应更新/删除，应使用带不可复用 generation token 的业务专用工具，而不是把相同整数当作“必定是原来那条记录”的证明。
+MySQL、MariaDB、SQLite 和 MongoDB 的整数版本是业务合作协议，不是永久记录身份：所有其他修改方也须推进版本，不能在有效预览期间删除重建、复用同一定位键并把版本重置（ABA）；MCP 自身的 delete + insert 重用同键也可能产生该风险。默认示例关闭 delete。管理员若不能保证版本协议/键代次，就不要开放对应更新/删除，应使用带不可复用 generation token 的业务专用工具，而不是把相同整数当作“必定是原来那条记录”的证明。
 
 MongoDB 的版本字段须存为 BSON Int32、Int64，或值为整数的 Double，且在 0 至 `Number.MAX_SAFE_INTEGER` 之间。预览和提交均检查实际存储类型，非法类型或超限返回 `SCHEMA_UNSAFE`。
 
@@ -80,14 +115,14 @@ ACL SETUSER db_mcp_writer resetkeys resetchannels -@all ~dev:* +ping +info|serve
 
 ## 操作协议
 
-1. 调用相应 `mysql_prepare_write` / `mongodb_prepare_write` / `redis_prepare_write`，工具可传 `database` 选库，省略时使用默认库。只有条件匹配才产生服务端 UUID `operationId`，默认 60 秒有效；返回单目标及状态摘要，不保存参数正文到磁盘。
-2. 调用 `commit_write`，参数为 `{sourceId,operationId}`。在 `require_approval` 模式，客户端展示目标和变更。MySQL 展示参数化 SQL 及绑定值，MongoDB 和 Redis 展示动作与条件。MongoDB 还展示实际版本字段和版本变化：新增设为 0，更新有字段值变化时加一。用户须在当前预览有效期内明确批准。拒绝、取消、过期或客户端不支持确认时，返回 `not_started`。批准后才启动写入计时并重新校验条件和元数据。并发提交同一 ID 共用一次确认和提交结果。
+1. 调用相应 `mysql_prepare_write` / `mongodb_prepare_write` / `redis_prepare_write` / `es_prepare_write`。多库源可传 `database` 选库，省略时使用默认库。SQLite 使用 `main`，Elasticsearch 传 `index`。只有条件匹配才产生服务端 UUID `operationId`，默认 60 秒有效；返回单目标及状态摘要，不保存参数正文到磁盘。
+2. 调用 `commit_write`，参数为 `{sourceId,operationId}`。在 `require_approval` 模式，客户端展示目标和变更。MySQL、MariaDB 和 SQLite 展示参数化 SQL 及绑定值，MongoDB、Redis 和 Elasticsearch 展示动作与条件。MongoDB 还展示实际版本字段和版本变化：新增设为 0，更新有字段值变化时加一。用户须在当前预览有效期内明确批准。拒绝、取消、过期或客户端不支持确认时，返回 `not_started`。批准后才启动写入计时并重新校验条件和元数据。并发提交同一 ID 共用一次确认和提交结果。
 3. 检查返回 `state`，不能只看 MCP isError。目标不存在为 `TARGET_NOT_FOUND`，条件冲突为 `VERSION_CONFLICT`，数据库明确拒绝且确认未生效为 `WRITE_REJECTED`。排队超时返回 `not_started / REQUEST_CANCELLED`，队列满返回 `not_started / BUDGET_EXCEEDED`。提交可能为 `not_started`、`success`、`failed` 或 `unknown_outcome`，直接数量仅 0/1。无变化返回 `success` 和 `effect: no_change`。
 4. 查询 `operation_status`。超时先保守报告 unknown；同一进程晚到的明确确认可以修正为 success/failed，并清除过时错误码；最终持久化已故障时也在内存中如实报告确认结果并标注 journalDegraded，重启只信任磁盘记录。重复 commit 只返回已有状态。重启后不会靠读回猜测修正未知，更不会恢复执行。**存在 unknown 的 source 拒绝新的预览/提交**，不能换 ID 盲目重试；读取/状态查询保留，`server_runtime_status.writeBlockedSources` 给出受阻 ID。晚到确认若持久成功可解除该 source 的阻断，磁盘未知仍需管理员核查。
 
 预览不修改业务数据，但会持久登记新操作；相同参数再次预览也会产生新 ID、消耗 journal 容量。其 MCP annotations 为 `readOnlyHint:false`、`destructiveHint:false`、`idempotentHint:false`。读取与状态查询仍标注只读；这些提示不改变服务端写授权，也不把预览变成人工审批。
 
-MySQL 和 MongoDB 的 `expectedVersion` 接受到 `Number.MAX_SAFE_INTEGER`。达到该版本后，无变化更新仍返回 `no_change`，已授权删除仍可执行。需要继续递增的更新返回 `VERSION_LIMIT_REACHED`，数据库内容不变。
+MySQL、MariaDB、SQLite 和 MongoDB 的 `expectedVersion` 接受到 `Number.MAX_SAFE_INTEGER`。达到该版本后，无变化更新仍返回 `no_change`，已授权删除仍可执行。需要继续递增的更新返回 `VERSION_LIMIT_REACHED`，数据库内容不变。
 
 MySQL 示例：
 
@@ -112,7 +147,7 @@ Redis 示例：
 
 状态查询在快照保存完成后才显示新的持久状态。确认结果处于未知时立即阻断该 source 的后续写入，即使记录仍在等待保存。晚到确认只有在成功持久化后才解除阻断。
 
-单目录单实例，通过 O_EXCL writer.lock 防重复 writer，不共享多个进程。正常退出停止新提交、取消排队、关闭连接、等在途真实清理后释放锁。5 秒退出上限可能留下 pending/锁；崩溃锁不按 PID 猜测自动删除。
+单目录单实例，通过 O_EXCL writer.lock 防重复 writer，不共享多个进程。正常退出时停止新提交、取消排队、关闭连接。如果预览正在落盘，服务会等未发放的预览清理完成，再关闭日志并释放锁。等待选源的请求没有占用日志容量，不会拖延退出。超过 5 秒退出上限仍可能留下 pending 或锁。崩溃锁不按 PID 猜测自动删除。
 
 恢复步骤（管理员执行，MCP 没有解锁/重放工具）：
 
@@ -122,4 +157,11 @@ Redis 示例：
 4. 经授权查询 operation_status 及数据库/业务审计。仅值相同、目标不存在或版本变更不能证明此操作执行了；没有可靠操作标识时保留未知。不要自动补偿、自动重试或创建新的幂等表。
 5. 将已核查结果及备份交给受控运维流程管理；本版不提供修改未知状态或强制删记录的模型工具。容量不足时换目录前先停旧实例并保留未知记录、核查清单；新实例不能继承“旧操作未执行”的假设。
 
-凭证轮换同样先处理 pending/unknown、停止旧实例并关闭旧会话，再启动新身份；账号改密/off 不证明旧数据库会话已撤销。不得重放旧 journal。应用没有通用自动回滚、exactly once 或跨库事务承诺。
+### 热更新期间的写入
+
+- 若预览在日志落盘或配置复查期间过期，工具返回 `PREVIEW_EXPIRED` 并清理未发放的预览。审批和审批后的配置复查期间连接会保留，但不会延长预览有效期。提交进入 `pending` 前已过期时，结果为 `not_started` 和 `PREVIEW_EXPIRED`，需要重新预览。
+- 修改或删除写源、收紧授权、替换凭据文件都会使该源的旧预览过期。审批返回、排队结束和首次发送变更前复查权限。未发送的操作记录为 `not_started`。恢复权限后须重新预览。
+- 已发送的操作按实际确认结果记录。无法确认时标记 `unknown_outcome`，同 ID 删除重加也不能绕过写入阻断。仅当前仍有相应写入工具权限的源可以查询操作状态。未变化的源可继续提交自己的有效预览。
+- 开发或测试环境可在同一次配置更新中加入第一个写源和 `instance.journal`。最后一个写源停用后服务回到只读，写入工具消失，已打开的日志锁保留至 MCP 退出。
+
+凭据轮换前先核对未决写入，保存后核实重载状态和旧会话。账号改密/off 不证明旧数据库会话已撤销。不得重放旧 journal。应用没有通用自动回滚、exactly once 或跨库事务承诺。

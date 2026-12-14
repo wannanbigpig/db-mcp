@@ -26,11 +26,17 @@ export class ConcurrencyLimiter {
   // A shared waiter acquires both instance/source permits together. Waiting for one
   // must neither reserve the other nor evade either limiter's queue budget.
   async runCancellable<T>(task: () => Promise<T>, signal: AbortSignal, queueTimeoutMs: number, scope?: ConcurrencyLimiter): Promise<T> {
-    await this.acquire(queueTimeoutMs, undefined, signal, scope);
+    const release = await this.acquireCancellable(signal, queueTimeoutMs, scope);
     try {
       if (signal.aborted) throw new SafeError('REQUEST_CANCELLED');
       return await task();
-    } finally { this.release(scope); }
+    } finally { release(); }
+  }
+
+  // A timed-out connection can still be closing after the caller has returned.
+  async acquireCancellable(signal: AbortSignal, queueTimeoutMs: number, scope?: ConcurrencyLimiter): Promise<() => void> {
+    await this.acquire(queueTimeoutMs, undefined, signal, scope);
+    return () => this.release(scope);
   }
 
   async runWithTimeout<T>(task: () => Promise<T>, timeoutMs: number, message: string): Promise<T> {
