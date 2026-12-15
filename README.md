@@ -26,21 +26,22 @@
 
 **支持九种数据库，默认只读。** 点击数据库名称查看配置示例。
 
-| 数据库 | 原生只读 | 每项写入 | `engine` | 默认端口 |
-| --- | --- | --- | --- | --- |
-| [MySQL](docs/CONFIGURATION.md#mysql) | SELECT | 单行 | `mysql` | 3306 |
-| [MariaDB](docs/CONFIGURATION.md#mariadb) | SELECT | 单行 | `mariadb` | 3306 |
-| [PostgreSQL](docs/CONFIGURATION.md#postgresql) | SELECT | 单行 | `postgres` | 5432 |
-| [Oracle](docs/CONFIGURATION.md#oracle) | SELECT | 单行 | `oracle` | 1521 |
-| [ClickHouse](docs/CONFIGURATION.md#clickhouse) | SELECT | 仅&nbsp;INSERT | `clickhouse` | 8123 |
-| [SQLite](docs/CONFIGURATION.md#sqlite) | SELECT | 单行 | `sqlite` | 本地文件 |
-| [Redis](docs/CONFIGURATION.md#redis) | 单键命令 | 单键 | `redis` | 6379 |
-| [MongoDB](docs/CONFIGURATION.md#mongodb) | MQL | 单文档 | `mongodb` | 由 URI 指定 |
-| [Elasticsearch](docs/CONFIGURATION.md#elasticsearch) | SQL&nbsp;/&nbsp;DSL | 单文档 | `elasticsearch` | 9200 |
+| 数据库 | 原生只读 | 单笔写入 | 批量写入 | `engine` | 默认端口 |
+| --- | --- | --- | :---: | --- | --- |
+| [MySQL](docs/CONFIGURATION.md#mysql) | SELECT | 增删改 | ✅ 1–100 项 | `mysql` | 3306 |
+| [MariaDB](docs/CONFIGURATION.md#mariadb) | SELECT | 增删改 | ✅ 1–100 项 | `mariadb` | 3306 |
+| [PostgreSQL](docs/CONFIGURATION.md#postgresql) | SELECT | 增删改 | ✅ 1–100 项 | `postgres` | 5432 |
+| [Oracle](docs/CONFIGURATION.md#oracle) | SELECT | 增删改 | ✅ 1–100 项 | `oracle` | 1521 |
+| [ClickHouse](docs/CONFIGURATION.md#clickhouse) | SELECT | 仅新增 | ✅ 仅新增 | `clickhouse` | 8123 |
+| [SQLite](docs/CONFIGURATION.md#sqlite) | SELECT | 增删改 | ✅ 1–100 项 | `sqlite` | 本地文件 |
+| [Redis](docs/CONFIGURATION.md#redis) | 单键命令 | 新增、替换、删除 | ✅ 1–100 项 | `redis` | 6379 |
+| [MongoDB](docs/CONFIGURATION.md#mongodb) | MQL | 增删改 | ✅ 1–100 项 | `mongodb` | 由 URI 指定 |
+| [Elasticsearch](docs/CONFIGURATION.md#elasticsearch) | SQL&nbsp;/&nbsp;DSL | 增删改 | ✅ 1–100 项 | `elasticsearch` | 9200 |
 
 - **连接**　八种网络数据库均支持 [TLS、双向 TLS](docs/CONFIGURATION.md#双向-tlsmtls) 和 [SSH 隧道](docs/SSH.md)。Oracle 可通过 SSH 使用 [TCPS](docs/SSH.md#oracle-tcps)。
 - **写入**　生产和共享 HTTP 服务始终只读。开发或测试环境可在独立 stdio 实例中[授权增改删](docs/WRITES.md)，默认先预览再确认。
-- **[批量写入](docs/TOOLS.md#批量写入)**　单笔参数不变。原工具传 `items` 即可按已有权限提交 1–100 项。更新和删除须逐项指定目标和并发条件。撤权或失败会停止后续写入，已成功项不回滚。
+- **[批量写入](docs/TOOLS.md#批量写入)**　九种数据库均支持每批 **1–100 项**。单笔参数不变，批量时向同一预览工具传入 `items`，沿用已有写入权限。每项只操作一行、一个键或一个文档。更新和删除须逐项指定目标和并发条件。
+- **批次中断**　每批按顺序执行，失败或撤权时停止。已成功的操作不会回滚。
 
 ## 快速开始
 

@@ -27,21 +27,22 @@
 
 **All nine databases are read-only by default.** Select a database for setup examples.
 
-| Database | Native reads | Write per item | `engine` | Default port |
-| --- | --- | --- | --- | --- |
-| [MySQL](docs/CONFIGURATION.en.md#mysql) | SELECT | Single row | `mysql` | 3306 |
-| [MariaDB](docs/CONFIGURATION.en.md#mariadb) | SELECT | Single row | `mariadb` | 3306 |
-| [PostgreSQL](docs/CONFIGURATION.en.md#postgresql) | SELECT | Single row | `postgres` | 5432 |
-| [Oracle](docs/CONFIGURATION.en.md#oracle) | SELECT | Single row | `oracle` | 1521 |
-| [ClickHouse](docs/CONFIGURATION.en.md#clickhouse) | SELECT | Insert only | `clickhouse` | 8123 |
-| [SQLite](docs/CONFIGURATION.en.md#sqlite) | SELECT | Single row | `sqlite` | Local file |
-| [Redis](docs/CONFIGURATION.en.md#redis) | Commands | Single key | `redis` | 6379 |
-| [MongoDB](docs/CONFIGURATION.en.md#mongodb) | MQL | Single document | `mongodb` | From URI |
-| [Elasticsearch](docs/CONFIGURATION.en.md#elasticsearch) | SQL / DSL | Single document | `elasticsearch` | 9200 |
+| Database | Native reads | Single writes | Batch writes | `engine` | Default port |
+| --- | --- | --- | :---: | --- | --- |
+| [MySQL](docs/CONFIGURATION.en.md#mysql) | SELECT | Insert, update, delete | ✅ 1–100 items | `mysql` | 3306 |
+| [MariaDB](docs/CONFIGURATION.en.md#mariadb) | SELECT | Insert, update, delete | ✅ 1–100 items | `mariadb` | 3306 |
+| [PostgreSQL](docs/CONFIGURATION.en.md#postgresql) | SELECT | Insert, update, delete | ✅ 1–100 items | `postgres` | 5432 |
+| [Oracle](docs/CONFIGURATION.en.md#oracle) | SELECT | Insert, update, delete | ✅ 1–100 items | `oracle` | 1521 |
+| [ClickHouse](docs/CONFIGURATION.en.md#clickhouse) | SELECT | Insert only | ✅ Insert only | `clickhouse` | 8123 |
+| [SQLite](docs/CONFIGURATION.en.md#sqlite) | SELECT | Insert, update, delete | ✅ 1–100 items | `sqlite` | Local file |
+| [Redis](docs/CONFIGURATION.en.md#redis) | Commands | Create, replace, delete | ✅ 1–100 items | `redis` | 6379 |
+| [MongoDB](docs/CONFIGURATION.en.md#mongodb) | MQL | Insert, update, delete | ✅ 1–100 items | `mongodb` | From URI |
+| [Elasticsearch](docs/CONFIGURATION.en.md#elasticsearch) | SQL / DSL | Insert, update, delete | ✅ 1–100 items | `elasticsearch` | 9200 |
 
 - **Connections** — All eight network drivers support [TLS, mutual TLS](docs/CONFIGURATION.en.md#mutual-tls-mtls) and [SSH tunnels](docs/SSH.md#english). Oracle also supports [TCPS over SSH](docs/SSH.md#oracle-tcps).
 - **Writes** — Production and shared HTTP are always read-only. In development or test, [grant specific actions](docs/CONFIGURATION.en.md#controlled-writes) on a dedicated stdio instance. Preview changes and approve each commit by default.
-- **[Batch writes](docs/TOOLS.en.md#batch-writes)** — Keep single-write arguments or pass 1–100 `items` to the same tool under existing grants. Each update or delete needs a target and concurrency conditions. Revocation or failure stops further writes. Earlier successes remain committed.
+- **[Batch writes](docs/TOOLS.en.md#batch-writes)** — All nine databases support **1–100 items** per batch. Keep the original arguments for single writes or pass `items` to the same preview tool for a batch. Existing write grants apply. Each item targets one row, key or document. Updates and deletes require a target and a concurrency check for each item.
+- **Interrupted batches** — Items run in order. If an item fails or permission is revoked, the batch stops. Earlier successes remain committed.
 
 ## Quick start
 
