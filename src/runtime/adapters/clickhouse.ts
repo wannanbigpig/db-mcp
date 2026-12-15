@@ -10,7 +10,8 @@ import { ListRow } from '../pagination.js';
 import type { ReadPlan } from '../policy.js';
 import type { ReadAdapter } from '../sources.js';
 import type { TunnelEndpoint } from '../ssh-tunnel.js';
-import { check, type EngineSource } from './shared.js';
+import type { WriteAdapter, WritePlan, WritePreview } from '../write-policy.js';
+import { check, digest, quote, type EngineSource } from './shared.js';
 
 type ClickHouseOptions = TlsMaterial & { password: string; endpoint?: TunnelEndpoint };
 type Query = { query: string; query_params: Record<string, unknown> };
@@ -50,9 +51,17 @@ function catalogQuery(plan: ReadPlan, source: EngineSource<'clickhouse'>, offset
         `WHERE database = {schema:String} AND is_temporary = 0 AND match(name, {identifierPattern:String}) ` +
         `AND name NOT IN ('__proto__', 'constructor', 'prototype')${tableScope}${targetFilter} ORDER BY name${page}`, query_params };
     }
-    case 'describe_table':
-      return { query: `SELECT name, type, toBool(position(type, 'Nullable(') = 1 OR position(type, 'LowCardinality(Nullable(') = 1) AS nullable, ` +
-        `nullIf(comment, '') AS comment FROM system.columns WHERE ${entries}${columnScope} ORDER BY position${page}`, query_params };
+    case 'describe_table': {
+      const filters = plan.batch?.map(({ table, fields }, i) => {
+        query_params['table' + i] = table;
+        if (fields) query_params['fields' + i] = fields;
+        return `(table = {table${i}:String}` + (fields ? ` AND name IN {fields${i}:Array(String)}` : '') + ')';
+      });
+      const where = filters ? 'database = {schema:String} AND (' + filters.join(' OR ') + ')' : entries + columnScope;
+      const table = filters ? 'table, ' : '';
+      return { query: `SELECT ${table}name, type, toBool(position(type, 'Nullable(') = 1 OR position(type, 'LowCardinality(Nullable(') = 1) AS nullable, ` +
+        `nullIf(comment, '') AS comment FROM system.columns WHERE ${where} ORDER BY ${table}position${page}`, query_params };
+    }
     case 'list_indexes':
       // System tables expose free-form expressions. Only publish indexes whose
       // complete expression is an ordered list of visible, authorized columns.
@@ -111,6 +120,7 @@ function selectRows(plan: ReadPlan, schema: string): Query {
 
 export class ClickHouseReadAdapter implements ReadAdapter {
   private readonly client: ClickHouseClient;
+  readonly writer?: WriteAdapter;
   private closed = false;
   private unavailable?: (code: ErrorCode) => void;
 
@@ -142,6 +152,66 @@ export class ClickHouseReadAdapter implements ReadAdapter {
         output_format_json_quote_denormals: 1,
       },
     });
+    if (source.writes) this.writer = {
+      preview: (plan, signal) => this.insertPreview(plan, signal),
+      write: async (plan, fingerprint, signal, hooks) => {
+        const preview = await this.insertPreview(plan, signal);
+        if (preview.fingerprint !== fingerprint) throw new SafeError('SCHEMA_CHANGED');
+        const { sql, params } = preview.mysqlStatement!;
+        await hooks.beforeSend?.();
+        check(signal);
+        hooks.sent();
+        // No transaction or automatic retry. Any unconfirmed response is uncertain.
+        await this.client.command({ query: sql, query_params: Object.fromEntries(params.map((value, i) => ['p' + i, value])),
+          abort_signal: signal, clickhouse_settings: { readonly: '0', async_insert: 0, wait_end_of_query: 1 } });
+        return { state: 'success', effect: 'inserted', directAffected: 1 };
+      },
+    };
+  }
+
+  private async insertPreview(plan: WritePlan, signal: AbortSignal): Promise<WritePreview> {
+    if (plan.engine !== 'clickhouse' || plan.schema !== this.source.database) throw new SafeError('SCOPE_DENIED');
+    const table = quote(plan.schema) + '.' + quote(plan.target);
+    // A partial grant may hide columns from system.columns. Require the full
+    // table before using its metadata to validate a complete row.
+    const [read] = await this.nativeMetadata('CHECK GRANT SELECT ON ' + table, signal);
+    if (read?.result !== 1) throw new SafeError('SCOPE_DENIED');
+    // CHECK GRANT includes the session's readonly setting. Only the fixed
+    // privilege probe and the approved INSERT use the writer's normal mode.
+    const probe = await this.client.query({ query: 'CHECK GRANT INSERT ON ' + table,
+      abort_signal: signal, format: 'JSONEachRow', clickhouse_settings: { readonly: '0' } });
+    try {
+      const [grant] = await probe.json<{ result: number }>();
+      if (grant?.result !== 1) throw new SafeError('SCOPE_DENIED');
+    } finally { probe.close(); }
+    const columns = await this.nativeMetadata(`SELECT t.uuid AS uuid, t.create_table_query AS ddl, c.name AS field,
+        c.type AS kind, c.default_kind AS expression
+      FROM system.tables t JOIN system.columns c ON t.database=c.database AND t.name=c.table
+      JOIN system.databases d ON d.name=t.database
+      WHERE t.database={db:String} AND t.name={tbl:String} AND t.engine='MergeTree' AND d.engine='Atomic'
+        AND t.is_temporary=0 AND empty(t.dependencies_table) ORDER BY c.position LIMIT 33`, signal,
+      { db: plan.schema, tbl: plan.target });
+    if (!columns.length || columns.length !== Object.keys(plan.values).length) throw new SafeError('SCHEMA_UNSAFE');
+    const params: unknown[] = [];
+    const bindings = columns.map(({ field, kind, expression }, i) => {
+      if (typeof field !== 'string' || !Object.hasOwn(plan.values, field) || expression !== '' || typeof kind !== 'string') {
+        throw new SafeError('SCHEMA_UNSAFE');
+      }
+      const value = plan.values[field];
+      const integer = /^(U?)Int(8|16|32|64)$/.exec(kind);
+      if (integer) {
+        const bound = 2 ** (Number(integer[2]) - (integer[1] ? 0 : 1));
+        if (typeof value !== 'number' || !Number.isSafeInteger(value) || value < (integer[1] ? 0 : -bound) || value >= bound) {
+          throw new SafeError('INVALID_ARGUMENT');
+        }
+      } else if (kind === 'String') {
+        if (typeof value !== 'string' || Buffer.from(value).toString() !== value) throw new SafeError('INVALID_ARGUMENT');
+      } else if (kind !== 'Bool' || typeof value !== 'boolean') throw new SafeError('SCHEMA_UNSAFE');
+      params.push(value);
+      return '{p' + i + ':' + kind + '}';
+    });
+    const sql = 'INSERT INTO ' + table + ' (' + columns.map(c => quote(String(c.field))).join(', ') + ') SELECT ' + bindings.join(', ');
+    return { condition: 'match', fingerprint: digest(columns), mysqlStatement: { sql, params } };
   }
 
   onUnavailable(callback: (code: ErrorCode) => void): void { this.unavailable = callback; }

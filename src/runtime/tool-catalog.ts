@@ -2,6 +2,7 @@ import { z } from 'zod';
 import type { Tool } from '@modelcontextprotocol/sdk/types.js';
 import type { SourceConfig } from '../config/v2.js';
 import { elasticDefinitions } from './elasticsearch-policy.js';
+import { writeInput } from './write-input.js';
 import { maxRedisReadKeyBase64Length, maxRedisReadKeyBytes } from './redis-key.js';
 import { maxRedisDatabaseIndex, mongoDatabasePattern, mysqlDatabasePattern, mysqlIdentifierPattern, oracleServiceNamePattern, postgresIdentifierPattern } from './database-scope.js';
 
@@ -19,11 +20,26 @@ const mongoCollection = z.string().max(128).meta({ pattern: mongoCollectionPatte
 const mongoField = z.string().max(128).meta({ pattern: mongoFieldPattern.source });
 const scalar = z.union([z.string().max(4096), z.number().min(Number.MIN_SAFE_INTEGER).max(Number.MAX_SAFE_INTEGER), z.boolean(), z.null()]);
 const mongoValue = z.union([scalar, z.object({ $oid: z.string().regex(/^[0-9a-fA-F]{24}$/) }).strict()]);
+const nativeMongoField = z.string().regex(mongoFieldPattern);
+const comparison = z.object({
+  $eq: mongoValue.optional(), $ne: mongoValue.optional(), $gt: mongoValue.optional(), $gte: mongoValue.optional(),
+  $lt: mongoValue.optional(), $lte: mongoValue.optional(), $exists: z.boolean().optional(),
+  $in: z.array(mongoValue).min(1).max(64).optional(), $nin: z.array(mongoValue).min(1).max(64).optional(),
+}).strict().refine(value => Object.keys(value).length > 0);
+const nativeFilter = z.record(nativeMongoField, z.union([mongoValue, comparison]));
+const nativeProjection = z.record(nativeMongoField, z.union([z.literal(1), z.literal(0)]));
+const nativeSort = z.record(nativeMongoField, z.union([z.literal(1), z.literal(-1)]));
+const stage = z.union([
+  z.object({ $match: nativeFilter }).strict(), z.object({ $project: nativeProjection }).strict(),
+  z.object({ $sort: nativeSort }).strict(), z.object({ $limit: z.number().int().positive().max(1000) }).strict(),
+  z.object({ $skip: z.number().int().nonnegative().max(10000) }).strict(), z.object({ $count: nativeMongoField }).strict(),
+]);
 const redisReadKey = z.union([z.string().max(maxRedisReadKeyBytes),
   z.object({ base64: z.base64().max(maxRedisReadKeyBase64Length) }).strict()])
   .describe('UTF-8 文本或 {base64: "..."}，解码后最多 4096 字节。可直接传入 redis_keys 返回的 key。');
 const limit = z.number().int().min(1).max(1000).optional()
   .describe('本次希望返回的最大行数。默认及实际最大值由 list_sources 的 maxRows 给出。');
+const refresh = z.boolean().optional().describe('启用元数据缓存时传 true 清空该源缓存并重新读取。');
 const cursor = z.string().min(1).max(128).optional().describe('首页省略。续页原样传入上一页的 nextCursor，沿用同一源和查询范围。');
 const sort = (field: z.ZodString) => z.array(z.object({ field, direction: z.enum(['asc', 'desc']) }).strict()).max(8).optional()
   .describe('按给定顺序使用授权字段排序。');
@@ -34,6 +50,7 @@ const scanPrefix = z.string().max(128).optional()
   .describe('allowlist 源须传入 list_sources.scanPrefixes 中的一个前缀，database 源可省略或传空字符串。');
 const action = z.enum(['insert', 'update', 'delete']);
 const expectedVersion = z.number().int().min(0).optional();
+const rowWrite = { action, key: z.record(z.string(), scalar), expectedVersion, values: z.record(z.string(), scalar).optional() };
 const operationId = z.string().uuid();
 const databaseDescription = '省略时使用默认库。其他可用库可通过 list_databases 查找。';
 const mysqlReadSource = { sourceId, database: z.string().regex(mysqlDatabasePattern).optional().describe(databaseDescription) };
@@ -74,34 +91,36 @@ export const definitions: ToolDefinition[] = [
     description: '实际连接指定数据源并做只读连通性检查。成功返回一行 {ok:true}，不检查业务表读写权限。',
     schema: z.object({ sourceId }).strict() },
   { name: 'list_schemas', engine: schemaEngines, description: '分页列出数据源内获准访问的 schema。',
-    schema: z.object({ sourceId, limit, cursor }).strict() },
+    schema: z.object({ sourceId, limit, cursor, refresh }).strict() },
   { name: 'list_tables', engine: relationalEngines, description: '分页列出名称可供结构化工具使用的授权表和视图，以及可用的表注释。',
-    schema: z.object({ ...relationalSource, limit, cursor }).strict() },
-  { name: 'describe_table', engine: relationalEngines, description: '分页读取授权列的名称、类型、可空性和注释。传 include 时按 kind 区分表、列、索引和外键，所有部分共用分页和响应额度。',
-    schema: z.object({ ...sqlTable, limit, cursor,
-      include: z.array(z.enum(['table_comment', 'indexes', 'foreign_keys'])).min(1).max(3).optional()
+    schema: z.object({ ...relationalSource, limit, cursor, refresh }).strict() },
+  { name: 'describe_table', engine: relationalEngines, description: '分页读取授权列的名称、类型、可空性和注释。table 和 tables 二选一。批量或 include 按 kind 区分各部分，共用分页和响应额度。inferred_relationships 仅为推测，不能视作外键。',
+    schema: z.object({ ...relationalSource, table: sqlTable.table.optional(),
+      tables: z.array(name).min(1).max(32).optional().describe('同库同 schema 的不同表名。推断关系时至少两张表，续页保留顺序。'),
+      limit, cursor, refresh,
+      include: z.array(z.enum(['table_comment', 'indexes', 'foreign_keys', 'inferred_relationships'])).min(1).max(4).optional()
         .describe('额外读取的元数据，各项须拥有相应列表工具权限。续页沿用相同选择。'),
     }).strict() },
   { name: 'list_indexes', engine: [...relationalEngines, 'mongodb', 'elasticsearch'], description: '分页读取已授权的索引及有序字段。SQL 源传 table，MongoDB 传 collection，Elasticsearch 仅传 sourceId 和分页参数。判断唯一性时请留意 partial 和 sparse 标记。',
     schema: z.object({ ...relationalSource, database: z.union([relationalSource.database.unwrap(), mongoReadSource.database.unwrap()]).optional()
-      .describe(databaseDescription), table: sqlTable.table.optional(), collection: mongoCollection.optional(), limit, cursor }).strict() },
+      .describe(databaseDescription), table: sqlTable.table.optional(), collection: mongoCollection.optional(), limit, cursor, refresh }).strict() },
   { name: 'list_foreign_keys', engine: foreignKeyEngines, description: '分页读取外键关系。只返回源表和引用表两端列均获授权的完整关系。',
-    schema: z.object({ ...sqlTable, limit, cursor }).strict() },
-  { name: 'select_rows', engine: relationalEngines, description: '在授权表或视图上按列投影、等值过滤和排序。MySQL 和 Oracle 的 JSON 列返回保留数字精度的文本。结果受行数、字节数和执行时间限制。',
+    schema: z.object({ ...sqlTable, limit, cursor, refresh }).strict() },
+  { name: 'select_rows', engine: relationalEngines, description: '在授权表或视图上按列投影、等值过滤和排序。MySQL 和 Oracle 的 JSON 列以及 PostgreSQL 的 json 和 jsonb 列返回保留数字精度的 JSON 文本。结果受行数、字节数和执行时间限制。',
     schema: mysqlSelect.extend({ ...sqlTable,
       columns: z.array(name).min(1).max(128).optional().describe('只返回需要的授权列，可先调用 describe_table。'),
     }) },
   { name: 'mysql_list_tables', engine: mysqlEngines, description: '分页列出目标数据库内可读取的表/视图，指定白名单时仅返回该范围。',
-    schema: z.object({ ...mysqlReadSource, limit, cursor }).strict() },
+    schema: z.object({ ...mysqlReadSource, limit, cursor, refresh }).strict() },
   { name: 'mysql_select', engine: mysqlEngines, description: '在目标数据库的授权表/视图上进行参数化等值查询。不得传 SQL；JSON 列返回保留数字精度的原始 JSON 文本字符串。结果可能因预算截断。',
     schema: mysqlSelect },
   { name: 'mysql_select_raw_sql', engine: relationalEngines, description: '在启用原生 SQL 的关系型数据源执行单条只读 SELECT。每次展示 SQL 和绑定值，由用户确认。同名结果列用 AS 区分，返回行数受预算限制。',
     schema: z.object({ ...relationalSource,
       sql: z.string().min(1).max(8192).describe('单条 SELECT。MySQL、MariaDB 和 SQLite 使用 ?，PostgreSQL 使用 $1，Oracle 使用 :1，ClickHouse 使用 {p1:String} 等类型参数。只允许访问授权对象，禁用注释、执行提示、锁定读和写出。'),
       params: z.array(scalar).max(128).optional().describe('按位置提供占位符绑定的 JSON 标量值。'), limit }).strict() },
-  { name: 'mysql_describe_table', engine: mysqlEngines, description: '分页读取授权表/视图的授权列元数据。', schema: z.object({ ...mysqlReadSource, table: name, limit, cursor }).strict() },
+  { name: 'mysql_describe_table', engine: mysqlEngines, description: '分页读取授权表/视图的授权列元数据。', schema: z.object({ ...mysqlReadSource, table: name, limit, cursor, refresh }).strict() },
   { name: 'mysql_list_indexes', engine: mysqlEngines, description: '分页读取授权表的索引列、顺序、唯一性和索引类型。设有列名单时，仅返回所有列均获授权的索引。',
-    schema: z.object({ ...mysqlTable, limit, cursor }).strict() },
+    schema: z.object({ ...mysqlTable, limit, cursor, refresh }).strict() },
   { name: 'mysql_explain', engine: [...writableSqlEngines, 'postgres'], description: '用 select_rows 的结构化参数查看 MySQL、MariaDB、SQLite 或 PostgreSQL 授权基表的预估执行计划。可用计划字段依数据库而异。',
     schema: mysqlSelect.extend({ schema, table: name.describe('从 list_tables 选择 BASE TABLE。'),
       columns: z.array(name).min(1).max(128).optional().describe('被分析查询的授权列，可先调用 describe_table。'),
@@ -118,24 +137,41 @@ export const definitions: ToolDefinition[] = [
   { name: 'redis_memory_usage', engine: 'redis', description: '返回精确授权 key 的内存估算；不遍历其他 key。', schema: z.object({ ...redisReadSource, key: redisReadKey }).strict() },
   { name: 'redis_keys', engine: 'redis', description: '分页扫描明确允许扫描的数据源。白名单模式使用配置的字面量前缀，全库模式使用空 prefix。',
     schema: z.object({ ...redisReadSource, prefix: scanPrefix, limit, cursor }).strict() },
+  { name: 'redis_read_command', engine: ['redis'], description: '逐次确认单 key 只读命令。GET 用有界 GETRANGE 返回 Base64 片段。',
+    schema: z.object({ ...redisReadSource, key: redisReadKey,
+      command: z.enum(['GET', 'TYPE', 'TTL', 'PTTL', 'EXISTS', 'STRLEN', 'LLEN', 'HLEN', 'SCARD', 'ZCARD']) }).strict() },
+  { name: 'mongodb_find_raw', engine: ['mongodb'], description: '逐次确认 MongoDB find。支持字段比较、$in、$nin、$exists、投影和排序。',
+    schema: z.object({ ...mongoReadSource, collection: mongoCollection, filter: nativeFilter.optional(),
+      projection: nativeProjection.optional(), sort: nativeSort.optional(), limit }).strict() },
+  { name: 'mongodb_aggregate', engine: ['mongodb'], description: '逐次确认单集合只读管道，仅支持 $match、$project、$sort、$skip、$limit 和 $count。',
+    schema: z.object({ ...mongoReadSource, collection: mongoCollection, pipeline: z.array(stage).min(1).max(16), limit }).strict() },
   { name: 'mongodb_find', engine: 'mongodb', description: '查询目标数据库的集合；白名单模式限制集合及字段。filter 仅支持等值标量或 {$oid: "24位十六进制"}，不接受操作符/JavaScript。结果为保留 BSON 类型的 canonical Extended JSON。',
     schema: z.object({ ...mongoReadSource, collection: mongoCollection, filter: mongoFilter, fields: mongoFields, orderBy: sort(mongoField), limit }).strict() },
   { name: 'mongodb_find_one', engine: 'mongodb', description: '有界返回授权集合的至多一个文档，字段范围由服务端决定；结果为 canonical Extended JSON。',
     schema: z.object({ ...mongoReadSource, collection: mongoCollection, filter: mongoFilter, fields: mongoFields }).strict() },
-  { name: 'mongodb_list_collections', engine: 'mongodb', description: '分页列出目标数据库内可读取的集合；白名单模式只返回已配置的集合。', schema: z.object({ ...mongoReadSource, limit, cursor }).strict() },
+  { name: 'mongodb_list_collections', engine: 'mongodb', description: '分页列出目标数据库内可读取的集合；白名单模式只返回已配置的集合。', schema: z.object({ ...mongoReadSource, limit, cursor, refresh }).strict() },
   ...elasticDefinitions,
-  { name: 'mysql_prepare_write', engine: writableSqlEngines, requiresWrite: true, mutation: 'journal', description: '开发/测试：预览 MySQL、MariaDB 或 SQLite 单目标写入并持久登记新操作；重复预览会生成新 ID。完整主键、版本和字段由服务端验证；预览不是人工审批或备份。',
-    schema: z.object({ ...mysqlReadSource, table: name, action, key: z.record(z.string(), scalar), expectedVersion, values: z.record(z.string(), scalar).optional() }).strict() },
-  { name: 'mongodb_prepare_write', engine: 'mongodb', requiresWrite: true, mutation: 'journal', description: '开发/测试：预览 _id 单文档事务写入并持久登记新操作；重复预览会生成新 ID。不接受 upsert、操作符或批量。',
-    schema: z.object({ ...mongoReadSource, collection: mongoCollection, action, key: z.object({ _id: mongoValue }).strict(), expectedVersion, values: z.record(z.string(), scalar).optional() }).strict() },
-  { name: 'redis_prepare_write', engine: 'redis', requiresWrite: true, mutation: 'journal', description: '开发/测试：预览精确字符串 key 写入并持久登记新操作；重复预览会生成新 ID。覆盖/删除必须提供预期值和 TTL 条件。固定服务端原子逻辑，不接受脚本。',
-    schema: z.object({ ...redisReadSource, key: z.string().min(1).max(512), action: z.enum(['create', 'replace', 'delete']),
+  { name: 'sql_prepare_write', engine: ['postgres', 'oracle'], requiresWrite: true, mutation: 'journal',
+    description: '预览 PostgreSQL 或 Oracle 单行或同表批量写入（items）。每项须有完整主键，更新和删除还须传 expectedVersion。',
+    schema: writeInput(sqlTable, rowWrite) },
+  { name: 'clickhouse_prepare_write', engine: 'clickhouse', requiresWrite: true, mutation: 'journal',
+    description: '预览 ClickHouse 单行或同表批量追加（items）。每项提供全部列，主键不保证唯一，提交结果未知时不得重试。',
+    schema: writeInput(sqlTable, { action: z.literal('insert'), values: z.record(z.string(), scalar) }) },
+  { name: 'mysql_prepare_write', engine: writableSqlEngines, requiresWrite: true, mutation: 'journal',
+    description: '预览 MySQL、MariaDB 或 SQLite 单行或同表批量写入（items）。每项须有完整主键，更新和删除还须传 expectedVersion。',
+    schema: writeInput({ ...mysqlReadSource, table: name }, rowWrite) },
+  { name: 'mongodb_prepare_write', engine: 'mongodb', requiresWrite: true, mutation: 'journal',
+    description: '预览 MongoDB 单文档或同集合批量写入（items）。每项须有 key._id，更新和删除还须传 expectedVersion。不接受 upsert 或操作符。',
+    schema: writeInput({ ...mongoReadSource, collection: mongoCollection }, { ...rowWrite, key: z.object({ _id: mongoValue }).strict() }) },
+  { name: 'redis_prepare_write', engine: 'redis', requiresWrite: true, mutation: 'journal',
+    description: '预览 Redis 单键或同库批量写入（items）。每项须有精确 key，覆盖和删除还须传 expectedValue 和 expectedTtl。不接受脚本。',
+    schema: writeInput(redisReadSource, { key: z.string().min(1).max(512), action: z.enum(['create', 'replace', 'delete']),
       value: z.string().max(4096).optional(), expectedValue: z.string().max(4096).optional(),
       ttl: z.discriminatedUnion('mode', [z.object({ mode: z.literal('keep') }).strict(), z.object({ mode: z.literal('clear') }).strict(),
         z.object({ mode: z.literal('expire'), seconds: z.number().int().min(1).max(604800) }).strict()]).optional(),
       expectedTtl: z.discriminatedUnion('mode', [z.object({ mode: z.literal('persistent') }).strict(),
-        z.object({ mode: z.literal('expiring'), minMs: z.number().int().min(0), maxMs: z.number().int().min(1) }).strict()]).optional() }).strict() },
-  { name: 'commit_write', requiresWrite: true, mutation: 'database', description: '仅提交未过期预览绑定的操作 ID 一次。要求批准的源会发起逐笔人工确认；完全授权的源直接提交。结果未知时禁止盲目重试。', schema: z.object({ sourceId, operationId }).strict() },
+        z.object({ mode: z.literal('expiring'), minMs: z.number().int().min(0), maxMs: z.number().int().min(1) }).strict()]).optional() }) },
+  { name: 'commit_write', requiresWrite: true, mutation: 'database', description: '仅提交未过期的 operationId 一次。默认展示全部变更并要求确认。批量按序执行，completed 为已成功的前缀条数，部分成功不回滚。结果未知时禁止盲目重试。', schema: z.object({ sourceId, operationId }).strict() },
   { name: 'operation_status', requiresWrite: true, description: '查询当前授权 source 的已登记操作；未知不通过读回猜测成功，不重放。', schema: z.object({ sourceId, operationId }).strict() },
 ];
 
@@ -150,6 +186,9 @@ export function sourceAllows(source: SourceConfig, toolName: string): boolean {
   if (!tool || !toolSupportsEngine(tool, source.engine)) return false;
   if (tool.requiresWrite && !source.writes) return false;
   if (toolName === 'es_cluster_health') return source.access.readScope === 'database';
+  if (['redis_read_command', 'mongodb_find_raw', 'mongodb_aggregate', 'es_select_raw_sql', 'es_query_dsl'].includes(toolName)) {
+    return 'rawQuery' in source.access && source.access.rawQuery === true;
+  }
   if (toolName === 'mysql_select_raw_sql') return 'rawSql' in source.access && source.access.rawSql;
   return toolName !== 'redis_keys' || (source.engine === 'redis' && source.access.allowKeyspaceScan);
 }

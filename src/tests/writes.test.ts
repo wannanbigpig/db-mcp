@@ -271,6 +271,246 @@ async function fixture(writer: WriteAdapter, timeout = 1000, journalLimits?: { m
   return { dir, registry, operations, dispatcher, prepare, cleanup: async () => { await operations.stop(); await rm(dir, { recursive: true, force: true }); } };
 }
 
+const batchArgs = { sourceId: 'mysql', table: 'items', items: [1, 2, 3].map(id => ({
+  action: 'update', key: { tenant: 1, id }, expectedVersion: 0, values: { name: 'batch-private-' + id },
+})) };
+
+for (const outcome of ['unknown', 'throw', 'rejected'] as const) {
+  test('batch outcome precedes worker teardown: ' + outcome, { timeout: 10000 }, async () => {
+    let entering!: () => void, release!: () => void;
+    const closing = new Promise<void>(resolve => { entering = resolve; });
+    const gate = new Promise<void>(resolve => { release = resolve; });
+    let sent = false;
+    const f = await fixture({
+      preview: async () => ({ fingerprint: 'same', condition: 'match' }),
+      beginBatch: () => async () => { if (sent) { entering(); await gate; } },
+      write: async (_plan, _fp, _signal, hooks) => {
+        hooks.sent(); sent = true;
+        if (outcome === 'throw') throw new Error('lost reply');
+        return outcome === 'unknown' ? { state: 'unknown_outcome', code: 'WRITE_OUTCOME_UNKNOWN' } :
+          { state: 'failed', code: 'WRITE_REJECTED' };
+      },
+    }, 5000);
+    try {
+      const { operationId } = JSON.parse((await f.dispatcher.call('mysql_prepare_write', batchArgs)).content[0].text);
+      const controller = new AbortController();
+      const pending = f.dispatcher.call('commit_write', { sourceId: 'mysql', operationId }, controller.signal);
+      await closing;
+      assert.equal(f.registry.globalLimiter.snapshot().active, 1);
+      if (outcome !== 'rejected') assert.deepEqual(f.operations.blockedSources(), ['mysql']);
+      controller.abort();
+      const result = JSON.parse((await pending).content[0].text);
+      assert.equal(result.state, outcome === 'rejected' ? 'failed' : 'unknown_outcome');
+      assert.equal(result.code, outcome === 'rejected' ? 'WRITE_REJECTED' : 'WRITE_OUTCOME_UNKNOWN');
+      assert.equal(result.completed, 0);
+    } finally { release(); await f.cleanup(); }
+  });
+}
+
+test('every update and delete requires its own full conditions for both single and batch calls', async t => {
+  const directory = await mkdtemp(path.join(tmpdir(), 'db-mcp-conditions-'));
+  const writes = { actions: ['insert', 'update', 'delete'], approvalMode: 'full_access' };
+  const source = { username: 'writer', host: '127.0.0.1', passwordRef: 'env:UNUSED', tls: { mode: 'disabled' }, writes };
+  const config = parseV2Config({ version: 4, instance: { name: 'conditions', environment: 'test', journal: { directory } },
+    sources: [
+      { ...source, engine: 'mysql', id: 'sql', database: 'sales' },
+      { ...source, engine: 'postgres', id: 'pg', database: 'sales', writes: { ...writes, tables: ['public.items'] } },
+      { engine: 'mongodb', id: 'docs', database: 'sales', tls: source.tls, connectionStringRef: 'env:UNUSED', writes },
+      { ...source, engine: 'redis', id: 'cache' },
+      { ...source, engine: 'elasticsearch', id: 'es' },
+    ] });
+  let connections = 0;
+  const registry = new SourceRegistry(config, async () => { connections++; throw new Error('Unexpected connection'); });
+  const ops = new Operations(registry, await OperationJournal.open(config.instance.journal!, 'conditions'));
+  t.after(async () => { await ops.stop(); await rm(directory, { recursive: true, force: true }); });
+  const app = new Dispatcher(registry, undefined, ops);
+  const cases: [string, object, Record<string, unknown>][] = [
+    ['mysql_prepare_write', { sourceId: 'sql', table: 'items' }, { key: { id: 1 }, expectedVersion: 0 }],
+    ['sql_prepare_write', { sourceId: 'pg', table: 'items' }, { key: { id: 1 }, expectedVersion: 0 }],
+    ['mongodb_prepare_write', { sourceId: 'docs', collection: 'items' }, { key: { _id: 'id' }, expectedVersion: 0 }],
+    ['redis_prepare_write', { sourceId: 'cache' }, { key: 'key', expectedValue: 'old', expectedTtl: { mode: 'persistent' } }],
+    ['es_prepare_write', { sourceId: 'es', index: 'items' }, { id: 'doc', ifSeqNo: 0, ifPrimaryTerm: 1 }],
+  ];
+  for (const [tool, scope, conditions] of cases) {
+    const change = tool === 'redis_prepare_write' ? { action: 'replace', value: 'new', ttl: { mode: 'keep' } } :
+      { action: 'update', values: { label: 'new' } };
+    for (const action of [change, { action: 'delete' }]) {
+      for (const field of Object.keys(conditions)) {
+        const item = { ...action, ...conditions };
+        const bad = { ...item, [field]: undefined };
+        for (const payload of [bad, { items: [item, bad] }]) {
+          const result = JSON.parse((await app.call(tool, { ...scope, ...payload })).content[0].text);
+          assert.equal(result.error?.code, 'INVALID_ARGUMENT', tool + ' ' + field + ' ' + JSON.stringify(result));
+        }
+      }
+    }
+  }
+  assert.equal(connections, 0);
+});
+
+test('batch preview validates all conditions and grants before I/O, then shares one exact approval and journal entry', async t => {
+  let previews = 0, approvals = 0, writes = 0;
+  const f = await fixture({
+    preview: async plan => {
+      previews++;
+      assert.ok(plan.engine === 'mysql');
+      return { condition: 'match', fingerprint: String(plan.key.id), mysqlStatement: {
+        sql: 'UPDATE items SET name=? WHERE tenant=? AND id=? AND version=?', params: [plan.values?.name, 1, plan.key.id, 0],
+      } };
+    },
+    write: async (plan, fingerprint, _signal, hooks) => {
+      assert.ok(plan.engine === 'mysql');
+      assert.equal(fingerprint, String(plan.key.id));
+      hooks.sent(); writes++;
+      return { state: 'success', directAffected: writes === 2 ? 0 : 1, effect: writes === 2 ? 'no_change' : 'updated' };
+    },
+  }, 1000, { maxPrepared: 1, maxOperations: 1 }, true);
+  t.after(f.cleanup);
+  const call = async (args: unknown) => JSON.parse((await f.dispatcher.call('mysql_prepare_write', args)).content[0].text);
+  const row = batchArgs.items[0];
+  for (const invalid of [{ key: {} }, { key: { id: null } }, { key: undefined }, { expectedVersion: undefined },
+    { table: 'hidden' }, { sourceId: 'other' }, { values: { version: 2 } }, { action: 'delete', values: undefined }]) {
+    assert.ok((await call({ ...batchArgs, items: [row, { ...row, ...invalid }] })).error);
+  }
+  for (const bad of [{ ...batchArgs, ...row }, { ...batchArgs, items: [] }, { ...batchArgs, items: Array(101).fill(row) }]) {
+    assert.equal((await call(bad)).error.code, 'INVALID_ARGUMENT');
+  }
+  assert.equal(previews, 0);
+  assert.equal(f.registry.connectionStatus().reserved, 0);
+  const preview = await call(batchArgs);
+  assert.equal(preview.directTargets, 3);
+  assert.equal(previews, 3);
+  const args = { sourceId: 'mysql', operationId: preview.operationId };
+  const commit = async () => JSON.parse((await f.dispatcher.call('commit_write', args, undefined, async message => {
+    approvals++;
+    const approval = JSON.parse(message.slice(message.indexOf('\n') + 1));
+    assert.deepEqual(approval.items.map((item: { params: unknown[] }) => item.params),
+      batchArgs.items.map(item => [item.values.name, 1, item.key.id, 0]));
+    return 'accept';
+  })).content[0].text);
+  const [a, b] = await Promise.all([commit(), commit()]);
+  assert.deepEqual(a, b);
+  assert.equal(a.state, 'success');
+  assert.deepEqual([a.batchSize, a.completed, a.directAffected, approvals, writes], [3, 3, 2, 1, 3]);
+  assert.deepEqual(await commit(), a);
+  assert.doesNotMatch(await readFile(path.join(f.dir, 'operations.json'), 'utf8'), /batch-private|UPDATE items/);
+});
+
+test('a batch stops at the first conflict and remembers exactly the confirmed prefix on restart', async t => {
+  let writes = 0;
+  const f = await fixture({
+    preview: async () => ({ condition: 'match', fingerprint: 'ok' }),
+    write: async (_plan, _fp, _signal, hooks) => {
+      hooks.sent();
+      if (++writes === 1) return { state: 'success', directAffected: 1 };
+      return { state: 'failed', code: 'VERSION_CONFLICT', directAffected: 0 };
+    },
+  });
+  t.after(f.cleanup);
+  const preview = JSON.parse((await f.dispatcher.call('mysql_prepare_write', batchArgs)).content[0].text);
+  const args = { sourceId: 'mysql', operationId: preview.operationId };
+  const commit = async () => JSON.parse((await f.dispatcher.call('commit_write', args)).content[0].text);
+  const result = await commit();
+  assert.deepEqual([result.state, result.code, result.completed, result.directAffected], ['failed', 'VERSION_CONFLICT', 1, 1]);
+  assert.deepEqual(await commit(), result);
+  assert.equal(writes, 2);
+  await f.operations.stop();
+  const restored = await OperationJournal.open(f.operations.journal.options, 'writer');
+  try { assert.deepEqual(restored.get(args.operationId), result); } finally { await restored.close(); }
+});
+
+test('batch checkpoint failure preserves confirmed progress and sends no later item', { timeout: 10000 }, async () => {
+  let sent = 0;
+  const f = await fixture({
+    preview: async () => ({ condition: 'match', fingerprint: 'ok' }),
+    write: async (_plan, _fp, _signal, hooks) => {
+      hooks.sent(); sent++;
+      return { state: 'success', directAffected: 1 };
+    },
+  }, 5000);
+  const preview = JSON.parse((await f.dispatcher.call('mysql_prepare_write', batchArgs)).content[0].text);
+  const args = { sourceId: 'mysql', operationId: preview.operationId };
+  const checkpoint = pauseSnapshot(f.operations.journal, 1, true, 'persistProgress');
+  try {
+    const commit = f.dispatcher.call('commit_write', args);
+    await checkpoint.saving;
+    assert.equal(sent, 1);
+    checkpoint.resume();
+    const result = JSON.parse((await commit).content[0].text);
+    assert.deepEqual([result.state, result.code, result.completed, result.directAffected, result.journalDegraded],
+      ['failed', 'JOURNAL_UNAVAILABLE', 1, 1, true]);
+    assert.deepEqual(JSON.parse((await f.dispatcher.call('operation_status', args)).content[0].text), result);
+    assert.equal(sent, 1);
+  } finally { checkpoint.resume(); await f.cleanup(); }
+});
+
+test('SQLite checkpoints preserve no-change counts, recover torn final writes and reject corruption', async t => {
+  const directory = await mkdtemp(path.join(tmpdir(), 'db-mcp-append-'));
+  t.after(() => rm(directory, { recursive: true, force: true }));
+  const options = parseV2Config(configuration(directory)).instance.journal!;
+  const j = await OperationJournal.open(options, 'writer');
+  const { operationId: id } = await j.prepare('edit', 'mysql_prepare_write', undefined, undefined, 4);
+  const filename = path.join(directory, 'write-v2-' + id + '.json');
+  await j.pending(id);
+  await j.progress(id, 1, 1, 'append');
+  await j.progress(id, 2, 1, 'append');
+  const prefix = await readFile(filename, 'utf8');
+  await j.progress(id, 3, 2, 'append');
+  await j.close();
+  const full = await readFile(filename, 'utf8');
+  assert.ok(full.startsWith(prefix + '\n'));
+  for (const invalid of [full.replace(',1,1]', ',1,0]'), full + '\n[invalid]']) {
+    await writeFile(filename, invalid);
+    await assert.rejects(OperationJournal.open(options, 'writer'), { code: 'JOURNAL_UNAVAILABLE' });
+    assert.equal(await readFile(filename, 'utf8'), invalid);
+  }
+  for (const [bytes, count, changed] of [[full.slice(0, -8), 2, 1], [full, 3, 2]] as const) {
+    await writeFile(filename, bytes);
+    const recovered = await OperationJournal.open(options, 'writer');
+    try {
+      const record = recovered.get(id)!;
+      assert.deepEqual([record.state, record.completed, record.directAffected], ['unknown_outcome', count, changed]);
+      assert.ok(recovered.hasUnknown('edit'));
+      await assert.rejects(recovered.pending(id), { code: 'PREVIEW_EXPIRED' });
+      assert.deepEqual(JSON.parse(await readFile(filename, 'utf8')).record, record);
+    } finally { await recovered.close(); }
+  }
+});
+
+test('SQLite fails closed if the progress file changes before the next append', async t => {
+  const directory = await mkdtemp(path.join(tmpdir(), 'db-mcp-append-loss-'));
+  const j = await OperationJournal.open(parseV2Config(configuration(directory)).instance.journal!, 'writer');
+  t.after(async () => { await j.close(); await rm(directory, { recursive: true, force: true }); });
+  const { operationId: id } = await j.prepare('edit', 'mysql_prepare_write', undefined, undefined, 3);
+  await j.pending(id);
+  await j.progress(id, 1, 1, 'append');
+  const filename = path.join(directory, 'write-v2-' + id + '.json');
+  await writeFile(filename, 'changed');
+  await assert.rejects(j.progress(id, 2, 2, 'append'), { code: 'JOURNAL_UNAVAILABLE' });
+  assert.equal(j.healthy(), false);
+  assert.equal(j.get(id)?.completed, 1);
+  assert.equal(await readFile(filename, 'utf8'), 'changed');
+});
+
+test('a pending batch recovered from disk only reports its confirmed prefix and blocks replay', async t => {
+  const dir = await mkdtemp(path.join(tmpdir(), 'db-mcp-batch-recovery-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const options = parseV2Config(configuration(dir)).instance.journal!;
+  const journal = await OperationJournal.open(options, 'writer');
+  const { operationId } = await journal.prepare('mysql', 'mysql_prepare_write', undefined, undefined, 4);
+  await journal.pending(operationId);
+  await journal.progress(operationId, 1, 1);
+  await journal.progress(operationId, 2, 2);
+  await journal.close();
+  const recovered = await OperationJournal.open(options, 'writer');
+  try {
+    const status = recovered.get(operationId)!;
+    assert.deepEqual([status.state, status.batchSize, status.completed, status.directAffected], ['unknown_outcome', 4, 2, 2]);
+    assert.ok(recovered.hasUnknown('mysql'));
+    await assert.rejects(recovered.pending(operationId), { code: 'PREVIEW_EXPIRED' });
+  } finally { await recovered.close(); }
+});
+
 test('one approval precedes the first write and concurrent commits share the result', { timeout: 5000 }, async () => {
   let writes = 0, prompts = 0;
   const statement = { sql: 'UPDATE `items` SET `name` = ? WHERE `tenant` = ? AND `id` = ?', params: ['secret-test-value', 1, 2] };
@@ -332,15 +572,15 @@ test('default approval rejects absent, denied, cancelled, and expired confirmati
   } finally { await f.cleanup(); }
 });
 
-function pauseSnapshot(journal: OperationJournal, skip = 0, fail = false) {
-  const storage = journal as unknown as { persist(...args: unknown[]): Promise<void> };
-  const persist = storage.persist;
+function pauseSnapshot(journal: OperationJournal, skip = 0, fail = false, method: 'persist' | 'persistProgress' = 'persist') {
+  const storage = journal as unknown as Record<typeof method, (...args: unknown[]) => Promise<void>>;
+  const persist = storage[method];
   let started!: () => void, resume!: () => void;
   const saving = new Promise<void>(resolve => { started = resolve; });
   const paused = new Promise<void>(resolve => { resume = resolve; });
-  storage.persist = async function (...args) {
+  storage[method] = async function (...args) {
     if (skip-- === 0) {
-      storage.persist = persist;
+      storage[method] = persist;
       started(); await paused;
       if (fail) throw new Error('simulated snapshot failure');
     }
@@ -629,4 +869,158 @@ test('a killed writer leaves a lock; explicit stopped-instance recovery keeps du
     const recovered = await OperationJournal.open(options, 'crash');
     assert.equal(recovered.get(id)?.state, 'unknown_outcome'); await recovered.close();
   } finally { if (child.exitCode === null && child.signalCode === null) child.kill('SIGKILL'); await rm(dir, { recursive: true, force: true }); }
+});
+
+test('MCP discovery declares mutually exclusive legacy row and batch forms', async () => {
+  const { AjvJsonSchemaValidator } = await import('@modelcontextprotocol/sdk/validation/ajv-provider.js');
+  const validator = new AjvJsonSchemaValidator();
+  const sources = ['mysql', 'postgres', 'redis', 'mongodb', 'clickhouse', 'elasticsearch'].map(engine =>
+    ({ id: engine, engine, writes: { actions: ['insert'] }, access: {} })) as ReturnType<typeof parseV2Config>['sources'];
+  const tools = catalog(sources).filter(t => t.name.endsWith('_prepare_write'));
+  assert.equal(tools.length, 6);
+  for (const tool of tools) {
+    const valid = validator.getValidator(tool.inputSchema);
+    const sourceId = (tool.inputSchema.properties!.sourceId as { enum: string[] }).enum[0];
+    const scope = { sourceId, ...(sourceId === 'redis' ? {} : sourceId === 'mongodb' ? { collection: 'items' } :
+      sourceId === 'elasticsearch' ? { index: 'items' } : { table: 'items' }) };
+    const row = sourceId === 'redis' ? { key: 'k', action: 'create', value: 'x', ttl: { mode: 'clear' } } :
+      { action: 'insert', values: { name: 'x' }, ...(sourceId === 'clickhouse' ? {} :
+        sourceId === 'elasticsearch' ? { id: 'a' } : { key: sourceId === 'mongodb' ? { _id: 1 } : { id: 1 } }) };
+    assert.ok(valid({ ...scope, ...row }).valid, tool.name);
+    assert.ok(valid({ ...scope, items: [row] }).valid, tool.name);
+    assert.ok(!valid(scope).valid, tool.name);
+    assert.ok(!valid({ ...scope, ...row, items: [row] }).valid, tool.name);
+    assert.ok(!valid({ ...scope, items: [row], values: {} }).valid, tool.name);
+  }
+});
+
+for (const batch of [false, true]) test('missing index cannot discard a blocked single write: batch=' + batch, async t => {
+  const directory = await mkdtemp(path.join(tmpdir(), 'db-mcp-lost-index-'));
+  t.after(() => rm(directory, { recursive: true, force: true }));
+  const options = parseV2Config(configuration(directory)).instance.journal!;
+  const j = await OperationJournal.open(options, 'writer');
+  const { operationId } = await j.prepare('mysql', 'mysql_prepare_write');
+  await j.pending(operationId);
+  if (batch) await j.prepare('mysql', 'mysql_prepare_write', undefined, undefined, 2);
+  await j.close();
+  const file = path.join(directory, 'operations.json');
+  if (batch) await unlink(path.join(directory, 'journal.initialized')); // Previous source build.
+  await rename(file, file + '.offline');
+  await assert.rejects(OperationJournal.open(options, 'writer'), { code: 'JOURNAL_UNAVAILABLE' });
+  await assert.rejects(readFile(file), { code: 'ENOENT' });
+  await rename(file + '.offline', file);
+  const restored = await OperationJournal.open(options, 'writer');
+  try { assert.ok(restored.hasUnknown('mysql')); } finally { await restored.close(); }
+});
+
+for (const phase of ['index', 'detail']) test('failed preview publication frees the last slot: ' + phase, async t => {
+  for (const tool of ['sql_prepare_write', 'clickhouse_prepare_write']) for (const size of [undefined, 2]) {
+    const directory = await mkdtemp(path.join(tmpdir(), 'db-mcp-unpublished-'));
+    t.after(() => rm(directory, { recursive: true, force: true }));
+    const options = { ...parseV2Config(configuration(directory)).instance.journal!, maxOperations: 1 };
+    const j = await OperationJournal.open(options, 'writer');
+    const storage = j as unknown as { save(name: string, data: string): Promise<void> };
+    const save = storage.save.bind(j);
+    t.mock.method(storage, 'save', async (name: string, data: string) => {
+      if (phase === 'index' && name === 'operations.json') throw new Error('index unavailable');
+      await save(name, data);
+      if (phase === 'detail' && name.startsWith('write-v2-')) throw new Error('error after rename');
+    });
+    try { await assert.rejects(j.prepare('edit', tool, undefined, undefined, size), { code: 'JOURNAL_UNAVAILABLE' }); }
+    finally { await j.close(); }
+    const reopened = await OperationJournal.open(options, 'writer');
+    try { assert.equal((await reopened.prepare('other', 'mysql_prepare_write')).state, 'prepared'); }
+    finally { await reopened.close(); }
+  }
+});
+
+test('re-upgrade keeps hidden v2 records and visible v1 entries even when their sum exceeds the budget', async t => {
+  const directory = await mkdtemp(path.join(tmpdir(), 'db-mcp-reupgrade-'));
+  t.after(() => rm(directory, { recursive: true, force: true }));
+  const options = { ...parseV2Config(configuration(directory)).instance.journal!, maxOperations: 1 };
+  const modern = await OperationJournal.open(options, 'writer');
+  const { operationId } = await modern.prepare('pg', 'sql_prepare_write');
+  await modern.pending(operationId);
+  const done = await modern.finish(operationId, { state: 'success', directAffected: 1 });
+  await modern.close();
+  const index = path.join(directory, 'operations.json');
+  const legacy = JSON.parse(await readFile(index, 'utf8'));
+  assert.deepEqual(legacy.records, []);
+  // The old writer sees a free slot and fills it with an unresolved single write.
+  const id = 'ddc099e9-3679-41f3-9f03-5ad10318892d';
+  legacy.records.push({ ...done, operationId: id, sourceId: 'mysql', tool: 'mysql_prepare_write',
+    state: 'pending', directAffected: undefined });
+  await writeFile(index, JSON.stringify(legacy));
+  for (let i = 0; i < 2; i++) {
+    const reopened = await OperationJournal.open(options, 'writer');
+    try {
+      assert.deepEqual(reopened.get(operationId), done);
+      assert.equal(reopened.get(id)?.state, 'unknown_outcome');
+      assert.equal(reopened.hasUnknown('mysql'), true);
+      await assert.rejects(reopened.prepare('pg', 'sql_prepare_write'), { code: 'BUDGET_EXCEEDED' });
+    } finally { await reopened.close(); }
+  }
+});
+
+test('failed pending publication cannot turn an unsent write into an unknown on restart', async t => {
+  const directory = await mkdtemp(path.join(tmpdir(), 'db-mcp-before-send-'));
+  t.after(() => rm(directory, { recursive: true, force: true }));
+  const options = parseV2Config(configuration(directory)).instance.journal!;
+  for (const tool of ['mysql_prepare_write', 'sql_prepare_write']) {
+    for (const failIndex of [true, false]) {
+      const j = await OperationJournal.open(options, 'writer');
+      const { operationId } = await j.prepare('edit', tool, undefined, undefined, 2);
+      const storage = j as unknown as { save(name: string, data: string): Promise<void> };
+      const save = storage.save.bind(j);
+      t.mock.method(storage, 'save', async (name: string, data: string) => {
+        if ((name === 'operations.json') === failIndex) throw new Error('simulated disk failure');
+        await save(name, data);
+      });
+      try { await assert.rejects(j.pending(operationId), { code: 'JOURNAL_UNAVAILABLE' }); }
+      finally { await j.close(); }
+      const reopened = await OperationJournal.open(options, 'writer');
+      try {
+        assert.equal(reopened.get(operationId)?.state, 'not_started');
+        assert.equal(reopened.hasUnknown('edit'), false);
+      } finally { await reopened.close(); }
+    }
+  }
+});
+
+test('v1 journal summaries preserve single writes, upgrade inline batches and protect unresolved details', async t => {
+  const directory = await mkdtemp(path.join(tmpdir(), 'db-mcp-upgrade-'));
+  t.after(() => rm(directory, { recursive: true, force: true }));
+  const options = parseV2Config(configuration(directory)).instance.journal!;
+  const first = await OperationJournal.open(options, 'writer');
+  const index = path.join(directory, 'operations.json');
+  const single = await first.prepare('mysql', 'mysql_prepare_write');
+  await first.pending(single.operationId);
+  const done = await first.finish(single.operationId, { state: 'success', directAffected: 1, effect: 'updated', version: 2 });
+  const inline = await first.prepare('mysql', 'mysql_prepare_write');
+  await first.close();
+  // Original source builds stored the batch fields directly in version 1.
+  const old = JSON.parse(await readFile(index, 'utf8'));
+  Object.assign(old.records[1], { batchSize: 4, completed: 2, directAffected: 2, state: 'pending' });
+  await writeFile(index, JSON.stringify(old));
+  const current = await OperationJournal.open(options, 'writer');
+  try {
+    assert.deepEqual(current.get(single.operationId), done);
+    assert.ok(current.hasUnknown('mysql'));
+    assert.equal(current.get(inline.operationId)?.completed, 2);
+  } finally { await current.close(); }
+  const legacy = JSON.parse(await readFile(index, 'utf8'));
+  assert.equal(legacy.version, 1);
+  assert.deepEqual(legacy.records[0], done);
+  assert.equal(legacy.records[1].state, 'unknown_outcome');
+  for (const key of ['completed', 'batchSize', 'directAffected']) assert.ok(!Object.hasOwn(legacy.records[1], key));
+  const detail = path.join(directory, 'write-v2-' + inline.operationId + '.json');
+  const bytes = await readFile(detail);
+  await unlink(detail);
+  await assert.rejects(OperationJournal.open(options, 'writer'), { code: 'JOURNAL_UNAVAILABLE' });
+  await writeFile(detail, bytes, { mode: 0o600 });
+  const restored = await OperationJournal.open(options, 'writer');
+  try {
+    assert.ok(restored.hasUnknown('mysql'));
+    assert.equal(restored.get(inline.operationId)?.directAffected, 2);
+  } finally { await restored.close(); }
 });

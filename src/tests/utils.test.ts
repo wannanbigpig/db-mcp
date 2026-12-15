@@ -129,3 +129,42 @@ test('joint admission retains both active permits until cancelled work actually 
   } finally { finish(); await work; }
   assert.equal(global.snapshot().active, 0); assert.equal(source.snapshot().active, 0);
 });
+
+test('reverse probe cleanup frees only the eligible source and preserves FIFO within each source', async () => {
+  const global = new ConcurrencyLimiter(2, 1);
+  const signal = new AbortController().signal;
+  const probe = () => {
+    const source = new ConcurrencyLimiter(1, 1), controller = new AbortController();
+    let finish!: () => void;
+    const cleanup = new Promise<void>(resolve => { finish = resolve; });
+    const done = global.runProbe(() => cleanup, controller.signal, source, true);
+    return { source, controller, finish, done };
+  };
+  const a = probe(), b = probe();
+  await Promise.resolve();
+  a.controller.abort();
+  b.controller.abort();
+  const order: string[] = [];
+  const run = (id: string, scope: ConcurrencyLimiter) =>
+    global.runCancellable(async () => { order.push(id); }, signal, 1000, scope);
+  const first = run('a1', a.source), second = run('a2', a.source), other = run('b', b.source);
+  try {
+    assert.equal(global.snapshot().queued, 1);
+    assert.equal(global.snapshot().active, 2);
+    b.finish();
+    await other;
+    assert.deepEqual(order, ['b']);
+    assert.equal(a.source.snapshot().active, 1);
+    assert.equal(global.snapshot().active, 1);
+    a.finish();
+    await Promise.all([first, second]);
+    assert.deepEqual(order, ['b', 'a1', 'a2']);
+  } finally {
+    a.finish(); b.finish();
+    await Promise.allSettled([first, second, other, a.done, b.done]);
+  }
+  for (const limiter of [global, a.source, b.source]) {
+    assert.equal(limiter.snapshot().active, 0);
+    assert.equal(limiter.snapshot().queued, 0);
+  }
+});

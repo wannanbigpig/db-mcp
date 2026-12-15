@@ -53,13 +53,18 @@ async function execute({ source, identity: expected, task }: SqliteRequest): Pro
   } finally { db.close(); }
 }
 
-process.once('message', async (request: SqliteRequest) => {
+async function receive(request: SqliteRequest | 'finish') {
+  if (request === 'finish') { process.disconnect(); return; }
   let result: SqliteResponse;
   try { result = await execute(request); }
   catch (error) {
     const safe = error instanceof SafeError ? error : new SafeError('SOURCE_UNAVAILABLE');
     result = { kind: 'error', code: safe.code, details: safe.details };
   }
+  // execute() closed the file and transaction. Re-arm only now so a DML
+  // admission message can never be mistaken for the next task.
+  if (request.batch) process.once('message', receive);
   process.send!(result);
-  process.disconnect();
-});
+  if (!request.batch) process.disconnect();
+}
+process.once('message', receive);

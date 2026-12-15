@@ -46,6 +46,7 @@ db-mcp 4.2 使用 v4 配置，默认只读。开发和测试环境可在独立 s
 | 配置情况 | 应用行为 |
 | --- | --- |
 | 数据源省略 `writes` | 该源只读，即使账号有写权限 |
+| `writes.tables` | PostgreSQL、Oracle 和 ClickHouse 必须逐表明确授权，并匹配静态读取范围。ClickHouse 只允许追加一行 |
 | `writes.approvalMode: "require_approval"` | 默认值。服务端等待客户端确认本次写入，再进入数据库提交 |
 | `writes.approvalMode: "full_access"` | 免人工批准，仍须满足写入范围和引擎条件 |
 | `writes.actions: ["update"]` | 开放受控更新 |
@@ -80,6 +81,8 @@ MySQL JSON 列保留为数据库返回的 JSON 文本字符串，避免高精度
 在一次性测试库，用同等级账号证明 INSERT/UPDATE/DELETE/ALTER 及越界表读取被原生拒绝，不能在生产试写做探测。数据库生产账号及真实负载尚需管理员实测。
 
 ### Redis
+
+设置 `access.rawQuery` 后，每次 `redis_read_command` 调用还需用户批准。按实际需要仅向读取账号增加 `+ttl`、`+pttl`、`+exists`、`+strlen`、`+llen`、`+hlen`、`+scard` 或 `+zcard`。此开关不开放扫描和任意命令。MongoDB 与 Elasticsearch 的同名开关也只开放[限定的查询语法](TOOLS.md#原生只读查询)，不接受写入管道或脚本。三个引擎都要求单独的数据库范围只读源，账号本身的可读范围由管理员限制。
 
 推荐专用 ACL user，不授 `+@all` 再减危险命令。为兼容旧密码认证，只读 source 可省略 username（默认为 `default`，发送旧式密码认证）；这不证明原生账号只读，更不授予 MCP 写能力。启用写入时须使用非 `default` 的专用 ACL 用户。固定读取命令允许表：
 
@@ -123,9 +126,9 @@ filter 只接受等值标量和 `$oid`，不接受 `$where`、任意聚合/opera
 | node-redis | 4.7.1 | CA + checkServerIdentity(source.host)，DNS/IP；离线队列/重连关闭，内部队列有上限 |
 | MongoDB Node driver | 6.21.0 | CA + DNS/IP 验证，不接受 URI 安全覆盖；单主机固定 pool + 监控保留 |
 
-持续校验服务端证书和主机名，禁止使用 `rejectUnauthorized: false` 或 `tlsInsecure`。管理员在数据源中维护 CA、客户端证书和私钥引用，MCP 工具不接受这些参数。私有 CA 使用 `tls.caFile`，Oracle 单向 TCPS 使用 `NODE_EXTRA_CA_CERTS`。Oracle 双向 TCPS 必须提供 `tls.caFile`。
+持续校验服务端证书和身份（Oracle TCPS 隧道核对完整 `sslServerCertDN`，直连以主机名核验），禁止使用 `rejectUnauthorized: false` 或 `tlsInsecure`。管理员在数据源中维护 CA、客户端证书和私钥引用，MCP 工具不接受这些参数。私有 CA 使用 `tls.caFile`，Oracle 单向 TCPS 使用 `NODE_EXTRA_CA_CERTS`。Oracle 双向 TCPS 必须提供 `tls.caFile`。
 
-需要[双向 TLS](../README.md#双向-tlsmtls)时，同时设置 `tls.certFile` 与 `tls.keyRef`，在服务端强制验证客户端证书。加密私钥使用独立的 `tls.passphraseRef`。建议将私钥和口令放入独立的私有文件，避免将原文写入配置、日志或聊天。明确引用的证书和私钥文件支持[热更新](CONFIGURATION.md#热更新与撤权)。
+需要[双向 TLS](CONFIGURATION.md#双向-tlsmtls)时，同时设置 `tls.certFile` 与 `tls.keyRef`，在服务端强制验证客户端证书。加密私钥使用独立的 `tls.passphraseRef`。建议将私钥和口令放入独立的私有文件，避免将原文写入配置、日志或聊天。明确引用的证书和私钥文件支持[热更新](CONFIGURATION.md#热更新与撤权)。
 
 MySQL 驱动 IP SAN 路径无法按 DNS 验证逻辑推定，当前 fail closed；使用真实 DNS/受控解析与证书 SAN，不通过临时关闭证书校验绕过。证书过期、错误 DNS、错误 IP SAN、不可信 CA 的验收以实际驱动和隔离数据库为准，见验证记录。
 
@@ -133,9 +136,11 @@ MySQL 驱动 IP SAN 路径无法按 DNS 验证逻辑推定，当前 fail closed�
 
 source 的 maxConcurrent 还受 maxConnections 限制，实例总并发/队列在数据库执行前生效。排队取消会移出队列。首次建连有独立超时，查询时限覆盖执行排队、操作内建连、执行和读取结果。超时及时返回，但底层实际 cleanup 未结束不释放应用槽位。驱动取消或 socket close 不保证远端立即结束计算，也不证明执行结果。
 
-读取、写预览与提交均联合获取实例/source 执行额度：不为等待 source 的请求预留实例执行名额。等待项同时受两级队列上限约束；取消或 queueTimeoutMs 到期时从两级队列一起移除，不能迟到执行。active 表示已同时取得额度的操作，queued 包括等待任一级额度的请求。
+读取、写预览与提交都需要实例和数据源的执行名额。等待数据源的请求不预占实例名额。普通等待项计入两级队列，取消或 `queueTimeoutMs` 到期后从两级队列移除。`queued` 统计普通排队数，`active` 统计该层已占用的名额。
 
-MySQL 按源连接上限预留额度。Redis 保留一个默认库连接，多库或可写源另计专用连接。MongoDB 单主机按 maxPoolSize 加两个监控连接计。进程在首次建连前预留全部额度，适配器确认关闭后才归还。空闲源默认 10 分钟后释放连接和 SSH 隧道，连接额度不足时也会按最近使用时间回收。请求清理完成、写入预览过期或释放、提交结束后才计空闲时间。显式调用 `ping` 要求该源允许此工具，并遵守选源、连接数及并发限制。
+[接替退出中的非 Oracle 探测](CONFIGURATION.md#空闲健康检查)时，请求可同时预留实例和数据源名额，不占普通队列。`active` 包括预留名额，同一名额在探测清理与交接期间只计算一次。实际执行仍需两层都有可用容量。接替者沿用原排队期限，取消或超时会归还预留名额，不能迟到执行。
+
+MySQL 按源连接上限预留额度。Redis 保留一个默认库连接，多库或可写源另计专用连接。MongoDB 单主机按 maxPoolSize 加两个监控连接计。进程在首次建连前预留全部额度，适配器确认关闭后才归还。空闲源默认 10 分钟后释放连接和 SSH 隧道，连接额度不足时优先回收未执行 Oracle 后台探测的空闲源，再回收正在探测的 Oracle 源。各组内先回收最久未使用的源。请求清理完成、写入预览过期或释放、提交结束后才计空闲时间。显式调用 `ping` 要求该源允许此工具，并遵守选源、连接数及并发限制。
 
 MongoDB 读取在类型提升前保留 BSON，再转换为 canonical Extended JSON；编码后再计算单项/响应字节预算。可选 requireIndexedReads 只检查读取前的 winning plan，拒绝集合扫描/未知计划；不锁定预检后的索引或计划变化。
 

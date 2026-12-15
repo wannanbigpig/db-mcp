@@ -1,3 +1,4 @@
+import { verifySchemaWrites } from './helpers/schema-writes.js';
 import assert from 'node:assert/strict';
 import { execFile } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
@@ -175,6 +176,13 @@ test('isolated MySQL and PostgreSQL: shared relational tools, native approvals, 
         tables: ['parents', 'reports'], columns: { reports: reportColumns },
       } };
       const pgSource = { ...common, engine: 'postgres', port: pgPort };
+      await postgresAdmin!.query('CREATE TABLE public.editable (id int PRIMARY KEY, label text CHECK (label <> \'forbidden\'), version int NOT NULL); ' +
+        'GRANT SELECT, INSERT, UPDATE, DELETE ON public.editable TO writer');
+      await t.test('PostgreSQL versioned writes', () => verifySchemaWrites({
+        ...pgSource, username: 'writer', passwordRef: undefined, password: secret,
+      }, 'public', async () => { await postgresAdmin!.query('UPDATE public.editable SET version=2147483647 WHERE id=12'); }));
+      const protectedReader = { username: 'raw_reader', access: { rawSql: true }, masking: { fields: ['label'] },
+        healthCheckIntervalMs: 2000, budgets: { ...common.budgets, idleTimeoutMs: 3000 } };
       const filename = path.join(dir, 'config.json');
       await writeFile(filename, JSON.stringify({ version: 4, instance: { name: 'relational', environment: 'test' }, sources: [
         { ...mysqlSource, id: 'mysql' },
@@ -182,10 +190,13 @@ test('isolated MySQL and PostgreSQL: shared relational tools, native approvals, 
         { ...mysqlSource, id: 'mysql_common_tool', access: { ...mysqlSource.access, allowedTools: ['select_rows'] } },
         { ...mysqlSource, id: 'mysql_partial', username: 'partial_reader' },
         { ...mysqlSource, id: 'mysql_raw', username: 'raw_reader', access: { rawSql: true } },
+        { ...mysqlSource, ...protectedReader, id: 'mysql_masked' },
+        { ...pgSource, ...protectedReader, id: 'pg_masked' },
         { ...pgSource, id: 'pg', access: { schemas: ['public', 'history'],
           tables: ['public.parents', 'public.reports', 'public.tags', 'history.reports'],
           columns: { 'public.reports': reportColumns, 'public.tags': ['id', 'code', 'label', 'priority'], 'history.reports': ['id', 'label'] } } },
         { ...pgSource, id: 'pg_default' },
+        { ...pgSource, id: 'pg_discover', access: { discoverSchemas: true } },
         { ...pgSource, id: 'pg_ping', username: 'probe_reader', access: { allowedTools: ['ping'] } },
         { ...pgSource, id: 'pg_plan', username: 'plan_reader', access: { allowedTools: ['mysql_explain'] } },
         { ...pgSource, id: 'pg_raw', username: 'raw_reader', access: { schemas: ['public', 'history', 'PG_SALES'], rawSql: true } },
@@ -240,6 +251,17 @@ test('isolated MySQL and PostgreSQL: shared relational tools, native approvals, 
           assert.deepEqual(described.map(row => row.name), reportColumns);
           assert.equal(described.find(row => row.name === 'label')?.comment, columnComment);
           assert.ok(!JSON.stringify(described).includes(hiddenComment));
+          const batch = { sourceId, tables: ['reports', 'parents'] };
+          const part = await call('describe_table', { ...batch, limit: 3 });
+          assert.ok(part.nextCursor);
+          const rest = await call('describe_table', { ...batch, cursor: part.nextCursor });
+          assert.equal(rest.truncated, false);
+          const parents = (await call('describe_table', { sourceId, table: 'parents' })).rows;
+          assert.deepEqual([...part.rows, ...rest.rows], [
+            ...parents.map(row => ({ kind: 'column', table: 'parents', ...row })),
+            ...described.map(row => ({ kind: 'column', table: 'reports', ...row })),
+          ]);
+          await call('describe_table', { sourceId, tables: ['reports', 'hidden'] }, 'SCOPE_DENIED');
           const indexes = (await call('list_indexes', target)).rows;
           assert.ok(indexes.some(row => row.name === 'ix_label_parent'), JSON.stringify(indexes));
           assert.ok(!indexes.some(row => row.name === 'ix_hidden'));
@@ -329,6 +351,31 @@ test('isolated MySQL and PostgreSQL: shared relational tools, native approvals, 
         await call('list_tables', { sourceId: 'pg', limit: 1, schema: 'history', cursor: page.nextCursor }, 'INVALID_ARGUMENT');
       });
 
+      await t.test('PostgreSQL discovery requires USAGE and a readable relation, including after grants change', async () => {
+        const sourceId = 'pg_discover';
+        const names = async () => (await call('list_schemas', { sourceId })).rows.map(row => row.schema);
+        const available = ['history', 'public', 'restricted'];
+        assert.deepEqual(await names(), available);
+        const first = await call('list_schemas', { sourceId, limit: 1 });
+        assert.deepEqual(first.rows, [{ schema: 'history', comment: 'History schema' }]);
+        assert.ok(first.nextCursor);
+        assert.deepEqual((await call('list_schemas', { sourceId, cursor: first.nextCursor })).rows.map(row => row.schema), available.slice(1));
+        const keys = (await call('list_foreign_keys', { sourceId, table: 'reports' })).rows;
+        assert.ok(keys.some(row => row.referencedSchema === 'restricted'));
+        await call('list_tables', { sourceId, schema: 'pg_catalog' }, 'SCOPE_DENIED');
+        await call('select_rows', { sourceId, schema: 'information_schema', table: 'tables' }, 'SCOPE_DENIED');
+        const orders = { sourceId, schema: 'PG_SALES', table: 'orders' };
+        await postgresAdmin!.query('GRANT USAGE ON SCHEMA "PG_SALES" TO reader');
+        assert.deepEqual(await names(), available);
+        await postgresAdmin!.query('GRANT SELECT ON "PG_SALES".orders TO reader');
+        assert.deepEqual(await names(), ['PG_SALES', ...available]);
+        assert.deepEqual((await call('select_rows', orders)).rows, [{ id: 7 }]);
+        await postgresAdmin!.query('REVOKE USAGE ON SCHEMA "PG_SALES" FROM reader');
+        assert.deepEqual(await names(), available);
+        assert.deepEqual((await call('describe_table', orders)).rows, []);
+        await postgresAdmin!.query('REVOKE SELECT ON "PG_SALES".orders FROM reader');
+      });
+
       await t.test('MySQL aliases preserve their legacy response and authorization keeps exact tool names', async () => {
         assert.deepEqual((await call('mysql_list_tables', { sourceId: 'mysql' })).rows, [
           { TABLE_NAME: 'parents', TABLE_TYPE: 'BASE TABLE' }, { TABLE_NAME: 'reports', TABLE_TYPE: 'BASE TABLE' },
@@ -387,6 +434,52 @@ test('isolated MySQL and PostgreSQL: shared relational tools, native approvals, 
         await call('mysql_select_raw_sql', { sourceId: 'pg_raw', schema: 'restricted', sql: 'SELECT id FROM reports' }, 'SCOPE_DENIED');
         await call('mysql_select_raw_sql', { sourceId: 'pg_default', sql: 'SELECT id FROM reports' }, 'SCOPE_DENIED');
         assert.equal(approvals.length, previous);
+      });
+
+      await t.test('MySQL and PostgreSQL mask structured and native results across idle health checks and reconnects', async () => {
+        const expected = [{ id: 1, label: '[REDACTED]' }];
+        const query = { table: 'reports', columns: ['id', 'label'], where: { id: 1 } };
+        const sources = ['mysql_masked', 'pg_masked'];
+        for (const sourceId of sources) {
+          assert.deepEqual((await call('select_rows', { sourceId, ...query })).rows, expected);
+          if (sourceId === 'mysql_masked') assert.deepEqual((await call('mysql_select', { sourceId, ...query })).rows, expected);
+          const sql = 'SELECT id, label FROM reports WHERE id = ' + (sourceId === 'mysql_masked' ? '?' : '$1');
+          assert.deepEqual((await call('mysql_select_raw_sql', { sourceId, sql, params: [1] })).rows, expected);
+        }
+        await pause(3500);
+        const { content } = await client.callTool({ name: 'list_sources', arguments: {} });
+        assert.ok(Array.isArray(content) && content[0]?.type === 'text');
+        const status: Array<{ id: string; status: string }> = JSON.parse(content[0].text).sources;
+        for (const sourceId of sources) {
+          assert.equal(status.find(source => source.id === sourceId)?.status, 'disconnected');
+          assert.deepEqual((await call('select_rows', { sourceId, ...query })).rows, expected);
+        }
+      });
+
+      await t.test('PostgreSQL masking preserves JSON and JSONB scalars, text and exact numbers', async () => {
+        await postgresAdmin!.query(`
+          CREATE TABLE public.payloads (j JSON, b JSONB, plain TEXT, data JSONB);
+          INSERT INTO public.payloads VALUES ('13812345678','13812345678','13812345678',
+            '{"label":"example","n":90071992547409931234567,"card":"4111111111111111"}');
+          GRANT SELECT ON public.payloads TO raw_reader;
+        `);
+        for (const sourceId of ['pg_raw', 'pg_masked']) {
+          const masked = sourceId === 'pg_masked';
+          const phone = masked ? '138****5678' : '13812345678';
+          for (const [tool, input] of [
+            ['select_rows', { table: 'payloads' }],
+            ['mysql_select_raw_sql', { sql: 'SELECT j, b, plain, data FROM payloads' }],
+          ] as const) {
+            const { rows } = await call(tool, { sourceId, ...input });
+            assert.equal(rows[0].j, masked ? JSON.stringify(phone) : phone);
+            assert.equal(rows[0].b, rows[0].j);
+            assert.equal(rows[0].plain, phone);
+            const data = JSON.parse(String(rows[0].data));
+            assert.equal(data.label, masked ? '[REDACTED]' : 'example');
+            assert.equal(data.card, masked ? '4111 **** **** 1111' : '4111111111111111');
+            assert.match(String(rows[0].data), /"n":\s*90071992547409931234567\b/);
+          }
+        }
       });
 
       await t.test('a timed-out PostgreSQL read releases the backend wait without ending the MCP session', async () => {

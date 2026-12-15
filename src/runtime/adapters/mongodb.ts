@@ -257,6 +257,7 @@ export class MongoReadAdapter implements ReadAdapter {
       } finally { await cursor.close().catch(() => {}); }
       return;
     }
+    const native = plan.nativeQuery?.engine === 'mongodb' ? plan.nativeQuery : undefined;
     const filter: Document = {};
     for (const [field, value] of Object.entries(plan.filter ?? {})) {
       filter[field] = value && typeof value === 'object' ? new ObjectId((value as { $oid: string }).$oid) : value;
@@ -269,9 +270,16 @@ export class MongoReadAdapter implements ReadAdapter {
       projection = Object.fromEntries(fields.map(field => [field, 1]));
       if (!fields.some(field => field === '_id' || field.startsWith('_id.'))) projection._id = 0;
     }
-    const cursor = this.client.db(database).collection(plan.target!).find(filter, {
-      ...(projection ? { projection } : {}), promoteValues: false, bsonRegExp: true, limit: plan.limit, batchSize: 1, maxTimeMS: this.source.budgets.queryTimeoutMs, signal,
-      ...(plan.orderBy?.length ? { sort: Object.fromEntries(plan.orderBy.map(o => [o.field, o.direction === 'asc' ? 1 : -1])) } : {}),
+    const selected = native?.projection ?? projection;
+    const sort = native?.sort ?? (plan.orderBy?.length ?
+      Object.fromEntries(plan.orderBy.map(o => [o.field, o.direction === 'asc' ? 1 : -1])) : undefined);
+    const collection = this.client.db(database).collection(plan.target!);
+    const options = { promoteValues: false, bsonRegExp: true, batchSize: 1, maxTimeMS: this.source.budgets.queryTimeoutMs, signal };
+    const cursor = native?.pipeline ? collection.aggregate([
+      ...native.pipeline.map(stage => stage.$match ? { $match: nativeFilter(stage.$match as Document) } : stage),
+      { $limit: plan.limit },
+    ], { ...options, allowDiskUse: false }) : collection.find(native ? nativeFilter(native.filter ?? {}) : filter, {
+      ...options, limit: plan.limit, ...(selected && { projection: selected }), ...(sort && { sort }),
     });
     try {
       if (this.source.requireIndexedReads) {
@@ -290,6 +298,18 @@ export class MongoReadAdapter implements ReadAdapter {
     }
     finally { await cursor.close().catch(() => {}); }
   }
+}
+
+// Only the validated $oid leaf is a BSON type marker. Leave operator
+// objects and scalar strings exactly as shown in the approval.
+function nativeFilter(filter: Document): Document {
+  const convert = (value: unknown): unknown => {
+    if (Array.isArray(value)) return value.map(convert);
+    if (!value || typeof value !== 'object') return value;
+    if ('$oid' in value) return new ObjectId(String(value.$oid));
+    return Object.fromEntries(Object.entries(value).map(([name, item]) => [name, convert(item)]));
+  };
+  return convert(filter) as Document;
 }
 
 const mongoKey = (value: unknown) => value && typeof value === 'object' ? new ObjectId((value as { $oid: string }).$oid) : value;

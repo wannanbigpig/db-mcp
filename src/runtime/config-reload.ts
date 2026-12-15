@@ -4,15 +4,16 @@ import { isDeepStrictEqual } from 'node:util';
 import { loadV2Config, type SourceConfig, type V2Config } from '../config/v2.js';
 import { SafeError } from './errors.js';
 import { OperationJournal } from './journal.js';
+import { warmLocalAskpass } from './local-ssh-tunnel.js';
 import { Operations } from './operations.js';
 import type { SourceRegistry } from './sources.js';
 import { catalogChanged } from './tool-catalog.js';
 
-// Updating an idle deadline must not retire the source or invalidate active work.
+// Updating connection timers must not retire the source or invalidate active work.
 // Compare every other field, including all admission and authorization limits.
-function withoutIdleTimeout<T extends { budgets: { idleTimeoutMs?: number } }>(config: T) {
-  const { idleTimeoutMs: _, ...budgets } = config.budgets;
-  return { ...config, budgets };
+function withoutTimers<T extends { budgets: { idleTimeoutMs?: number }; healthCheckIntervalMs?: number }>(config: T) {
+  const { healthCheckIntervalMs: _health, budgets: { idleTimeoutMs: _idle, ...budgets }, ...rest } = config;
+  return { ...rest, budgets };
 }
 
 async function signature(filename: string): Promise<string> {
@@ -59,7 +60,12 @@ export class ConfigReload {
   constructor(private readonly filename: string, private readonly registry: SourceRegistry, private readonly http = false) {
     // No secret reads or file probes for sources never requested by a caller.
     // Recheck a queued ping under the request deadline, before timing the dial.
-    registry.beforeProbe = () => this.recheck();
+    registry.beforeProbe = async background => {
+      await this.recheck();
+      // Active requests retain the last valid snapshot on reload errors. Do not
+      // start unattended probes until the replacement can be applied.
+      if (background && this.error) throw new SafeError('INVALID_CONFIG');
+    };
     registry.beforePrepare = async source => {
       if (this.watched.has(source)) return;
       const refs = new Map(references(source).map(ref => [ref, fingerprint(ref)]));
@@ -78,6 +84,7 @@ export class ConfigReload {
       if (this.http) throw new SafeError('HTTP_READ_ONLY');
       this.writer = this.operationsFor(await OperationJournal.open(journal, name));
     }
+    warmLocalAskpass(this.registry.config.sources);
   }
 
   private operationsFor(journal: OperationJournal) {
@@ -128,7 +135,7 @@ export class ConfigReload {
         const { journal: options, ...instance } = candidate.instance;
         const { journal: _active, ...previous } = current.instance;
         if (options && this.http) error = 'HTTP_READ_ONLY';
-        else if (!isDeepStrictEqual(withoutIdleTimeout(instance), withoutIdleTimeout(previous)) ||
+        else if (!isDeepStrictEqual(withoutTimers(instance), withoutTimers(previous)) ||
           (options && this.writer && !isDeepStrictEqual(options, this.writer.journal.options))) {
           error = 'RESTART_REQUIRED';
         } else {
@@ -156,7 +163,7 @@ export class ConfigReload {
         const previous = new Map(current.sources.map(source => [source.id, source]));
         for (const source of next.sources) {
           const before = previous.get(source.id);
-          if (!before || !isDeepStrictEqual(withoutIdleTimeout(source), withoutIdleTimeout(before))) changed.add(source.id);
+          if (!before || !isDeepStrictEqual(withoutTimers(source), withoutTimers(before))) changed.add(source.id);
           previous.delete(source.id);
         }
         for (const id of previous.keys()) changed.add(id);
@@ -164,6 +171,7 @@ export class ConfigReload {
       const notify = updated && catalogChanged(current.sources, next.sources);
       if (updated || changed.size) {
         this.registry.replaceSources(next, changed);
+        if (updated) warmLocalAskpass(next.sources);
         for (const source of this.watched.keys()) if (changed.has(source.id)) this.watched.delete(source);
         if (journal && next !== current) {
           this.writer = this.operationsFor(journal);

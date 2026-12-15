@@ -1,6 +1,7 @@
 import type { SourceConfig } from '../../config/v2.js';
 import type { TlsMaterial } from '../database-tls.js';
 import { SafeError } from '../errors.js';
+import { markJsonColumns } from '../masking.js';
 import type { TunnelEndpoint } from '../ssh-tunnel.js';
 
 export type OracleOptions = TlsMaterial & { password: string; endpoint?: TunnelEndpoint };
@@ -57,7 +58,7 @@ function formatResult(sql: string, metadata: OracleMetadata, oracle: typeof impo
 }
 
 async function* cursorRows(cursor: { getRow(): Promise<Row | unknown[] | undefined>; close(): Promise<void> }, signal: AbortSignal,
-  byteLimit: number, columns?: readonly string[]) {
+  byteLimit: number, columns?: readonly string[], jsonColumns?: ReadonlySet<string>) {
   try {
     while (true) {
       signal.throwIfAborted();
@@ -73,16 +74,17 @@ async function* cursorRows(cursor: { getRow(): Promise<Row | unknown[] | undefin
           row[name] = await value.getData();
         }
       }
+      if (jsonColumns?.size) markJsonColumns(row, jsonColumns);
       yield row;
     }
   } finally { await cursor.close(); }
 }
 
-export async function openOracle(source: Source, options: OracleOptions, signal: AbortSignal): Promise<OracleConnection> {
+async function connectOracle(source: Source, options: OracleOptions, signal: AbortSignal) {
   signal.throwIfAborted();
   const host = options.endpoint?.host ?? source.host;
   const port = options.endpoint?.port ?? source.port;
-  const { connectTimeoutMs, queryTimeoutMs, maxItemBytes } = source.budgets;
+  const { connectTimeoutMs, queryTimeoutMs } = source.budgets;
   const { default: oracle } = await import('oracledb');
   const protocol = source.tls.mode === 'verify_identity' ? 'TCPS' : 'TCP';
   // Thin uses one PEM wallet for the certificate chain, key and trust anchors.
@@ -96,9 +98,45 @@ export async function openOracle(source: Source, options: OracleOptions, signal:
   const descriptor = '(DESCRIPTION=(ADDRESS=(PROTOCOL=' + protocol + ')(HOST=' + host + ')(PORT=' + port +
     '))(CONNECT_DATA=(SERVICE_NAME=' + source.database + '))(SECURITY=(SSL_SERVER_DN_MATCH=YES)(USE_EZ_TLS=NO)))';
   const conn = await oracle.getConnection({ connectString: descriptor, user: source.username, password: options.password, walletContent,
-    sslServerDNMatch: true, sslAllowWeakDNMatch: false, connectTimeout: Math.ceil(connectTimeoutMs / 1000),
+    sslServerCertDN: source.sslServerCertDN, sslServerDNMatch: true, sslAllowWeakDNMatch: false, connectTimeout: Math.ceil(connectTimeoutMs / 1000),
     transportConnectTimeout: Math.ceil(connectTimeoutMs / 1000) });
   conn.callTimeout = queryTimeoutMs;
+  return { conn, oracle };
+}
+
+export async function openOracleTransaction(source: Source, options: OracleOptions, signal: AbortSignal, writing: boolean) {
+  const { conn, oracle } = await connectOracle(source, options, signal);
+  const abort = () => { void conn.break().catch(() => {}); };
+  signal.addEventListener('abort', abort, { once: true });
+  const close = () => {
+    signal.removeEventListener('abort', abort);
+    return conn.close();
+  };
+  try {
+    signal.throwIfAborted();
+    await conn.execute(writing ? 'SET TRANSACTION READ WRITE' : 'SET TRANSACTION READ ONLY');
+    return {
+      async rows(sql: string, params: unknown[]) {
+        signal.throwIfAborted();
+        const result = await conn.execute<Row>(sql, params as import('oracledb').BindParameters, {
+          outFormat: oracle.OUT_FORMAT_OBJECT, maxRows: 257,
+          fetchTypeHandler: meta => meta.dbType === oracle.DB_TYPE_NUMBER ? { type: oracle.STRING } : undefined,
+        });
+        return result.rows ?? [];
+      },
+      async execute(sql: string, params: unknown[]) {
+        signal.throwIfAborted();
+        const result = await conn.execute(sql, params as import('oracledb').BindParameters, { autoCommit: false });
+        return result.rowsAffected ?? 0;
+      },
+      commit: () => conn.commit(), rollback: () => conn.rollback(), close,
+    };
+  } catch (error) { await close(); throw error; }
+}
+
+export async function openOracle(source: Source, options: OracleOptions, signal: AbortSignal): Promise<OracleConnection> {
+  const { maxItemBytes } = source.budgets;
+  const { conn, oracle } = await connectOracle(source, options, signal);
   try { signal.throwIfAborted(); await conn.execute('SET TRANSACTION READ ONLY'); }
   catch (error) { await conn.close(); throw error; }
   return {
@@ -119,6 +157,7 @@ export async function openOracle(source: Source, options: OracleOptions, signal:
       try {
         const binds = values.map(value => typeof value === 'boolean' ? Number(value) : value) as import('oracledb').BindParameters;
         let columns: string[] | undefined;
+        let jsonColumns: Set<string> | undefined;
         if (resultKind) {
           const { metaData } = await conn.getStatementInfo(sql);
           request.throwIfAborted();
@@ -127,6 +166,8 @@ export async function openOracle(source: Source, options: OracleOptions, signal:
           if (new Set(columns).size !== columns.length) {
             throw new SafeError('INVALID_ARGUMENT', { path: '$.sql', reason: 'duplicate_result_columns' });
           }
+          // Keep the type before JSON_SERIALIZE converts the output into a CLOB.
+          if (source.masking) jsonColumns = new Set(columns.filter((_, index) => metaData[index].dbType === oracle.DB_TYPE_JSON));
           sql = formatResult(sql, metaData, oracle);
         }
         const result = await conn.execute<Row | unknown[]>(sql, binds, { resultSet: true,
@@ -134,7 +175,7 @@ export async function openOracle(source: Source, options: OracleOptions, signal:
           fetchArraySize: 1, prefetchRows: 1,
           fetchTypeHandler: meta => meta.dbType === oracle.DB_TYPE_NUMBER ? { type: oracle.STRING } : undefined });
         if (!result.resultSet) throw new SafeError('SOURCE_UNAVAILABLE', { reason: 'query_rejected' });
-        yield* cursorRows(result.resultSet, request, maxItemBytes, columns);
+        yield* cursorRows(result.resultSet, request, maxItemBytes, columns, jsonColumns);
       } finally { request.removeEventListener('abort', abort); }
     },
     close: () => conn.close(),

@@ -1,3 +1,4 @@
+import { verifySchemaWrites } from './helpers/schema-writes.js';
 import assert from 'node:assert/strict';
 import { execFile } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
@@ -77,10 +78,23 @@ test('isolated ClickHouse: metadata, precision and approved native reads',
 
       const source = { engine: 'clickhouse', host: '127.0.0.1', port, database: 'pg_reporting', username: 'fixture_reader', password,
         tls: { mode: 'disabled' }, budgets: { maxConnections: 1, queryTimeoutMs: 5000 } };
+      for (const query of [
+        `CREATE USER appender IDENTIFIED WITH sha256_password BY '${password}'`,
+        'CREATE TABLE editable (id UInt32, label String) ENGINE MergeTree ORDER BY id',
+        'GRANT SELECT, INSERT ON pg_reporting.editable TO appender',
+        ...['tables', 'columns', 'databases'].map(table => 'GRANT SELECT ON system.' + table + ' TO appender'),
+      ]) await admin.command({ query });
+      await verifySchemaWrites({ ...source, username: 'appender' }, 'pg_reporting', async () => {
+        await admin!.command({ query: 'REVOKE SELECT ON pg_reporting.editable FROM appender' });
+        await admin!.command({ query: 'GRANT SELECT(id) ON pg_reporting.editable TO appender' });
+      });
       const config = parseV2Config({ version: 4, instance: { name: 'test-clickhouse', environment: 'test' }, sources: [
         { ...source, id: 'reports', access: { tables: ['pg_reporting.reports'], columns: { 'pg_reporting.reports': ['id', 'amount', 'enabled', 'label', 'optional'] } } },
         { ...source, id: 'narrow', access: { tables: ['pg_reporting.reports'], columns: { 'pg_reporting.reports': ['id'] } } },
         { ...source, id: 'wide' },
+        { ...source, id: 'masked', masking: { fields: ['label'] }, schemaCache: {}, healthCheckIntervalMs: 2000,
+          access: { tables: ['pg_reporting.reports', 'pg_reporting.delayed'],
+            columns: { 'pg_reporting.reports': ['label'], 'pg_reporting.delayed': ['id'] } } },
         ...['raw_reader', 'raw_writer', 'raw_role', 'raw_column'].map(username => ({
           ...source, id: username, username, access: { rawSql: true },
         })),
@@ -93,6 +107,13 @@ test('isolated ClickHouse: metadata, precision and approved native reads',
       };
 
       assert.deepEqual((await call('list_schemas')).rows, [{ schema: 'pg_reporting' }]);
+      const batch = { tables: ['reports', 'delayed'] };
+      const meta = await call('describe_table', batch, 'masked');
+      assert.deepEqual(meta.rows.map((row: { table: string; name: string }) => row.table + '.' + row.name),
+        ['delayed.id', 'reports.label']);
+      assert.deepEqual(await call('describe_table', batch, 'masked'), meta);
+      assert.deepEqual((await call('select_rows', { table: 'reports', columns: ['label'], limit: 1 }, 'masked')).rows,
+        [{ label: '[REDACTED]' }]);
       assert.deepEqual((await call('list_tables')).rows, [{ name: 'reports', type: 'MergeTree', comment: 'Fixture table' }]);
       assert.deepEqual((await call('list_tables', {}, 'wide')).rows.map((row: { name: string }) => row.name), ['delayed', 'reports']);
       const firstTable = await call('list_tables', { limit: 1 }, 'wide');

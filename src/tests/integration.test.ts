@@ -110,7 +110,7 @@ test('isolated real databases: TLS, native read-only grants, scopes, bounded dat
       await redisAdmin.set('tenant1:big', '中'.repeat(400000));
       await redisAdmin.hSet('tenant1:hash', 'field', 'value');
       await redisAdmin.set('tenant2:hidden', 'hidden-value');
-      await redisAdmin.sendCommand(['ACL', 'SETUSER', 'reader', 'on', '>' + secret, '~tenant1:*', '-@all', '+ping', '+getrange', '+type', '+memory|usage', '+scan']);
+      await redisAdmin.sendCommand(['ACL', 'SETUSER', 'reader', 'on', '>' + secret, '~tenant1:*', '-@all', '+ping', '+getrange', '+type', '+memory|usage', '+scan', '+ttl']);
       const db = mongoAdmin.db('test');
       await db.collection('reports').insertMany([{ id: 1, name: 'hello', password: 'hidden-value' }, { id: 2, name: '世界' }, { id: 99, name: '中'.repeat(20000) }]);
       await db.collection('hidden').insertOne({ secret: 'hidden-value' });
@@ -129,6 +129,90 @@ test('isolated real databases: TLS, native read-only grants, scopes, bounded dat
         { ...base, id: 'redis', engine: 'redis', host: 'localhost', port: redisPort, username: 'reader', passwordRef: 'env:' + envNames[1], access: { keyPrefixes: ['tenant1:'], allowKeyspaceScan: true } },
         { ...base, id: 'mongo', engine: 'mongodb', database: 'test', connectionStringRef: 'env:' + envNames[2], access: { collections: ['reports'], fields: { reports: ['id', 'name'] } } },
       ] });
+      await t.test('approved native Redis reads and MongoDB queries over TLS', async () => {
+        const sources = config.sources.slice(1).map(source => ({ ...source, access: { rawQuery: true }, masking: {} }));
+        const target = new SourceRegistry(parseV2Config({ ...config, sources }), createAdapterFactory());
+        const dispatcher = new Dispatcher(target);
+        let approvals = 0;
+        const run = async (tool: string, args: object) => {
+          const reply = await dispatcher.call(tool, args, undefined, async (message, _, __, kind) => {
+            assert.equal(kind, 'native_read');
+            assert.ok(message.includes(tool));
+            approvals++;
+            return 'accept';
+          });
+          assert.ok(!reply.isError, reply.content[0].text);
+          return JSON.parse(reply.content[0].text).rows;
+        };
+        try {
+          const redis = { sourceId: 'redis', key: 'tenant1:one' };
+          assert.equal((await run('redis_read_command', { ...redis, command: 'TYPE' }))[0].type, 'string');
+          assert.equal((await run('redis_read_command', { ...redis, command: 'GET' }))[0].value, Buffer.from('hello').toString('base64'));
+          assert.equal((await run('redis_read_command', { ...redis, command: 'TTL' }))[0].result, -1);
+          const mongo = { sourceId: 'mongo', collection: 'reports' };
+          const rows = await run('mongodb_find_raw', { ...mongo, filter: { id: { $in: [1, 2] } },
+            projection: { _id: 0, name: 1, password: 1 }, sort: { id: 1 } });
+          assert.deepEqual(rows, [{ name: 'hello', password: '[REDACTED]' }, { name: '世界' }]);
+          assert.deepEqual(await run('mongodb_aggregate', { ...mongo,
+            pipeline: [{ $match: { id: { $lt: 99 } } }, { $count: 'total' }] }), [{ total: { $numberInt: '2' } }]);
+          assert.equal(approvals, 5);
+        } finally { await target.close(); }
+      });
+      await t.test('opt-in masking, concurrent catalog pages and read-only probes over TLS', async () => {
+        const selected = parseV2Config({ ...config, sources: config.sources.map(source => ({
+          ...source, masking: { fields: ['name'] }, healthCheckIntervalMs: 2000,
+          ...(source.engine === 'redis' ? {} : { schemaCache: { ttlMs: 60000 },
+            access: source.engine === 'mysql' ? { readScope: 'database', rawSql: true } : { readScope: 'database' } }),
+        })) });
+        const target = new SourceRegistry(selected, createAdapterFactory());
+        const masked = new Dispatcher(target);
+        const key = 'tenant1:masking';
+        const phoneKey = 'tenant1:13812345678';
+        const read = async (name: string, args: object) => {
+          const result = await masked.call(name, args, undefined, async () => 'accept');
+          assert.equal(result.isError, undefined, result.content[0].text);
+          return JSON.parse(result.content[0].text).rows;
+        };
+        try {
+          assert.equal(target.connectionStatus().reserved, 0);
+          for (const [sourceId, tool] of [['mysql', 'list_tables'], ['mongo', 'mongodb_list_collections']]) {
+            const rows = await Promise.all([read(tool, { sourceId }), read(tool, { sourceId })]);
+            assert.equal(rows[0][0].name, 'reports');
+            assert.deepEqual(rows[0], rows[1]);
+            assert.deepEqual(await read(tool, { sourceId }), rows[0]);
+          }
+          const redacted = { name: '[REDACTED]', password: '[REDACTED]' };
+          const columns = Object.keys(redacted);
+          assert.deepEqual(await read('mysql_select', { sourceId: 'mysql', table: 'reports', columns, where: { id: 1 } }), [redacted]);
+          assert.deepEqual(await read('mysql_select_raw_sql', { sourceId: 'mysql', sql: 'SELECT name FROM reports WHERE id = ?', params: [1] }),
+            [{ name: '[REDACTED]' }]);
+          assert.deepEqual(await read('mongodb_find_one', { sourceId: 'mongo', collection: 'reports', fields: columns, filter: { id: 1 } }), [redacted]);
+          await db.collection('reports').insertOne({ id: 101, payload: {
+            long: BSON.Long.fromString('1715000000000'), decimal: BSON.Decimal128.fromString('1234123412341234'),
+            blob: new BSON.Binary(Buffer.from([1, 2, 3])), exact: BSON.Decimal128.fromString('1.230000000000000000000001'),
+          } });
+          const [document] = await read('mongodb_find_one', { sourceId: 'mongo', collection: 'reports', fields: ['payload'], filter: { id: 101 } });
+          const { payload } = BSON.EJSON.deserialize(document, { relaxed: false });
+          assert.deepEqual([payload.long, payload.decimal, payload.blob], Array(3).fill('[REDACTED]'));
+          assert.equal(payload.exact.toString(), '1.230000000000000000000001');
+          await redisAdmin!.set(key, 'alice@example.test');
+          await redisAdmin!.set(phoneKey, 'sample');
+          const [sensitive] = await read('redis_get', { sourceId: 'redis', key: phoneKey });
+          assert.equal(sensitive.key, 'tenant1:138****5678');
+          assert.equal(Buffer.from(sensitive.value, 'base64').toString(), '[REDACTED]');
+          assert.equal(sensitive.masked, true);
+          const redis = { sourceId: 'redis', key };
+          const complete = (await read('redis_get', redis))[0];
+          assert.equal(Buffer.from(complete.value, 'base64').toString(), 'al***@example.test');
+          const fragment = (await read('redis_get_range', { ...redis, offset: 1, bytes: 3 }))[0];
+          assert.equal(Buffer.from(fragment.value, 'base64').toString(), '[REDACTED]');
+          for (const { id } of selected.sources) assert.deepEqual(await read('ping', { sourceId: id }), [{ ok: true }]);
+        } finally {
+          await target.close();
+          await redisAdmin!.del([key, phoneKey]);
+          await db.collection('reports').deleteOne({ id: 101 });
+        }
+      });
       await t.test('stdio MCP discovers authorized databases with automatic and explicit Redis ranges', async t => {
         for (const name of ['multi-reports', 'multi-private', 'multi-ungranted']) {
           const schema = mysql.escapeId(name);
@@ -934,6 +1018,7 @@ test('isolated real databases: TLS, native read-only grants, scopes, bounded dat
       await t.test('MySQL JSON columns retain exact decimal and integer literals as raw JSON text', async () => {
         await mysqlAdmin!.query('CREATE TABLE test.json_reports (id INT PRIMARY KEY, payload JSON)');
         await mysqlAdmin!.query("GRANT SELECT ON test.json_reports TO 'reader'@'%'");
+        await mysqlAdmin!.query("INSERT INTO test.json_reports VALUES (6, '13812345678')");
         await mysqlAdmin!.query("INSERT INTO test.json_reports VALUES (1, JSON_OBJECT('amount', CAST('1234567890123456789.123456789' AS DECIMAL(28,9)), 'id', CAST('9007199254740993' AS UNSIGNED), 'text', '9007199254740993')), (2, JSON_ARRAY(CAST('0.1234567890123456789012345678' AS DECIMAL(28,28)), '世界')), (3, 'null'), (4, NULL), (5, JSON_QUOTE('quoted \"text\"'))");
         const source = config.sources.find(source => source.engine === 'mysql')!;
         const selected = parseV2Config({ ...config, sources: [{ ...source, budgets: { ...source.budgets, maxRows: 10 },
@@ -949,7 +1034,24 @@ test('isolated real databases: TLS, native read-only grants, scopes, bounded dat
           assert.ok(data.rows[0].payload.includes('1234567890123456789.123456789'));
           assert.ok(data.rows[0].payload.includes('9007199254740993'));
           assert.equal(data.rows[2].payload, 'null'); assert.equal(data.rows[3].payload, null);
+          assert.equal(data.rows[5].payload, '13812345678');
         } finally { await target.close(); }
+        const masked = new SourceRegistry(parseV2Config({ ...config, sources: [
+          { ...source, masking: {}, access: { readScope: 'database', rawSql: true } },
+        ] }), createAdapterFactory());
+        try {
+          const api = new Dispatcher(masked);
+          const query = { sourceId: source.id, table: 'json_reports', columns: ['payload'], where: { id: 6 } };
+          for (const result of [
+            await api.call('select_rows', query),
+            await api.call('mysql_select', query),
+            await api.call('mysql_select_raw_sql', { sourceId: source.id, sql: 'SELECT payload FROM json_reports WHERE id = ?', params: [6] },
+              undefined, async () => 'accept'),
+          ]) {
+            assert.equal(result.isError, undefined, result.content[0].text);
+            assert.equal(JSON.parse(JSON.parse(result.content[0].text).rows[0].payload), '138****5678');
+          }
+        } finally { await masked.close(); }
       });
       await t.test('MySQL streaming reads preserve legal database column names as own properties', async () => {
         await mysqlAdmin!.query('CREATE TABLE test.named_columns (id INT PRIMARY KEY, __lookupGetter__ TEXT, __proto__ TEXT)');

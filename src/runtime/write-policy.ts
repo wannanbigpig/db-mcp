@@ -2,10 +2,10 @@ import type { SourceConfig } from '../config/v2.js';
 import { authorizeElasticWrite, type ElasticWritePlan } from './elasticsearch-policy.js';
 import { SafeError } from './errors.js';
 import { mongoCollectionPattern, mysqlIdentifierPattern, sourceAllows } from './tool-catalog.js';
-import { databaseKey, resolveDatabase } from './database-scope.js';
+import { databaseKey, postgresIdentifierPattern, resolveDatabase } from './database-scope.js';
 
 type WriteTarget = { tool: string; sourceId: string; target: string };
-type VersionedWritePlan<E extends 'mysql' | 'mariadb' | 'sqlite' | 'mongodb'> = WriteTarget & {
+type VersionedWritePlan<E extends 'mysql' | 'mariadb' | 'sqlite' | 'mongodb' | 'postgres' | 'oracle'> = WriteTarget & {
   engine: E; database?: string; key: Record<string, unknown>; versionColumn: string;
 } & (
   | { action: 'insert'; values: Record<string, unknown>; expectedVersion?: never }
@@ -24,7 +24,10 @@ export type RedisWritePlan = WriteTarget & { engine: 'redis'; database?: number 
   | { action: 'replace'; value: string; ttl: RedisTtl; expectedValue: string; expectedTtl: RedisExpectedTtl }
   | { action: 'delete'; value?: never; ttl?: never; expectedValue: string; expectedTtl: RedisExpectedTtl }
 );
-export type WritePlan = MysqlWritePlan | SqliteWritePlan | MongoWritePlan | RedisWritePlan | ElasticWritePlan;
+export type SchemaWritePlan = VersionedWritePlan<'postgres' | 'oracle'> & { schema: string };
+export type ClickHouseWritePlan = WriteTarget & { engine: 'clickhouse'; database: string; schema: string;
+  action: 'insert'; values: Record<string, unknown> };
+export type WritePlan = SchemaWritePlan | ClickHouseWritePlan | MysqlWritePlan | SqliteWritePlan | MongoWritePlan | RedisWritePlan | ElasticWritePlan;
 export type WriteOutcome = { state: 'not_started' | 'success' | 'failed' | 'unknown_outcome';
   code?: string; directAffected?: number; effect?: 'inserted' | 'updated' | 'deleted' | 'no_change'; version?: number };
 export type MysqlStatement = { sql: string; params: unknown[] };
@@ -33,6 +36,7 @@ export type WritePreview = { fingerprint: string; condition: 'match' | 'missing'
 // with the first mutating command so cancellation has a precise boundary.
 export interface WriteHooks { beforeSend?(): Promise<void>; sent(): void }
 export interface WriteAdapter {
+  beginBatch?(signal: AbortSignal): () => Promise<void>;
   preview(plan: WritePlan, signal: AbortSignal): Promise<WritePreview>;
   write(plan: WritePlan, fingerprint: string, signal: AbortSignal, hooks: WriteHooks): Promise<WriteOutcome>;
 }
@@ -42,8 +46,42 @@ export function authorizeWrite(source: SourceConfig, tool: string, input: Record
   const database = resolveDatabase(source, input.database);
   const action = input.action as WritePlan['action'];
   const permission = action === 'create' ? 'insert' : action === 'replace' ? 'update' : action;
-  if (!source.writes.actions.includes(permission)) throw new SafeError('SCOPE_DENIED');
+  if (!source.writes.actions.some(item => item === permission)) throw new SafeError('SCOPE_DENIED');
   if (source.engine === 'elasticsearch') return authorizeElasticWrite(source, tool, input);
+  if (source.engine === 'postgres' || source.engine === 'oracle' || source.engine === 'clickhouse') {
+    const schema = input.schema ?? source.access.schemas[0];
+    const table = input.table;
+    if (typeof schema !== 'string' || typeof table !== 'string' || !postgresIdentifierPattern.test(schema) ||
+        !postgresIdentifierPattern.test(table)) throw new SafeError('INVALID_ARGUMENT');
+    const scope = schema + '.' + table;
+    if (!source.writes.tables.includes(scope)) throw new SafeError('SCOPE_DENIED');
+    const columns = source.access.columns[scope];
+    const values = input.values as Record<string, unknown> | undefined;
+    const fields = Object.keys(values ?? {});
+    const allowed = (name: string) => postgresIdentifierPattern.test(name) && (!columns || columns.includes(name));
+    if (fields.some(name => !allowed(name))) throw new SafeError('SCOPE_DENIED');
+    if (action === 'delete' ? values !== undefined : !fields.length || fields.length > 32) throw new SafeError('INVALID_ARGUMENT');
+    const identity = { tool, sourceId: source.id, database: source.database, schema, target: table };
+    if (source.engine === 'clickhouse') {
+      if (action !== 'insert' || !values) throw new SafeError('SCOPE_DENIED');
+      return { ...identity, engine: source.engine, action, values };
+    }
+    const key = input.key as Record<string, unknown>;
+    const keys = Object.keys(key ?? {});
+    const { versionColumn } = source.writes;
+    if (!allowed(versionColumn) || fields.includes(versionColumn) || !keys.length || keys.length > 8 ||
+        keys.some(name => !allowed(name) || key[name] == null || name === versionColumn || fields.includes(name))) {
+      throw new SafeError('SCOPE_DENIED');
+    }
+    const base = { ...identity, engine: source.engine, key, versionColumn };
+    const expectedVersion = input.expectedVersion;
+    if (action === 'insert' && expectedVersion === undefined && values) return { ...base, action, values };
+    if (typeof expectedVersion === 'number' && Number.isSafeInteger(expectedVersion) && expectedVersion >= 0) {
+      if (action === 'delete') return { ...base, action, expectedVersion };
+      if (action === 'update' && values) return { ...base, action, values, expectedVersion };
+    }
+    throw new SafeError('INVALID_ARGUMENT');
+  }
   if (source.engine !== 'sqlite' && source.writes.excludeDatabases?.some(entry => databaseKey(entry) === databaseKey(database))) {
     throw new SafeError('SCOPE_DENIED');
   }

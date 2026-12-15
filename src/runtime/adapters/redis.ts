@@ -3,7 +3,7 @@ import { checkServerIdentity } from 'node:tls';
 import { isIP } from 'node:net';
 import { createClient, commandOptions, ErrorReply, type RedisClientOptions } from 'redis';
 import type { ReadPlan } from '../policy.js';
-import type { ReadAdapter } from '../sources.js';
+import type { ProbePlan, ReadAdapter } from '../sources.js';
 import { SafeError, type ErrorCode } from '../errors.js';
 import { ListProgress, ListRow, type ListPosition } from '../pagination.js';
 import { databaseDenied, databasePage, redisDatabases } from '../database-scope.js';
@@ -168,11 +168,13 @@ export class RedisReadAdapter implements ReadAdapter {
     return { fingerprint: 'redis-string-cas-v1', condition: matches ? 'match' : type === 'none' ? 'missing' : 'conflict' };
   }
 
-  async *read(plan: ReadPlan, signal: AbortSignal): AsyncIterable<unknown> {
+  async *read(plan: ProbePlan, signal: AbortSignal): AsyncIterable<unknown> {
     check(signal);
     if (this.closed) throw new SafeError('SERVER_CLOSED');
     if (plan.tool === 'ping') {
-      await this.sharedCommand(() => this.probe());
+      if (plan.pendingRedisPing !== undefined) plan.pendingRedisPing = true;
+      try { await this.sharedCommand(() => this.probe()); }
+      finally { if (plan.pendingRedisPing) plan.pendingRedisPing = false; }
       check(signal);
       yield { ok: true };
       return;
@@ -264,7 +266,16 @@ export class RedisReadAdapter implements ReadAdapter {
     }
     const key = plan.redisKey!;
     const formatted = formatRedisReadKey(key);
-    if (plan.tool === 'redis_type') {
+    const command = plan.nativeQuery?.engine === 'redis' ? plan.nativeQuery.command : undefined;
+    if (command && command !== 'GET' && command !== 'TYPE') {
+      const result = await send(() => client.sendCommand<number>([command, key])).catch(error => {
+        if (error instanceof ErrorReply && /^WRONGTYPE(?: |$)/.test(error.message)) throw new SafeError('REDIS_WRONG_TYPE');
+        throw error;
+      });
+      check(signal);
+      if (!Number.isSafeInteger(result)) throw new SafeError('SOURCE_UNAVAILABLE', { reason: 'query_rejected' });
+      yield { key: formatted, command, result };
+    } else if (plan.tool === 'redis_type' || command === 'TYPE') {
       yield { key: formatted, type: await send(() => client.type(key)) };
     } else if (plan.tool === 'redis_memory_usage') {
       const bytes = await send(() => client.sendCommand<number | null>(['MEMORY', 'USAGE', key, 'SAMPLES', '5']));

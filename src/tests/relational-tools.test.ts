@@ -31,6 +31,7 @@ test('shared SQL names respect configured engines and exact legacy tool names', 
   assert.ok(catalog([legacy]).some(tool => tool.name === 'mysql_list_tables'));
   assert.ok(!catalog([legacy]).some(tool => tool.name === 'list_tables'));
   assert.ok(catalog([pg]).some(tool => tool.name === 'list_foreign_keys'));
+  assert.match(catalog([pg]).find(tool => tool.name === 'select_rows')!.description!, /PostgreSQL.*jsonb.*文本/i);
   assert.ok(catalog([olap]).some(tool => tool.name === 'list_schemas'));
   assert.equal(sourceAllows(olap, 'list_foreign_keys'), false);
   assert.equal(sourceAllows(olap, 'mysql_select_raw_sql'), false);
@@ -200,7 +201,7 @@ test('editor schema leaves dynamic schemas optional without suggesting an invali
   for (const engine of ['postgres', 'oracle', 'clickhouse']) checkSchemas(engine);
 });
 
-test('read-only engines lock the database and reject writes or incompatible switches', () => {
+test('fixed SQL sources stay read-only without explicit write targets and reject incompatible switches', () => {
   for (const [engine, defaultSchema] of [['postgres', 'public'], ['oracle', 'READER'],
     ['clickhouse', 'reports']]) {
     const input = { ...source, id: 'fixed', engine };

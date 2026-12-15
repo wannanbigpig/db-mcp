@@ -124,12 +124,13 @@ test('stdio reloads Redis grants, writers and mTLS files without replacing an un
       });
 
       const save = (edit?: typeof writer | typeof limited,
-        options: { extra?: typeof reader; keepJournal?: boolean; idleTimeoutMs?: number; readerIdleMs?: number } = {}) => {
+        options: { extra?: typeof reader; keepJournal?: boolean; idleTimeoutMs?: number; readerIdleMs?: number;
+          healthCheckIntervalMs?: number } = {}) => {
         const journal = options.keepJournal || (edit && 'writes' in edit) ? { directory } : undefined;
         return replace(filename, JSON.stringify({
           version: 4, instance: { name: 'reload', environment: 'test', journal, budgets: { idleTimeoutMs: options.idleTimeoutMs } },
-          sources: [{ ...reader, budgets: { idleTimeoutMs: options.readerIdleMs } },
-            ...(edit ? [edit] : []), ...(options.extra ? [options.extra] : [])],
+          sources: [{ ...reader, healthCheckIntervalMs: options.healthCheckIntervalMs, budgets: { idleTimeoutMs: options.readerIdleMs } },
+            ...(edit ? [{ ...edit, healthCheckIntervalMs: options.healthCheckIntervalMs }] : []), ...(options.extra ? [options.extra] : [])],
         }));
       };
 
@@ -252,12 +253,25 @@ test('stdio reloads Redis grants, writers and mTLS files without replacing an un
       // Hot changes to the instance idle deadline and an override must preserve the
       // prepared plan, including when the operator spends longer approving it.
       const idleTimeoutMs = 100;
-      await save(writer, { extra, idleTimeoutMs, readerIdleMs: 0 });
+      const timers = { extra, idleTimeoutMs, readerIdleMs: 0, healthCheckIntervalMs: 25 };
+      // Replace the previous PING with concurrent TYPE reads. Redis must then
+      // observe a background PING on this same mTLS connection, without MCP I/O.
+      for (const result of await Promise.all([read('stable'), read('stable')])) assert.equal(result.rows[0].type, 'string');
+      await save(writer, timers);
       assert.deepEqual(await states(), { stable: 'ready', edit: 'ready', other: 'disconnected' });
+      const probed = async () => (await admin!.sendCommand(['CLIENT', 'LIST']) as string)
+        .split('\n').some(line => line.startsWith('id=' + id + ' ') && line.includes(' cmd=ping '));
+      for (let attempt = 0; attempt < 100 && !await probed(); attempt++) await pause(30);
+      assert.ok(await probed(), 'idle reader should receive a health check');
       await pause(idleTimeoutMs * 2);
       assert.deepEqual(await states(), { stable: 'ready', edit: 'ready', other: 'disconnected' });
-      onApproval = () => pause(idleTimeoutMs * 2);
-      assert.equal((await commit(next)).effect, 'inserted');
+      onApproval = async () => {
+        await save(writer, { ...timers, healthCheckIntervalMs: 40 });
+        await pause(idleTimeoutMs * 2);
+      };
+      const [first, duplicate] = await Promise.all([commit(next), commit(next)]);
+      assert.equal(first.effect, 'inserted');
+      assert.equal(duplicate.state, 'success');
       assert.equal((await commit(next)).state, 'success');
       assert.equal(approvals, 2);
       assert.equal(await admin.get(key), 'written');
@@ -271,7 +285,7 @@ test('stdio reloads Redis grants, writers and mTLS files without replacing an un
       await waitForClose('writer');
       assert.deepEqual(await states(), { stable: 'ready', edit: 'disconnected', other: 'disconnected' });
       assert.equal(await readerId(), id);
-      await save(writer, { extra, idleTimeoutMs });
+      await save(writer, { extra, idleTimeoutMs, healthCheckIntervalMs: 25 });
       await states();
       await waitForClose('reader');
       assert.equal((await call('server_runtime_status')).connections.reserved, 0);

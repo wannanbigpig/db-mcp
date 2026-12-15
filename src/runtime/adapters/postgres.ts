@@ -1,15 +1,18 @@
 import { isIP, Socket } from 'node:net';
 import { checkServerIdentity } from 'node:tls';
-import pg, { type Client } from 'pg';
+import pg, { type Client, type FieldDef } from 'pg';
 import Cursor from 'pg-cursor';
 import type { TlsMaterial } from '../database-tls.js';
-import { postgresIdentifierPattern } from '../database-scope.js';
+import { postgresIdentifierPattern, postgresSchemaPattern } from '../database-scope.js';
 import { connectionError, SafeError, type ErrorCode } from '../errors.js';
+import { markJsonColumns } from '../masking.js';
 import { ListRow, supportsPagination } from '../pagination.js';
 import type { ReadPlan } from '../policy.js';
 import { quotePostgresIdentifier, type PostgresSqlRelation } from '../relational-select-sql.js';
 import type { ReadAdapter } from '../sources.js';
 import type { TunnelEndpoint } from '../ssh-tunnel.js';
+import { versionedWriter, type WriteSession } from './versioned-sql-write.js';
+import type { WriteAdapter } from '../write-policy.js';
 import { abortable, check, type EngineSource } from './shared.js';
 
 type PostgresSource = EngineSource<'postgres'>;
@@ -47,12 +50,19 @@ function listStatement(source: PostgresSource, plan: ReadPlan): Statement {
   const types = `('r', 'p', 'v', 'm', 'f')`;
   let text: string;
   switch (plan.tool) {
-    case 'list_schemas':
-      values[0] = source.access.schemas;
+    case 'list_schemas': {
+      const discover = source.access.discoverSchemas;
+      values[0] = discover ? postgresSchemaPattern.source : source.access.schemas;
+      if (discover) values.push(postgresIdentifierPattern.source);
+      const scope = discover ? `n.nspname::text COLLATE "C" ~ $1 AND EXISTS (
+          SELECT 1 FROM pg_class c WHERE c.relnamespace = n.oid AND c.relkind IN ${types}
+            AND c.relname::text COLLATE "C" ~ $2 AND has_any_column_privilege(c.oid, 'SELECT')
+        )` : 'n.nspname = ANY($1::text[])';
       text = `SELECT n.nspname AS schema, obj_description(n.oid, 'pg_namespace') AS comment
-        FROM pg_namespace n WHERE n.nspname = ANY($1::text[]) AND has_schema_privilege(n.oid, 'USAGE')
+        FROM pg_namespace n WHERE ${scope} AND has_schema_privilege(n.oid, 'USAGE')
         ORDER BY n.nspname COLLATE "C"`;
       break;
+    }
     case 'list_tables': {
       const allowed = source.access.tables.filter(table => table.startsWith(schema + '.')).map(table => table.slice(schema.length + 1));
       values.push(postgresIdentifierPattern.source, source.access.readScope === 'allowlist' ? allowed : null);
@@ -64,15 +74,21 @@ function listStatement(source: PostgresSource, plan: ReadPlan): Statement {
         ORDER BY c.relname COLLATE "C"`;
       break;
     }
-    case 'describe_table':
-      values.push(target, plan.fields ?? null);
-      text = `SELECT a.attname AS name, format_type(a.atttypid, a.atttypmod) AS type,
+    case 'describe_table': {
+      const requested = plan.batch ?? [{ table: target, fields: plan.fields }];
+      const filters = requested.map(({ table, fields }) => {
+        const relation = 'c.relname = $' + values.push(table);
+        const columns = fields ? ' AND a.attname = ANY($' + values.push(fields) + '::text[])' : '';
+        return '(' + relation + columns + ')';
+      });
+      text = `SELECT ${plan.batch ? 'c.relname AS "table", ' : ''}a.attname AS name, format_type(a.atttypid, a.atttypmod) AS type,
           NOT (a.attnotnull OR (t.typtype = 'd' AND t.typnotnull)) AS nullable,
           col_description(c.oid, a.attnum) AS comment
         FROM ${relations} JOIN pg_attribute a ON a.attrelid = c.oid JOIN pg_type t ON t.oid = a.atttypid
-        WHERE n.nspname = $1 AND c.relname = $2 AND c.relkind IN ${types} AND ${visibleRelation}
-          AND ${visibleColumn} AND ($3::text[] IS NULL OR a.attname = ANY($3)) ORDER BY a.attnum`;
+        WHERE n.nspname = $1 AND (${filters.join(' OR ')}) AND c.relkind IN ${types} AND ${visibleRelation}
+          AND ${visibleColumn} ORDER BY ${plan.batch ? 'c.relname COLLATE "C", ' : ''}a.attnum`;
       break;
+    }
     case 'list_indexes':
       values.push(target, plan.fields ?? null);
       text = `SELECT ix.relname AS name, cols.columns, cols.included_columns AS "includedColumns",
@@ -98,6 +114,7 @@ function listStatement(source: PostgresSource, plan: ReadPlan): Statement {
 }
 
 function foreignKeyStatement(source: PostgresSource, schema: string, table: string, fields?: string[]): Statement {
+  const discover = source.access.discoverSchemas;
   return {
     text: `SELECT f.conname AS name, keys.columns, rn.nspname AS "referencedSchema", r.relname AS "referencedTable",
         keys.referenced_columns AS "referencedColumns"
@@ -118,10 +135,10 @@ function foreignKeyStatement(source: PostgresSource, schema: string, table: stri
         -- inherits its constraint from a different conrelid and keeps it.
         AND NOT EXISTS (SELECT 1 FROM pg_constraint parent
           WHERE parent.oid = f.conparentid AND parent.conrelid = f.conrelid)
-        AND rn.nspname = ANY($4::text[]) AND has_schema_privilege(rn.oid, 'USAGE')
+        AND ${discover ? 'rn.nspname::text COLLATE "C" ~ $4' : 'rn.nspname = ANY($4::text[])'} AND has_schema_privilege(rn.oid, 'USAGE')
         AND r.relname::text ~ $7 AND ($5::text[] IS NULL OR (rn.nspname || '.' || r.relname) = ANY($5))
       ORDER BY f.conname COLLATE "C"`,
-    values: [schema, table, fields ?? null, source.access.schemas,
+    values: [schema, table, fields ?? null, discover ? postgresSchemaPattern.source : source.access.schemas,
       source.access.readScope === 'allowlist' ? source.access.tables : null, JSON.stringify(source.access.columns), postgresIdentifierPattern.source],
   };
 }
@@ -214,13 +231,38 @@ async function checkNativeSql(client: Client, tables: readonly PostgresSqlRelati
 }
 
 export class PostgresReadAdapter implements ReadAdapter {
+  readonly writer?: WriteAdapter;
   private readonly connections = new Set<Connection>();
   private closed = false;
   private detectsClientLoss = false;
   private unavailable?: (code: ErrorCode) => void;
 
   constructor(private readonly source: PostgresSource,
-    private readonly options: TlsMaterial & { password: string; endpoint?: TunnelEndpoint }) {}
+    private readonly options: TlsMaterial & { password: string; endpoint?: TunnelEndpoint }) {
+    if (source.writes) this.writer = versionedWriter('postgres', (signal, writing) => this.transaction(signal, writing));
+  }
+
+  private async transaction(signal: AbortSignal, writing: boolean): Promise<WriteSession> {
+    const state = await this.open(signal);
+    const { client } = state;
+    const abort = () => { void this.disconnect(state); };
+    signal.addEventListener('abort', abort, { once: true });
+    const close = () => {
+      signal.removeEventListener('abort', abort);
+      return this.disconnect(state);
+    };
+    try {
+      check(signal);
+      await client.query(writing ? 'BEGIN' : 'BEGIN READ ONLY');
+      return {
+        rows: async (sql, params) => (await client.query(sql, params)).rows,
+        execute: async (sql, params) => (await client.query(sql, params)).rowCount ?? 0,
+        commit: async () => { await client.query('COMMIT'); },
+        rollback: async () => { await client.query('ROLLBACK'); },
+        close,
+      };
+    } catch (error) { await close(); throw error; }
+  }
 
   onUnavailable(callback: (code: ErrorCode) => void): void { this.unavailable = callback; }
 
@@ -323,19 +365,31 @@ export class PostgresReadAdapter implements ReadAdapter {
       const cursor = client.query(new Cursor<unknown[]>(statement.text, statement.values, { rowMode: 'array', types: textTypes }));
       // A dedicated connection is discarded even after early iteration, so no
       // cursor or transaction state can leak into another MCP request.
+      let names: string[] | undefined;
+      let jsonColumns: Set<string> | undefined;
       for (;;) {
         check(signal);
-        const { row, names } = await abortable(new Promise<{ row?: unknown[]; names: string[] }>((resolve, reject) => {
+        const { row, fields } = await abortable(new Promise<{ row?: unknown[]; fields: FieldDef[] }>((resolve, reject) => {
           cursor.read(1, (error, rows, result) => {
             if (error) reject(error);
-            else resolve({ row: rows[0], names: result.fields.map(field => field.name) });
+            else resolve({ row: rows[0], fields: result.fields });
           });
         }), signal);
-        if (pgSql && new Set(names).size !== names.length) {
-          throw new SafeError('INVALID_ARGUMENT', { reason: 'duplicate_result_columns', path: '$.sql' });
+        if (!names) {
+          names = fields.map(field => field.name);
+          if (pgSql && new Set(names).size !== names.length) {
+            throw new SafeError('INVALID_ARGUMENT', { reason: 'duplicate_result_columns', path: '$.sql' });
+          }
+          // The text parsers preserve JSON precision. Keep the result type so
+          // masking a scalar still produces valid JSON, including for aliases.
+          if (this.source.masking && !paginated) {
+            jsonColumns = new Set(fields.filter(({ dataTypeID }) =>
+              dataTypeID === pg.types.builtins.JSON || dataTypeID === pg.types.builtins.JSONB).map(field => field.name));
+          }
         }
         if (!row) break;
         const item = Object.fromEntries(names.map((name, index) => [name, row[index]]));
+        if (jsonColumns?.size) markJsonColumns(item, jsonColumns);
         if (paginated && item.comment === null) delete item.comment;
         if (plan.tool === 'list_indexes') {
           if (item.includedColumns === null) delete item.includedColumns;

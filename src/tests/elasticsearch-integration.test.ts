@@ -143,6 +143,9 @@ for (const mutual of [false, true]) test('isolated Elasticsearch: ' + (mutual ? 
       assert.ok(address && typeof address === 'object');
       const config = parseV2Config({ version: 4, instance: { name, environment: 'test', journal: { directory } }, sources: [
         { ...source, id: 'scoped', access },
+        { ...source, id: 'native', access: { rawQuery: true }, masking: { fields: ['profile.name'] } },
+        { ...source, id: 'masked', masking: { fields: ['profile.name'] }, schemaCache: { ttlMs: 60000 },
+          healthCheckIntervalMs: 2000, access: { indices: ['reports'], fields: { reports: ['tag', 'secret', 'profile.name', 'profile.secret'] } } },
         ...(chain ? [{ ...source, id: 'separate', access, tls: chain }] : []),
         ...(separate ? [{ ...source, id: 'other_client', access, tls: { ...source.tls, certFile: separate.alternateCertFile } }] : []),
         { ...source, id: 'reader', writes },
@@ -165,6 +168,14 @@ for (const mutual of [false, true]) test('isolated Elasticsearch: ' + (mutual ? 
       assert.deepEqual((await call('ping', {})).rows, [{ ok: true }]);
       assert.deepEqual((await call('list_indexes', {})).rows, [{ name: 'reports' }]);
       assert.deepEqual((await call('ping', {})).rows, [{ ok: true }]);
+      const approved: RequestApproval = async () => 'accept';
+      const sql = await call('es_select_raw_sql', { index: 'reports',
+        sql: 'SELECT tag, amount FROM reports WHERE tag = ? LIMIT 10', params: ['second'] }, 'native', approved);
+      assert.deepEqual(sql.rows, [{ tag: 'second', amount: 2 }], JSON.stringify(sql.error));
+      const dsl = await call('es_query_dsl', { index: 'reports', fields: ['profile.name'],
+        query: { bool: { filter: [{ term: { tag: 'first' } }] } } }, 'native', approved);
+      assert.deepEqual(dsl.rows?.[0]._source, { profile: { name: '[REDACTED]' } }, JSON.stringify(dsl.error));
+      assert.equal((await call('es_query_dsl', { index: 'alias', query: { match_all: {} } }, 'native', approved)).error.code, 'SCOPE_DENIED');
       const first = await call('list_indexes', { limit: 1 }, 'reader');
       assert.deepEqual(first.rows, [{ name: 'logs' }]);
       assert.ok(first.nextCursor);
@@ -210,11 +221,46 @@ for (const mutual of [false, true]) test('isolated Elasticsearch: ' + (mutual ? 
       assert.deepEqual((await call('es_count', { index, filter: { 'profile.name': null } })).rows, [{ count: 1 }]);
       assert.deepEqual((await call('es_aggregate', { ...condition, field: 'tag' })).rows.map((row: { key: string }) => row.key), ['first', 'second']);
 
+      const metadata = () => call('es_describe_index', { index }, 'masked');
+      const [page, concurrent] = await Promise.all([metadata(), metadata()]);
+      assert.equal(page.rows[0].kind, 'index');
+      assert.deepEqual(concurrent, page);
+      assert.deepEqual(await metadata(), page);
+      const maskedSource = { tag: 'first', secret: '[REDACTED]', profile: { name: '[REDACTED]', secret: '[REDACTED]' } };
+      assert.deepEqual((await call('es_get_document', { index, id: 'one' }, 'masked')).rows[0]._source, maskedSource);
+      assert.deepEqual((await call('es_search', { index, filter: { tag: 'first' } }, 'masked')).rows[0]._source, maskedSource);
+      assert.equal((await call('es_aggregate', { index, field: 'secret' }, 'masked')).rows[0].key, '[REDACTED]');
+      assert.equal((await call('es_search', { index, fields: ['title'] }, 'masked')).error.code, 'SCOPE_DENIED');
+      assert.deepEqual((await call('ping', {}, 'masked')).rows, [{ ok: true }]);
+
       const prepare = (args: object, sourceId = 'writer') => call('es_prepare_write', { index, ...args }, sourceId);
       const commit = (operationId: string, approval: RequestApproval = async () => 'accept', sourceId = 'writer') =>
         call('commit_write', { operationId }, sourceId, approval);
       const get = async (id: string) => (await call('es_get_document', { index, id }, 'writer')).rows[0];
       const cas = (row: typeof one) => ({ ifSeqNo: row._seq_no, ifPrimaryTerm: row._primary_term });
+      const batchIds = ['batch-a', 'batch-b'];
+      for (const action of ['insert', 'update', 'delete']) {
+        const items = await Promise.all(batchIds.map(async id => ({
+          action, id, ...(action === 'insert' ? {} : cas(await get(id))),
+          ...(action === 'delete' ? {} : { values: { title: action } }),
+        })));
+        const batch = await prepare({ items });
+        assert.equal(batch.directTargets, 2, JSON.stringify(batch));
+        const result = await commit(batch.operationId);
+        assert.equal(result.directAffected, 2, JSON.stringify(result));
+        assert.deepEqual(await commit(batch.operationId), result);
+        for (const id of batchIds) assert.equal((await get(id))?._source.title, action === 'delete' ? undefined : action);
+        if (action === 'insert') {
+          const deletes = await Promise.all(batchIds.map(async id => ({ id, action: 'delete', ...cas(await get(id)) })));
+          const stale = await prepare({ items: deletes });
+          assert.equal((await commit((await prepare(deletes[1])).operationId)).effect, 'deleted');
+          assert.equal((await commit((await prepare(items[1])).operationId)).effect, 'inserted');
+          const partial = await commit(stale.operationId);
+          assert.deepEqual([partial.state, partial.code, partial.completed, partial.directAffected], ['failed', 'VERSION_CONFLICT', 1, 1]);
+          assert.deepEqual(await commit(stale.operationId), partial);
+          assert.equal((await commit((await prepare(items[0])).operationId)).effect, 'inserted');
+        }
+      }
       const id = 'unique-样例';
       const insert = { action: 'insert', id, values: { title: 'next', amount: 3 } };
       assert.equal((await prepare({ ...insert, index: 'logs' })).error.code, 'SCOPE_DENIED');

@@ -2,7 +2,7 @@
 
 ## 使用方式
 
-网络 SQL 数据库、Redis、MongoDB 和 Elasticsearch 可按数据源配置 `ssh`。SQLite 仅使用本地文件。Oracle 的 TCPS 模式使用直连。路径为 `db-mcp → SSH 服务器 → 固定数据库`。本机必须能连接 SSH 服务器，该服务器必须能解析和访问数据库地址，并允许 TCP 转发；如果 SSH 服务器本身也只能从 VPN 访问，仍需先连接 VPN。
+网络 SQL 数据库、Redis、MongoDB 和 Elasticsearch 可按数据源配置 `ssh`。SQLite 仅使用本地文件。Oracle TCP 和 [TCPS](#oracle-tcps) 均可通过隧道连接。路径为 `db-mcp → SSH 服务器 → 固定数据库`。本机必须能连接 SSH 服务器，该服务器必须能解析和访问数据库地址，并允许 TCP 转发；如果 SSH 服务器本身也只能从 VPN 访问，仍需先连接 VPN。
 
 `npm run setup` 的生产 TLS 流程提供「SSH 通道」。密钥方式只需要一个地址。密码方式额外隐藏输入密码，保存在权限为 0600 的文件中。向导和 `--check` 在离线状态下校验配置、应用管理的秘密引用、CA 文件和客户端证书与私钥的配对。
 
@@ -26,7 +26,31 @@
 
 已有的显式 SSH 配置继续使用 `host`、`username`、`hostKeySha256` 和 `auth`，`port` 缺省为 22。显式方式也适用于 Windows，使用环境变量引用。密码用 `auth.method: "password"` 和 `auth.passwordRef`，私钥用 `auth.method: "private_key"` 和 `auth.privateKeyRef`，可另加 `auth.passphraseRef`。
 
-SSH 保护本机至 SSH 服务器的链路。数据源选用 `tls.mode: verify_identity` 时，会额外校验原数据库地址的证书及主机身份。需要双向 TLS 时，在同一数据源设置 `tls.certFile`、`tls.keyRef` 和按需提供的 `tls.passphraseRef`。这些凭据用于数据库认证，跳板机认证仍使用独立的 SSH 配置。只读数据源选用 `disabled` 时，SSH 服务器至数据库这段链路使用明文。MongoDB 使用单主机 `directConnection`。
+### Oracle TCPS
+
+向导选择 Oracle 后，选 `4` 使用 SSH + 单向 TCPS，选 `5` 使用 SSH + 双向 TCPS。原直连选项保持不变。手写配置时在 Oracle 数据源顶层添加以下字段，端口以实际 TCPS 监听器为准。
+
+```json
+{
+  "host": "db.internal.example",
+  "port": 2484,
+  "ssh": { "host": "reporting-bastion" },
+  "tls": { "mode": "verify_identity" },
+  "sslServerCertDN": "CN=db.internal.example,O=Example,C=CN"
+}
+```
+
+转发端点是回环地址。请向管理员取得监听器和服务端证书的完整主题 DN，驱动按其核验身份，同时验证 CA 信任链。各属性名只能出现一次，须包含 `CN`，暂不支持逗号转义或重复 `OU`。省略 DN 时配置检查失败，DN 不匹配时连接失败。直连 TCPS 继续按数据库主机名验证，省略 `sslServerCertDN`。证书和 CA 按[Oracle 双向 TLS](CONFIGURATION.md#oracle-双向-tls)配置。
+
+### 链路与认证
+
+SSH 保护本机至 SSH 服务器的链路。数据源选用 `tls.mode: verify_identity` 时，会额外校验数据库证书及身份。需要双向 TLS 时，在同一数据源设置 `tls.certFile`、`tls.keyRef` 和按需提供的 `tls.passphraseRef`。这些凭据用于数据库认证，跳板机认证仍使用独立的 SSH 配置。只读数据源选用 `disabled` 时，SSH 服务器至数据库这段链路使用明文。MongoDB 使用单主机 `directConnection`。
+
+标准构建与 npm 安装包提供 `dist/runtime/ssh-askpass.sh`，供本机 OpenSSH 密码登录使用。脚本不含凭据。每条隧道都有独立的临时套接字，核对主进程后只提供一次密码。密钥登录无需此脚本。
+
+macOS 构建时会用空环境运行辅助脚本的 `--check`。服务在启动或热更新时首次加载本机密码配置（`ssh.host` 和 `ssh.passwordRef`），也会在后台尝试一次离线检查。它不读取密码、不开套接字、不启动 SSH。源码运行、仅使用 `tsc` 或打包脚本不可执行时，macOS 会尝试在进程私有的临时目录中复用一份脚本，并在进程正常退出时清理。准备失败时仍可使用每条隧道的临时脚本。
+
+服务启动无需等待检查完成。若首次密码登录与检查重叠，且连接额度充足，请求可在原有 `queueTimeoutMs` 内等待检查完成，不占连接或执行名额。连接额度紧张时优先排队和回收空闲连接。等待预算用完时，只有能立即取得连接额度才会继续建连。实际拨号仍使用原 `connectTimeoutMs`，主机密钥校验不变。系统首次执行耗时和网络延迟仍可能导致超时。
 
 ## 生命周期与权限
 
@@ -44,11 +68,19 @@ SSH 保护本机至 SSH 服务器的链路。数据源选用 `tls.mode: verify_i
 
 ## English
 
-Network SQL, Redis, MongoDB and Elasticsearch sources accept an optional `ssh` object. SQLite uses only a local file. Use a direct connection for Oracle TCPS. The SSH server must be able to reach the fixed database and allow TCP forwarding. On macOS and Linux, set `ssh.host` to an IP, hostname or OpenSSH alias. Add `ssh.passwordRef` for SSH password authentication. The wizard prompts for the password only when requested and saves it as a private file. Setup and `--check` remain offline. See the [read-only example](../examples/config.ssh.example.json).
+Standard builds and npm packages include `dist/runtime/ssh-askpass.sh` for local OpenSSH password authentication. The script holds no credentials. Each tunnel uses its own private socket and supplies the password once after checking the parent process. Key authentication does not use the script.
+
+On macOS, the build runs the helper with `--check` and an empty environment. The server also attempts this offline check once per process when startup or reload first supplies a local password configuration (`ssh.host` and `ssh.passwordRef`). It reads no password, opens no socket and starts no SSH client. When running from source, building with plain `tsc` or using a package without an executable script, macOS tries to reuse a private temporary copy until normal process exit. A per-tunnel temporary script remains available if preparation fails.
+
+Startup does not wait for the check. If the first password login overlaps the check and capacity is available, it can wait within the existing `queueTimeoutMs` without reserving a connection or an execution slot. Under pressure, normal queuing and idle eviction take priority. Once the wait budget expires, the login can proceed only if capacity is immediately available. The dial still uses the original `connectTimeoutMs` and host key checks. First-run costs and network delays can still cause timeouts.
+
+Network SQL, Redis, MongoDB and Elasticsearch sources accept an optional `ssh` object. SQLite uses only a local file. Oracle TCPS works directly or over a tunnel. The SSH server must be able to reach the fixed database and allow TCP forwarding. On macOS and Linux, set `ssh.host` to an IP, hostname or OpenSSH alias. Add `ssh.passwordRef` for SSH password authentication. The wizard prompts for the password only when requested and saves it as a private file. Setup and `--check` remain offline. See the [read-only example](../examples/config.ssh.example.json).
 
 The short form uses OpenSSH settings for the remote user, port, identity files, SSH agent and known hosts. Verify the SSH host key before first use. Existing explicit configurations continue to use `username`, `hostKeySha256` and `auth`. Windows can use this form with env references.
 
-Keep the original database endpoint in its source or secret URI. With `verify_identity`, database TLS verifies the original identity and CA across the tunnel. For mTLS, configure `tls.certFile`, `tls.keyRef` and, for encrypted keys, `tls.passphraseRef` on the database source. The bastion uses separate SSH credentials. With `disabled`, the link from the SSH server to the database is plaintext. MongoDB remains a single fixed direct connection.
+Keep the original database endpoint in its source or secret URI. For Oracle TCPS choose wizard option `4` (server authentication) or `5` (mutual TLS). On the source, provide `sslServerCertDN` with the full certificate subject, for example `"CN=db.internal.example,O=Example,C=CN"`. Use a unique CN and no repeated attributes or escaped commas. Both the listener and the database must match the trusted subject. Direct TCPS keeps hostname verification and omits this field. See the [configuration fragment](#oracle-tcps).
+
+With `verify_identity`, database TLS verifies the original identity and CA across the tunnel. For mTLS, configure `tls.certFile`, `tls.keyRef` and, for encrypted keys, `tls.passphraseRef` on the database source. The bastion uses separate SSH credentials. With `disabled`, the link from the SSH server to the database is plaintext. MongoDB remains a single fixed direct connection.
 
 Each source owns one SSH session and a bounded, random, loopback-only listener to its fixed database target. In the pinned-key form, pending and closing channels retain capacity, and a bounded local wait absorbs delayed closure.
 

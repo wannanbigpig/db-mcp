@@ -1,3 +1,4 @@
+import { formatRedisReadKey } from './redis-key.js';
 import { randomUUID } from 'node:crypto';
 import type { CallToolResult } from '@modelcontextprotocol/sdk/types.js';
 import { SourceRegistry } from './sources.js';
@@ -7,14 +8,16 @@ import { clientErrorDetails, connectionError, readError, SafeError, safeError } 
 import { raceWithAbort } from '../utils/async.js';
 import type { ConfigReload } from './config-reload.js';
 import type { Operations, RequestApproval } from './operations.js';
-import { ListCursors, ListProgress, ListRow, OversizedItem, supportsPagination, type ListPosition } from './pagination.js';
+import { ListCursors, ListProgress, ListRow, ReadByteLimit, supportsPagination, type ListPosition } from './pagination.js';
 import { previewMysqlSql } from './mysql-select-sql.js';
 import { previewPostgresSql } from './relational-select-sql.js';
-import { readTableDescription, tableDescriptionSections } from './table-description.js';
+import { readTableDescription } from './table-description.js';
+import { analyzeRelationships, describePlan, readBatchDescription } from './batch-description.js';
+import { maskReadRow } from './masking.js';
+import { SchemaCache, type ReadPage, type TruncationReason } from './schema-cache.js';
 
 type TextResult = CallToolResult & { content: Array<{ type: 'text'; text: string }> };
-type TruncationReason = 'item_bytes' | 'response_bytes' | 'row_limit' | 'scan_pages';
-const singleResultTools = new Set(['ping', 'es_get_document', 'es_count', 'es_cluster_health', 'mysql_explain', 'mongodb_find_one', 'redis_get', 'redis_get_range', 'redis_type', 'redis_memory_usage']);
+const singleResultTools = new Set(['ping', 'es_get_document', 'es_count', 'es_cluster_health', 'mysql_explain', 'mongodb_find_one', 'redis_read_command', 'redis_get', 'redis_get_range', 'redis_type', 'redis_memory_usage']);
 const sqlApprovalTimeoutMs = 60_000;
 
 export type AuditEvent = { requestId: string; timestamp?: string; operationId?: string; sourceId?: string;
@@ -163,33 +166,37 @@ export class Dispatcher {
     if (await this.selectSource(signal, requestSelection) !== sourceId) throw new SafeError('SOURCE_SELECTION_MISMATCH');
   }
 
-  private async approveSql(sourceId: string, database: string | number, plan: ReadPlan,
+  private async approveQuery(sourceId: string, database: string | number, plan: ReadPlan,
     callerSignal: AbortSignal, requestApproval?: RequestApproval): Promise<void> {
     callerSignal.throwIfAborted();
-    if (!requestApproval) throw new SafeError('APPROVAL_UNAVAILABLE', { reason: 'sql_approval_unavailable' });
+    const query = plan.nativeQuery;
+    if (!requestApproval) throw new SafeError('APPROVAL_UNAVAILABLE', { reason: query ? 'query_approval_unavailable' : 'sql_approval_unavailable' });
     const deadline = AbortSignal.timeout(sqlApprovalTimeoutMs);
     const signal = AbortSignal.any([callerSignal, deadline]);
     const engine = this.registry.get(sourceId).config.engine;
     const postgres = plan.postgresSql;
     const native = plan.relationalSql;
     const bound = engine === 'sqlite' ? plan.mysqlSql : native;
-    const sql = bound ? bound.text : postgres ? previewPostgresSql(postgres.text, postgres.placeholderOffsets, postgres.params) :
+    const sql = query ? undefined : bound ? bound.text : postgres ? previewPostgresSql(postgres.text, postgres.placeholderOffsets, postgres.params) :
       previewMysqlSql(plan.mysqlSql!.text, plan.mysqlSql!.placeholderOffsets, plan.mysqlSql!.params);
-    const details = JSON.stringify({ sourceId, database, ...(postgres || native ? { schema: plan.schema } : {}), sql, ...(bound && { params: bound.params }) }, null, 2)
+    const details = JSON.stringify(query ? {
+      sourceId, database, tool: plan.tool, target: plan.target, fields: plan.fields, limit: plan.limit, ...query,
+      ...(query.engine === 'redis' && { key: formatRedisReadKey(plan.redisKey!), ...(query.command === 'GET' && { bytes: plan.bytes }) }),
+    } : { sourceId, database, ...(postgres || native ? { schema: plan.schema } : {}), sql, ...(bound && { params: bound.params }) }, null, 2)
       .replace(/[\p{Bidi_Control}\u2028\u2029]/gu, char => '\\u' + char.charCodeAt(0).toString(16).padStart(4, '0'));
-    const dialect = engine === 'sqlite' ? 'SQLite' : engine === 'mariadb' ? 'MariaDB' : 'MySQL';
+    const dialect = query ? query.engine : engine === 'sqlite' ? 'SQLite' : engine === 'mariadb' ? 'MariaDB' : 'MySQL';
     const message = '请核对以下 ' + (native?.engine ?? (postgres ? 'PostgreSQL' : dialect)) + ' 只读查询预览并决定是否执行。\n' + details;
     let decision;
     try {
-      decision = await raceWithAbort(requestApproval(message, signal, sqlApprovalTimeoutMs, 'mysql_sql'), signal);
+      decision = await raceWithAbort(requestApproval(message, signal, sqlApprovalTimeoutMs, query ? 'native_read' : 'mysql_sql'), signal);
       signal.throwIfAborted();
     } catch {
       callerSignal.throwIfAborted();
-      if (deadline.aborted) throw new SafeError('REQUEST_CANCELLED', { reason: 'sql_approval_timeout' });
-      throw new SafeError('APPROVAL_UNAVAILABLE', { reason: 'sql_approval_unavailable' });
+      if (deadline.aborted) throw new SafeError('REQUEST_CANCELLED', { reason: query ? 'query_approval_timeout' : 'sql_approval_timeout' });
+      throw new SafeError('APPROVAL_UNAVAILABLE', { reason: query ? 'query_approval_unavailable' : 'sql_approval_unavailable' });
     }
     if (decision === 'cancel') throw new SafeError('REQUEST_CANCELLED');
-    if (decision !== 'accept') throw new SafeError('APPROVAL_DENIED', { reason: 'sql_approval_denied' });
+    if (decision !== 'accept') throw new SafeError('APPROVAL_DENIED', { reason: query ? 'query_approval_denied' : 'sql_approval_denied' });
   }
 
   async call(name: string, args: unknown, callerSignal?: AbortSignal, requestApproval?: RequestApproval,
@@ -291,18 +298,19 @@ export class Dispatcher {
           ...(typeof data === 'object' && data && 'directAffected' in data && typeof data.directAffected === 'number' ? { directAffected: data.directAffected } : {}), durationMs: Date.now() - started });
         return result;
       }
-      const plan = authorize(source.config, name, input);
+      const description = name === 'describe_table' ? describePlan(source.config, input) : undefined;
+      const plan = description?.plan ?? authorize(source.config, name, input);
       const budgets = source.config.budgets;
       if (Buffer.byteLength(jsonSafe(input)) > budgets.maxRequestBytes) throw new SafeError('BUDGET_EXCEEDED', { reason: 'request_too_large' });
-      const sections = name === 'describe_table' && Array.isArray(input.include) ?
-        tableDescriptionSections(source.config, input.include) : undefined;
+      const sections = input.include ? description?.sections : undefined;
       const listScope = supportsPagination(name) ? JSON.stringify([name, sourceId, plan.database ?? source.config.database,
         plan.target, plan.prefix, ...(plan.schema === undefined ? [] : [plan.schema]),
-        ...(sections ? [sections.map(section => section.kind)] : [])]) : undefined;
+        ...(sections ? [sections.map(section => section.kind)] : []),
+        ...(plan.batch ? [input.tables, input.include] : [])]) : undefined;
       if (listScope && typeof input.cursor === 'string') plan.position = this.cursors(source).decode(listScope, input.cursor);
       await requireSelection();
-      if (plan.mysqlSql || plan.postgresSql || plan.relationalSql) {
-        await this.approveSql(sourceId, plan.database ?? source.config.database, plan, authorized, requestApproval);
+      if (plan.mysqlSql || plan.postgresSql || plan.relationalSql || plan.nativeQuery) {
+        await this.approveQuery(sourceId, plan.database ?? source.config.database, plan, authorized, requestApproval);
         await this.configReload?.recheck();
         authorized.throwIfAborted();
       }
@@ -325,32 +333,41 @@ export class Dispatcher {
       };
       const deadline = Date.now() + lease.queryTimeoutMs;
       timer = setTimeout(expire, lease.queryTimeoutMs);
-      const rows: Array<{ json: string; wireBytes: number; next?: ListPosition }> = [];
-      const envelopeBytes = readEnvelopeBytes();
-      let rowBytes = 0;
-      let reason: TruncationReason | undefined;
-      let progress: ListPosition | undefined;
       const check = () => {
         checkConnection();
+        if (Date.now() >= deadline) expire();
         controller.signal.throwIfAborted();
-        if (Date.now() >= deadline) throw timeoutError();
       };
-      const execute = async () => {
-        if (!probed && this.configReload) await this.configReload.recheck();
-        check();
+      const encode = (value: unknown) => {
+        const json = jsonSafe(value);
+        if (Buffer.byteLength(json) > budgets.maxItemBytes) return;
+        if (!source.config.masking) return json;
+        const masked = jsonSafe(maskReadRow(source.config.masking, plan, value));
+        if (Buffer.byteLength(masked) <= budgets.maxItemBytes) return masked;
+      };
+      const load = async (analysis?: string[]): Promise<ReadPage> => {
+        const rows: Array<{ json: string; wireBytes: number; next?: ListPosition }> = [];
+        const envelopeBytes = readEnvelopeBytes();
+        let rowBytes = 0;
+        let reason: TruncationReason | undefined;
+        let progress: ListPosition | undefined;
         // connect() already performed the driver's live probe on this acquisition.
         // A ready adapter alone proves nothing, so reusing it always probes again.
-        const stream = probed ? [{ ok: true }] :
+        const offset = typeof plan.position === 'number' ? plan.position : 0;
+        const stream = analysis ? analysis.slice(offset, offset + plan.limit + 1).map((json, i) => new ListRow(json, offset + i + 1)) :
+          probed ? [{ ok: true }] :
+          description && plan.batch ? readBatchDescription(connection.adapter, source.config, description, signal) :
           sections ? readTableDescription(connection.adapter, plan, sections, source.config.engine, signal) :
           connection.adapter.read(plan, signal);
         for await (const item of stream) {
           check();
           if (item instanceof ListProgress) { progress = item.next; reason = item.reason; break; }
           if (rows.length >= plan.limit) { reason = 'row_limit'; break; }
-          if (item instanceof OversizedItem) { reason = 'item_bytes'; break; }
+          if (item instanceof ReadByteLimit) { reason = item.reason; break; }
           const row = item instanceof ListRow ? item : undefined;
-          const json = jsonSafe(row ? row.value : item);
-          if (Buffer.byteLength(json) > budgets.maxItemBytes) { reason = 'item_bytes'; break; }
+          const value = row ? row.value : item;
+          const json = analysis ? value as string : encode(value);
+          if (json === undefined) { reason = 'item_bytes'; break; }
           // The row JSON is embedded in the result's text string. Count escaping
           // without re-serializing the rows already collected (minus two quotes).
           const wireBytes = Buffer.byteLength(JSON.stringify(json)) - 2 + (rows.length ? 1 : 0);
@@ -361,11 +378,85 @@ export class Dispatcher {
             break;
           }
         }
+        const continuation = () => {
+          const position = progress ?? rows.at(-1)?.next;
+          return reason && listScope && position !== undefined ? this.cursors(source).encode(listScope, position) : undefined;
+        };
+        let nextCursor = continuation();
+        while (reason && readEnvelopeBytes(reason, nextCursor) + rowBytes > budgets.maxResponseBytes) {
+          // A cursor must point immediately after the last row actually sent.
+          const removed = rows.pop();
+          if (!removed) throw new SafeError('BUDGET_EXCEEDED', { reason: 'response_too_large' });
+          rowBytes -= removed.wireBytes;
+          reason = 'response_bytes';
+          progress = undefined;
+          nextCursor = continuation();
+        }
+        if (reason && listScope && !nextCursor) throw new SafeError('BUDGET_EXCEEDED', {
+          reason: reason === 'item_bytes' ? 'item_too_large' : 'response_too_large',
+        });
+        return { rows: rows.map(row => row.json), reason, next: nextCursor ? progress ?? rows.at(-1)?.next : undefined };
+      };
+      // Reload scans are shared and perform no driver I/O. Stop waiting for
+      // this read without cancelling the scan or extending its connection lease.
+      const recheckGrant = async (reload: ConfigReload) => {
+        try { await raceWithAbort(reload.recheck(), signal); }
+        catch (error) {
+          checkConnection();
+          throw error;
+        }
+      };
+      let grantRechecked = false;
+      const execute = async () => {
+        if (!probed && this.configReload) await recheckGrant(this.configReload);
+        check();
+        let prepared: ReadPage | undefined;
+        const read = (readPage: () => Promise<ReadPage>) => {
+          // Only the caller filling a cache entry needs a worker. All sections
+          // share that caller's signal and are consumed sequentially.
+          const fetch = async () => {
+            const close = description && description.sections.length > 1 && connection.adapter.beginBatch?.(signal);
+            if (!close) return readPage();
+            try { return await readPage(); } finally { await close(); }
+          };
+          const options = source.config.schemaCache;
+          // Discovery must check live grants even when a cache is configured.
+          if (!options || !listScope || !Object.hasOwn(tool.schema.shape, 'refresh') ||
+              ('discoverSchemas' in source.config.access && source.config.access.discoverSchemas)) return fetch();
+          const cache = SchemaCache.forConnection(connection, input.refresh === true);
+          const key = description?.infer ? listScope : JSON.stringify([listScope, plan.position, plan.limit]);
+          return cache.read(connection, options, key, signal, fetch, check, async page => {
+            // Validate the filling caller's own wire budget before publishing.
+            // Other sessions project their own page and recheck their grants.
+            if (description?.infer) prepared = await load(page.rows);
+            check();
+            if (this.configReload) {
+              await recheckGrant(this.configReload);
+              grantRechecked = true;
+            }
+          });
+        };
+        if (description?.infer) {
+          // The bounded analysis already requires every table. Cache it once
+          // after masking, then apply each caller's page size and signed cursor.
+          const analysis = await read(async () => {
+            const all = await analyzeRelationships(connection.adapter, source.config, description, signal);
+            const rows = all.map(row => {
+              const json = encode(row);
+              if (json === undefined) throw new SafeError('BUDGET_EXCEEDED', { reason: 'item_too_large' });
+              return json;
+            });
+            return { rows };
+          });
+          return prepared ?? load(analysis.rows);
+        }
+        return read(load);
       };
       // Keep the lease through the final permission check. Normal idle eviction
       // must not invalidate a completed query while another source waits.
       const operation = lease.run(execute, signal);
-      try { await raceWithAbort(operation, signal); }
+      let page: ReadPage;
+      try { page = await raceWithAbort(operation, signal); }
       catch (error) {
         // Cancellation can return before the adapter has finished cleanup.
         releaseConnection = undefined;
@@ -373,26 +464,11 @@ export class Dispatcher {
         checkConnection();
         throw name === 'ping' ? connectionError(error, source.config.engine) : readError(error, source.config.engine);
       }
-      if (this.configReload) await this.configReload.recheck();
+      if (this.configReload && !grantRechecked) await recheckGrant(this.configReload);
       check();
-      const continuation = () => {
-        const position = progress ?? rows.at(-1)?.next;
-        return reason && listScope && position !== undefined ? this.cursors(source).encode(listScope, position) : undefined;
-      };
-      let nextCursor = continuation();
-      while (reason && readEnvelopeBytes(reason, nextCursor) + rowBytes > budgets.maxResponseBytes) {
-        // A cursor must point immediately after the last row actually sent.
-        const removed = rows.pop();
-        if (!removed) throw new SafeError('BUDGET_EXCEEDED', { reason: 'response_too_large' });
-        rowBytes -= removed.wireBytes;
-        reason = 'response_bytes';
-        progress = undefined;
-        nextCursor = continuation();
-      }
-      if (reason && listScope && !nextCursor) throw new SafeError('BUDGET_EXCEEDED', {
-        reason: reason === 'item_bytes' ? 'item_too_large' : 'response_too_large',
-      });
-      const result = readResponse(rows.map(row => row.json), reason, nextCursor);
+      const { rows, reason, next } = page;
+      const nextCursor = listScope && next !== undefined ? this.cursors(source).encode(listScope, next) : undefined;
+      const result = readResponse(rows, reason, nextCursor);
       this.emit({ requestId, sourceId, tool: name, outcome: 'success', rows: rows.length, durationMs: Date.now() - started });
       return result;
     } catch (error) {

@@ -3,8 +3,11 @@ import { SafeError } from './errors.js';
 
 export type ListPosition = number | [string, number];
 
-// Adapters can signal the first over-budget item without copying its payload across IPC.
-export class OversizedItem {}
+// Workers can stop before sending more raw data, even when masking will
+// subsequently shrink the rows delivered to the dispatcher.
+export class ReadByteLimit {
+  constructor(readonly reason: 'item_bytes' | 'response_bytes') {}
+}
 
 export class ListRow {
   constructor(readonly value: unknown, readonly next: ListPosition) {}

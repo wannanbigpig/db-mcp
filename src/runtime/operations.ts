@@ -1,20 +1,39 @@
 import { raceWithAbort } from '../utils/async.js';
 import { SourceRegistry, type RegisteredSource, type SourceConnection } from './sources.js';
-import { OperationJournal, type OperationRecord } from './journal.js';
-import { authorizeWrite, mongoInitialVersion, mongoVersionIncrement, type MysqlStatement, type WritePlan, type WriteOutcome } from './write-policy.js';
+import { OperationJournal, type JournalOutcome, type OperationRecord } from './journal.js';
+import { authorizeWrite, mongoInitialVersion, mongoVersionIncrement, type MysqlStatement, type WritePlan } from './write-policy.js';
 import { sourceAllows } from './tool-catalog.js';
 import { SafeError, safeError } from './errors.js';
+import { WriteIdentities } from './write-identities.js';
 
 export type RequestApproval = (message: string, signal: AbortSignal, timeoutMs: number,
-  kind?: 'mysql_sql') => Promise<'accept' | 'decline' | 'cancel'>;
+  kind?: 'mysql_sql' | 'native_read') => Promise<'accept' | 'decline' | 'cancel'>;
 
 function usesSqlStatement(engine: WritePlan['engine']): boolean {
-  return engine === 'mysql' || engine === 'mariadb' || engine === 'sqlite';
+  return engine === 'mysql' || engine === 'mariadb' || engine === 'sqlite' ||
+    engine === 'postgres' || engine === 'oracle' || engine === 'clickhouse';
+}
+
+type PreparedItem = { input: Record<string, unknown>; fingerprint: string; mysqlStatement?: MysqlStatement;
+  identity: ReturnType<WriteIdentities['track']> };
+
+function approvalDetail(plan: WritePlan, statement?: MysqlStatement) {
+  const { tool: _tool, ...change } = plan;
+  if (usesSqlStatement(change.engine)) {
+    if (!statement) throw new SafeError('APPROVAL_UNAVAILABLE');
+    return { sourceId: change.sourceId, engine: change.engine, database: change.database,
+      ...('schema' in change && { schema: change.schema }), table: change.target, action: change.action, ...statement };
+  }
+  const versionChange = change.engine === 'mongodb' && (change.action === 'insert' ?
+    { field: change.versionColumn, setTo: mongoInitialVersion } : change.action === 'update' ?
+      { field: change.versionColumn, incrementBy: mongoVersionIncrement, when: '有字段值变化时' } : undefined);
+  return { ...change, ...(versionChange ? { versionChange } : {}) };
 }
 
 export class Operations {
+  private readonly identities = new WriteIdentities();
   private readonly prepared = new Map<string, {
-    plan: WritePlan; fingerprint: string; mysqlStatement?: MysqlStatement; lifetime: AbortSignal; release: () => void;
+    sourceId: string; items: PreparedItem[]; lifetime: AbortSignal; release: () => void;
   }>();
   private readonly commits = new Map<string, Promise<OperationRecord & { journalDegraded?: boolean }>>();
   private readonly issuingPreviews = new Set<Promise<unknown>>();
@@ -51,7 +70,7 @@ export class Operations {
     source.revoked.addEventListener('abort', () => {
       const ids: string[] = [];
       for (const [id, context] of this.prepared) {
-        if (context.plan.sourceId !== source.config.id || this.commits.has(id)) continue;
+        if (context.sourceId !== source.config.id || this.commits.has(id)) continue;
         this.forgetPreview(id);
         ids.push(id);
       }
@@ -79,13 +98,21 @@ export class Operations {
     if (!this.journal.healthy()) throw new SafeError('JOURNAL_UNAVAILABLE');
     const { source } = this.allowed(input.sourceId as string);
     if (this.journal.hasUnknown(source.config.id)) throw new SafeError('WRITE_OUTCOME_UNKNOWN');
-    const plan = authorizeWrite(source.config, tool, input);
+    const { items, ...scope } = input;
+    const batch = Array.isArray(items);
+    const inputs: Record<string, unknown>[] = batch ? items.map(item => ({ ...item, ...scope })) : [input];
+    // Check every action and condition before selection or any driver I/O.
+    const plans = inputs.map(change => authorizeWrite(source.config, tool, change));
     if (requireSourceSelection) await this.select(source, requireSourceSelection);
     const lease = await this.registry.acquire(source.config.id, callerSignal, source);
     const { connection, release } = lease;
     const timeout = new AbortController();
+    const previewDeadline = performance.now() + lease.queryTimeoutMs;
     const timer = setTimeout(() => timeout.abort(new SafeError('REQUEST_CANCELLED')), lease.queryTimeoutMs);
-    let actual: ReturnType<NonNullable<typeof connection.adapter.writer>['preview']> | undefined;
+    let actual: Promise<PreparedItem[]> | undefined;
+    const identities = plans.map(plan => this.identities.track(plan));
+    const releaseIdentities = () => { for (const identity of identities) identity?.release(); };
+    let retained = false;
     try {
       const writer = connection.adapter.writer;
       if (!writer) throw new SafeError('SOURCE_UNAVAILABLE');
@@ -98,15 +125,32 @@ export class Operations {
       };
       const checkAdmission = () => {
         checkConnection();
-        if (signal.aborted) throw new SafeError('REQUEST_CANCELLED');
+        if (signal.aborted || performance.now() >= previewDeadline) throw new SafeError('REQUEST_CANCELLED');
         if (this.journal.hasUnknown(source.config.id)) throw new SafeError('WRITE_OUTCOME_UNKNOWN');
       };
       actual = lease.run(async () => {
         if (this.refresh) await this.refresh();
         checkAdmission();
-        return writer.preview(plan, signal);
+        const prepared: PreparedItem[] = [];
+        const close = batch && writer.beginBatch?.(signal);
+        try {
+          for (const [index, plan] of plans.entries()) {
+            const identity = identities[index];
+            identity?.check();
+            // Check again before another read, including when the previous
+            // condition failed and we would otherwise expose a target detail.
+            const preview = await writer.preview(plan, signal).finally(async () => {
+              if (batch && this.refresh && !signal.aborted) await this.refresh();
+              checkAdmission();
+            });
+            identity?.check();
+            if (preview.condition !== 'match') throw new SafeError(preview.condition === 'missing' ? 'TARGET_NOT_FOUND' : 'VERSION_CONFLICT');
+            prepared.push({ input: inputs[index], identity, fingerprint: preview.fingerprint, mysqlStatement: preview.mysqlStatement });
+          }
+          return prepared;
+        } finally { if (close) await close(); }
       }, signal);
-      let preview;
+      let preview: PreparedItem[];
       try { preview = await raceWithAbort(actual, signal); }
       catch (error) {
         checkConnection();
@@ -114,10 +158,10 @@ export class Operations {
         throw error;
       }
       checkAdmission();
-      if (preview.condition !== 'match') throw new SafeError(preview.condition === 'missing' ? 'TARGET_NOT_FOUND' : 'VERSION_CONFLICT');
       const disconnectedPreviews = new Set<string>();
       const now = Date.now();
       for (const [id, previous] of this.prepared) {
+        if (this.commits.has(id)) continue;
         const record = this.journal.get(id);
         if (!record || record.expiresAt <= now) this.forgetPreview(id);
         else if (previous.lifetime.aborted && !this.commits.has(id)) disconnectedPreviews.add(id);
@@ -125,7 +169,7 @@ export class Operations {
       for (const [id] of this.commits) if (!this.journal.get(id)) this.commits.delete(id);
       // Shutdown must keep the journal writable until an in-flight reservation
       // is issued or discarded. Selection and driver work have no reservation.
-      const issuing = this.journal.prepare(source.config.id, tool, disconnectedPreviews, checkAdmission).then(async record => {
+      const issuing = this.journal.prepare(source.config.id, tool, disconnectedPreviews, checkAdmission, batch ? plans.length : undefined).then(async record => {
         for (const id of disconnectedPreviews) this.forgetPreview(id);
         try {
           if (this.refresh) await this.refresh();
@@ -136,18 +180,25 @@ export class Operations {
           await this.journal.discardUnissuedPreview(record);
           throw error;
         }
-        const releasePreview = this.registry.keepPreview(source.config.id, connection, record.expiresAt);
+        const releasePreview = this.registry.keepPreview(source.config.id, connection, record.expiresAt, () => {
+          if (!this.commits.has(record.operationId)) this.forgetPreview(record.operationId);
+        });
         this.watchPreviews(source);
         this.prepared.set(record.operationId, {
-          plan, fingerprint: preview.fingerprint, mysqlStatement: preview.mysqlStatement, lifetime: connection.signal, release: releasePreview,
+          sourceId: source.config.id, items: preview, lifetime: connection.signal,
+          release() { releasePreview(); releaseIdentities(); },
         });
-        return { ...record, action: plan.action, directTargets: 1, notice: 'Preview is not human approval, a backup or a guarantee against later conflicts.' };
+        retained = true;
+        return { ...record, action: batch ? 'batch' : plans[0].action, directTargets: plans.length,
+          notice: batch ? 'Ordered writes stop at the first failure. Completed items are not rolled back. Check completed before retrying.' :
+            'Preview is not human approval, a backup or a guarantee against later conflicts.' };
       });
       this.issuingPreviews.add(issuing);
       try { return await issuing; }
       finally { this.issuingPreviews.delete(issuing); }
     } finally {
       clearTimeout(timer);
+      if (!retained) releaseIdentities();
       // A caller may leave before the driver has unwound its real operation.
       if (actual) void actual.then(release, release);
       else release();
@@ -195,14 +246,20 @@ export class Operations {
     interrupted.addEventListener('abort', cancel, { once: true }); if (interrupted.aborted) cancel();
     let release: (() => void) | undefined;
     let timer: NodeJS.Timeout | undefined;
+    let sendDeadline = Infinity;
     let sent = false;
+    const batch = record!.batchSize !== undefined;
+    let completed = 0, directAffected = 0;
     const checkWriteAdmission = () => {
       if (controller.signal.aborted || this.closed) throw new SafeError(cancellationCode());
       if (!this.journal.healthy()) throw new SafeError('JOURNAL_UNAVAILABLE');
       if (this.journal.hasUnknown(sourceId)) throw new SafeError('WRITE_OUTCOME_UNKNOWN');
       if (source.connection !== connection || source.status !== 'ready') throw new SafeError('SOURCE_UNAVAILABLE');
+      // A busy event loop can resume the driver before the timeout callback.
+      // Check the elapsed budget at admission and again immediately before DML.
+      if (performance.now() >= sendDeadline) throw new SafeError('REQUEST_CANCELLED');
     };
-    const persist = async (outcome: WriteOutcome) => {
+    const persist = async (outcome: JournalOutcome) => {
       try { return await this.journal.finish(operationId, outcome); }
       catch {
         const current = this.degradedResults.get(operationId) ?? this.journal.get(operationId)!;
@@ -213,35 +270,41 @@ export class Operations {
         return { ...result, journalDegraded: true };
       }
     };
-    // The abort race and the interrupted task can both report the same
-    // cancellation. A second fsync would keep the retired writer active after
-    // the caller has already received not_started. Late acknowledgements after
-    // sent() still need their own snapshot to resolve an unknown outcome.
-    let notStarted: ReturnType<typeof persist> | undefined;
-    const finish = (outcome: WriteOutcome) => {
-      if (outcome.state === 'not_started') return notStarted ??= persist(outcome);
-      return persist(outcome);
+    // Cancellation may race a terminal save. Only an unknown result can
+    // be refined by a later database acknowledgement.
+    let terminal: ReturnType<typeof persist> | undefined;
+    let uncertain: ReturnType<typeof persist> | undefined;
+    const finish = (outcome: JournalOutcome) => {
+      if (terminal) return terminal;
+      const beforeSend = outcome.state === 'not_started';
+      if (batch) {
+        const state = completed === context.items.length ? 'success' :
+          completed > 0 && beforeSend ? 'failed' : outcome.state;
+        outcome = { state, completed, directAffected, ...(state !== 'success' && outcome.code && { code: outcome.code }) };
+      }
+      if (outcome.state === 'unknown_outcome') return uncertain ??= persist(outcome);
+      return terminal = persist(outcome);
     };
+    const failure = (error: unknown): JournalOutcome => sent
+      ? { state: 'unknown_outcome', code: 'WRITE_OUTCOME_UNKNOWN' }
+      : { state: 'not_started', code: controller.signal.aborted ? cancellationCode() : safeError(error).code };
     const actual = (async () => {
       try {
         // The preview timer can fire during approval or the subsequent reload.
         // Keep the commit's own lease until its outcome is recorded.
         release = this.registry.pin(sourceId);
+        const plans = context.items.map(item => authorizeWrite(source.config, record!.tool, item.input));
         if (source.config.writes?.approvalMode !== 'full_access') {
           if (controller.signal.aborted) throw new SafeError(cancellationCode());
-          if (!requestApproval || (usesSqlStatement(context.plan.engine) && !context.mysqlStatement)) throw new SafeError('APPROVAL_UNAVAILABLE');
+          if (!requestApproval) throw new SafeError('APPROVAL_UNAVAILABLE');
           const remaining = record!.expiresAt - Date.now();
           if (remaining <= 0) throw new SafeError('PREVIEW_EXPIRED');
           const deadline = AbortSignal.timeout(remaining);
           const signal = AbortSignal.any([controller.signal, deadline]);
-          const { tool: _tool, ...change } = context.plan;
-          const versionChange = change.engine === 'mongodb' && (change.action === 'insert' ?
-            { field: change.versionColumn, setTo: mongoInitialVersion } : change.action === 'update' ?
-              { field: change.versionColumn, incrementBy: mongoVersionIncrement, when: '有字段值变化时' } : undefined);
-          const detail = usesSqlStatement(change.engine) ?
-            { sourceId, engine: change.engine, database: change.database, table: change.target, action: change.action, ...context.mysqlStatement } :
-            { ...change, ...(versionChange ? { versionChange } : {}) };
-          const message = '请核对以下变更并决定是否批准本次数据库写入。\n' + JSON.stringify({ operationId, ...detail }, null, 2);
+          const changes = plans.map((plan, i) => approvalDetail(plan, context.items[i].mysqlStatement));
+          const prompt = batch ? `请核对全部 ${changes.length} 项写入。按顺序执行，失败即停，已成功项不会回滚。\n` :
+            '请核对以下变更并决定是否批准本次数据库写入。\n';
+          const message = prompt + JSON.stringify({ operationId, ...(batch ? { sourceId, items: changes } : changes[0]) }, null, 2);
           let decision;
           try {
             const approval = Promise.resolve().then(() => {
@@ -260,22 +323,52 @@ export class Operations {
         checkWriteAdmission();
         if (record!.expiresAt <= Date.now()) throw new SafeError('PREVIEW_EXPIRED');
         this.checkPreviousWrites(sourceId, connection);
+        sendDeadline = performance.now() + source.config.budgets.queryTimeoutMs;
         timer = setTimeout(cancel, source.config.budgets.queryTimeoutMs);
         await this.journal.pending(operationId);
-        const outcome = await this.registry.globalLimiter.runCancellable(async () => {
-          // A different operation may degrade the journal while this durable pending waits.
-          if (this.refresh) await this.refresh();
-          checkWriteAdmission();
-          return writer.write(context.plan, context.fingerprint, controller.signal, { beforeSend: this.refresh, sent: () => {
-            // Driver setup/metadata checks can await after admission. Recheck synchronously
-            // at the first DML boundary; already sent writes remain in-flight, not retried.
+        const execute = async () => {
+          for (const [index, plan] of plans.entries()) {
+            if (this.refresh) await this.refresh();
             checkWriteAdmission();
-            sent = true;
-          } });
+            const { identity, fingerprint } = context.items[index];
+            identity?.check();
+            let item;
+            try {
+              item = await writer.write(plan, fingerprint, controller.signal, {
+                beforeSend: this.refresh, sent: () => {
+                  checkWriteAdmission();
+                  identity?.sent();
+                  sent = true;
+                },
+              });
+            } finally {
+              identity?.settle(item?.state === 'success');
+            }
+            if (!batch || item.state !== 'success') return item;
+            completed++;
+            directAffected += item.directAffected ?? 0;
+            sent = false;
+            if (completed < plans.length) {
+              checkWriteAdmission();
+              await this.journal.progress(operationId, completed, directAffected,
+                source.config.engine === 'sqlite' ? 'append' : 'snapshot');
+            }
+          }
+          return { state: 'success' as const };
+        };
+        const outcome = await this.registry.globalLimiter.runCancellable(async () => {
+          const close = batch && writer.beginBatch?.(controller.signal);
+          if (!close) return execute();
+          const result = await execute().catch(failure);
+          // Establish the source block or latch the known result before cleanup
+          // can race another send or the deadline. Keep capacity until child exit.
+          void finish(result);
+          await close();
+          return result;
         }, controller.signal, source.config.budgets.queueTimeoutMs, source.limiter);
         return await finish(outcome);
       } catch (error) {
-        return await finish({ state: sent ? 'unknown_outcome' : 'not_started', code: sent ? 'WRITE_OUTCOME_UNKNOWN' : controller.signal.aborted ? cancellationCode() : safeError(error).code });
+        return await finish(failure(error));
       } finally {
         this.forgetPreview(operationId); release?.(); clearTimeout(timer);
         interrupted.removeEventListener('abort', cancel); this.controllers.delete(controller);

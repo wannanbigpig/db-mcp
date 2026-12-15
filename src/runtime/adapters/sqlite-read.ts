@@ -88,7 +88,16 @@ function* query(db: SqliteDatabase, sql: string, params: unknown[]) {
   }
 }
 
-function* read(db: SqliteDatabase, source: Source, plan: ReadPlan) {
+function* read(db: SqliteDatabase, source: Source, plan: ReadPlan): Generator<Record<string, unknown>> {
+  if (plan.batch) {
+    // Share one worker and read transaction, retaining the single-table checks.
+    for (const { table, fields } of plan.batch) {
+      for (const row of read(db, source, { ...plan, target: table, fields, batch: undefined })) {
+        yield { ...row, table };
+      }
+    }
+    return;
+  }
   if (plan.mysqlSql) {
     yield* query(db, plan.mysqlSql.text, plan.mysqlSql.params);
     return;
@@ -148,11 +157,12 @@ export function sqliteRead(db: SqliteDatabase, source: Source, plan: ReadPlan) {
   for (const row of read(db, source, plan)) {
     if (skipped++ < offset) continue;
     const size = Buffer.byteLength(JSON.stringify(row));
-    if (size > source.budgets.maxItemBytes) return { rows, oversized: true };
+    if (size > source.budgets.maxItemBytes) return { rows, stopped: 'item_bytes' as const };
     rows.push(row);
     bytes += size;
     // Keep the first overflow row for the dispatcher's escaped-wire accounting.
-    if (rows.length >= limit || bytes > source.budgets.maxResponseBytes) break;
+    if (rows.length >= limit) break;
+    if (bytes > source.budgets.maxResponseBytes) return { rows, stopped: 'response_bytes' as const };
   }
   return { rows };
 }

@@ -4,8 +4,10 @@ import { readError, SafeError, type ErrorCode } from '../errors.js';
 import { ListProgress, ListRow } from '../pagination.js';
 import type { ReadPlan } from '../policy.js';
 import type { ReadAdapter } from '../sources.js';
-import { oracleCatalog, oracleForeignKeyColumns, oracleForeignKeyTableGrant, oracleForeignKeyTarget, oracleIdentifierKey } from './oracle-catalog.js';
-import { openOracle, oracleFilterValue, type OracleConnection, type OracleOptions } from './oracle-driver.js';
+import { oracleCatalog, oracleForeignKeyColumns, oracleForeignKeyTableGrant, oracleForeignKeyTarget, oracleIdentifierKey, oracleUserSchema } from './oracle-catalog.js';
+import { versionedWriter } from './versioned-sql-write.js';
+import type { WriteAdapter } from '../write-policy.js';
+import { openOracle, openOracleTransaction, oracleFilterValue, type OracleConnection, type OracleOptions } from './oracle-driver.js';
 import { readOracleNativeSql } from './oracle-native.js';
 
 type Source = Extract<SourceConfig, { engine: 'oracle' }>;
@@ -35,6 +37,11 @@ async function firstCatalogRow(connection: OracleConnection, sql: string, values
   for await (const row of connection.query(sql, values, signal)) return row;
 }
 
+async function userSchema(connection: OracleConnection, schema: string, signal: AbortSignal) {
+  return postgresIdentifierPattern.test(schema) &&
+    !!await firstCatalogRow(connection, 'SELECT 1 "allowed" FROM SYS.DUAL WHERE ' + oracleUserSchema(':1'), [schema], signal);
+}
+
 async function foreignKeyMembers(connection: OracleConnection, owner: string, constraint: string, table: string, signal: AbortSignal) {
   const names = [owner, constraint, table];
   const row = await firstCatalogRow(connection, oracleForeignKeyColumns, [...names, ...names], signal);
@@ -46,7 +53,20 @@ export class OracleReadAdapter implements ReadAdapter {
   private readonly lifetime = new AbortController();
   private readonly pending = new Set<Promise<void>>();
   private unavailable?: (code: ErrorCode) => void;
-  constructor(private readonly source: Source, private readonly options: OracleOptions) {}
+  readonly writer?: WriteAdapter;
+  constructor(private readonly source: Source, private readonly options: OracleOptions) {
+    if (source.writes) this.writer = versionedWriter('oracle', async (caller, writing) => {
+      const signal = AbortSignal.any([caller, this.lifetime.signal]);
+      let finish!: () => void;
+      const pending = new Promise<void>(resolve => { finish = resolve; });
+      this.pending.add(pending);
+      const done = () => { finish(); this.pending.delete(pending); };
+      try {
+        const session = await openOracleTransaction(source, options, signal, writing);
+        return { ...session, close: () => session.close().finally(done) };
+      } catch (error) { done(); throw error; }
+    });
+  }
   onUnavailable(callback: (code: ErrorCode) => void) { this.unavailable = callback; }
   async connect() {
     // Opening the driver authenticates the connection and selects the configured target.
@@ -98,6 +118,9 @@ export class OracleReadAdapter implements ReadAdapter {
     const oneOfNames = (field: string, items: readonly string[]) => items.length ?
       oracleIdentifierKey(field) + ' IN (' + items.map(item => oracleIdentifierKey(bind(item))).join(', ') + ')' : '1=0';
     const schema = plan.schema ?? source.access.schemas[0];
+    if (source.access.discoverSchemas && plan.tool !== 'list_schemas' && !await userSchema(connection, schema, signal)) {
+      throw new SafeError('SCOPE_DENIED');
+    }
     if (plan.tool === 'select_rows') {
       // Resolve a real table or view in this database before querying its name.
       // Oracle also supports synonyms, including remote targets.
@@ -161,32 +184,47 @@ export class OracleReadAdapter implements ReadAdapter {
     const configured = access.readScope === 'allowlist';
     const schemas = configured ? access.schemas.filter(s => access.tables.some(t => t.startsWith(s + '.'))) : access.schemas;
     const allowedTables = access.tables.filter(t => t.startsWith(schema + '.')).map(t => t.slice(schema.length + 1));
-    const filters = [key === 'list_schemas' ? oneOfNames('"schema"', schemas) : equalName('"owner"', schema)];
+    const filters = [key === 'list_schemas' ?
+      (access.discoverSchemas ? oracleUserSchema('meta."schema"') : oneOfNames('"schema"', schemas)) : equalName('"owner"', schema)];
     if (key === 'list_tables' && configured) filters.push(oneOfNames('"name"', allowedTables));
     const targetField = key === 'list_tables' ? 'name' : 'tableName';
-    if (plan.target) filters.push(equalName('"' + targetField + '"', plan.target));
-    if (key === 'describe_table' && plan.fields) filters.push(oneOfNames('"name"', plan.fields));
-    const sort = key === 'describe_table' ? '"position"' : oracleIdentifierKey(key === 'list_schemas' ? '"schema"' : '"name"');
+    const batch = key === 'describe_table' ? plan.batch : undefined;
+    if (batch) {
+      const targets = batch.map(({ table, fields }) => '(' + equalName('"tableName"', table) +
+        (fields ? ' AND ' + oneOfNames('"name"', fields) : '') + ')');
+      filters.push('(' + targets.join(' OR ') + ')');
+    } else {
+      if (plan.target) filters.push(equalName('"' + targetField + '"', plan.target));
+      if (key === 'describe_table' && plan.fields) filters.push(oneOfNames('"name"', plan.fields));
+    }
+    const sort = key === 'describe_table' ? (batch ? oracleIdentifierKey('"tableName"') + ', ' : '') + '"position"' :
+      oracleIdentifierKey(key === 'list_schemas' ? '"schema"' : '"name"');
     const sql = 'SELECT * FROM (' + oracleCatalog[key] + ') meta WHERE ' + filters.join(' AND ') + ' ORDER BY ' + sort + page;
     let index = offset;
     for await (const row of connection.query(sql, values, signal)) {
       if (index === offset + plan.limit) { yield new ListProgress(index, 'row_limit'); return; }
       index++;
       if (key === 'list_schemas') {
-        if (typeof row.schema !== 'string' || !schemas.includes(row.schema)) continue;
+        if (typeof row.schema !== 'string' || (access.discoverSchemas ? !postgresIdentifierPattern.test(row.schema) : !schemas.includes(row.schema))) continue;
       } else {
-        if (row.owner !== schema || typeof row.name !== 'string' || (plan.target && row[targetField] !== plan.target)) continue;
+        if (row.owner !== schema || typeof row.name !== 'string') continue;
+        const scope = batch?.find(item => item.table === row.tableName);
+        if (batch ? !scope : plan.target && row[targetField] !== plan.target) continue;
         if (key === 'list_tables' && (!postgresIdentifierPattern.test(row.name) || (configured && !allowedTables.includes(row.name)))) continue;
-        if (key === 'describe_table' && plan.fields && !plan.fields.includes(row.name)) continue;
+        const fields = batch ? scope?.fields : plan.fields;
+        if (key === 'describe_table' && fields && !fields.includes(row.name)) continue;
       }
       const result = this.metadata(key, row, plan.fields);
-      if (result) yield new ListRow(result, index);
+      if (result) yield new ListRow(batch ? { table: row.tableName, ...result } : result, index);
     }
   }
   private async foreignKey(connection: OracleConnection, schema: string, table: string, row: Row, fields: string[] | undefined, signal: AbortSignal) {
     const { name, refSchema, refConstraint } = row;
-    if (typeof name !== 'string' || typeof refSchema !== 'string' || typeof refConstraint !== 'string' ||
-        !this.source.access.schemas.includes(refSchema)) return;
+    if (typeof name !== 'string' || typeof refSchema !== 'string' || typeof refConstraint !== 'string') return;
+    const { access } = this.source;
+    if (access.discoverSchemas) {
+      if (refSchema !== schema && !await userSchema(connection, refSchema, signal)) return;
+    } else if (!access.schemas.includes(refSchema)) return;
 
     const members = await foreignKeyMembers(connection, schema, name, table, signal);
     const columns = unpackNames(members);
@@ -211,7 +249,7 @@ export class OracleReadAdapter implements ReadAdapter {
     const refSchema = String(row.refSchema), refTable = String(row.refTable);
     const refColumns = unpackNames(row.refMembers);
     const { access } = this.source;
-    if (!refColumns || refColumns.length !== columns.length || !access.schemas.includes(refSchema)) return;
+    if (!refColumns || refColumns.length !== columns.length) return;
     if (access.readScope === 'allowlist') {
       const key = refSchema + '.' + refTable;
       if (!access.tables.includes(key)) return;

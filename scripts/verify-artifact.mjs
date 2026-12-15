@@ -1,5 +1,5 @@
 import { execFileSync } from 'node:child_process';
-import { mkdtemp, readFile, writeFile, rm } from 'node:fs/promises';
+import { access, constants, mkdtemp, readFile, writeFile, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
@@ -57,6 +57,11 @@ try {
   });
   assert.ok(paths.has('dist/runtime/ssh-tunnel.js'));
   assert.ok(paths.has('dist/runtime/local-ssh-tunnel.js'));
+  const helper = 'dist/runtime/ssh-askpass.sh';
+  assert.ok(paths.has(helper));
+  const { askpassProgram } = await import('../dist/runtime/ssh-askpass.js');
+  assert.equal(await readFile(path.join(installedRoot, helper), 'utf8'), askpassProgram);
+  if (process.platform !== 'win32') await access(path.join(installedRoot, helper), constants.X_OK);
   const { utils } = createRequire(installedEntry)('ssh2');
   const identity = utils.generateKeyPairSync('ed25519');
   const sshExample = await readExample('examples/config.ssh.example.json');

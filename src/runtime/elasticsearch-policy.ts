@@ -3,6 +3,7 @@ import type { SourceConfig } from '../config/v2.js';
 import { SafeError } from './errors.js';
 import type { ReadPlan } from './policy.js';
 import type { ToolDefinition } from './tool-catalog.js';
+import { writeInput } from './write-input.js';
 
 type ElasticSource = Extract<SourceConfig, { engine: 'elasticsearch' }>;
 
@@ -27,12 +28,28 @@ const query = {
   match: z.object({ field, text: z.string().min(1).max(4096) }).strict().optional().describe('单字段全文匹配。'),
   range: range.optional().describe('数值或时间范围，至少提供一个边界。上、下界分别选用严格或包含式比较。'),
 };
+const singleField = <T extends z.ZodType>(schema: T) =>
+  z.record(field, schema).refine(value => Object.keys(value).length === 1);
+const leaf = z.union([
+  z.object({ match_all: z.object({}).strict() }).strict(),
+  z.object({ term: singleField(scalar) }).strict(),
+  z.object({ match: singleField(z.string().max(4096)) }).strict(),
+  z.object({ exists: z.object({ field }).strict() }).strict(),
+  z.object({ range: singleField(z.object({ gt: boundary, gte: boundary, lt: boundary, lte: boundary }).strict()) }).strict(),
+]);
+const clauses = z.union([leaf, z.array(leaf).min(1).max(32)]).optional();
+const dsl = z.union([leaf, z.object({ bool: z.object({ must: clauses, filter: clauses, must_not: clauses, should: clauses,
+  minimum_should_match: z.number().int().min(0).max(32).optional() }).strict() }).strict()]);
 const elasticTool = (name: string, description: string, schema: z.ZodObject): ToolDefinition =>
   ({ name, description, engine: ['elasticsearch'], schema });
 
 export const elasticDefinitions: ToolDefinition[] = [
+  elasticTool('es_query_dsl', '逐次确认受限 Query DSL。仅允许具体索引和单层 bool、match_all、term、match、exists、range。',
+    z.object({ sourceId, index, query: dsl, fields, limit }).strict()),
+  elasticTool('es_select_raw_sql', '逐次确认单索引 Elasticsearch SQL SELECT。index 必须与 FROM 一致，使用 ? 占位符。',
+    z.object({ sourceId, index, sql: z.string().min(1).max(8192), params: z.array(scalar).max(128).optional(), limit }).strict()),
   elasticTool('es_describe_index', '分页列出 Elasticsearch 索引中获授权的映射字段、类型和多字段。',
-    z.object({ sourceId, index, limit, cursor: z.string().min(1).max(128).optional() }).strict()),
+    z.object({ sourceId, index, limit, refresh: z.boolean().optional(), cursor: z.string().min(1).max(128).optional() }).strict()),
   elasticTool('es_search', '查询具体索引，返回文档 ID、_seq_no、_primary_term 和授权的 _source。支持排序与全文匹配。',
     z.object({ ...query, fields, limit, orderBy: z.array(z.object({ field, direction: z.enum(['asc', 'desc']) }).strict()).max(8).optional() }).strict()),
   elasticTool('es_get_document', '按精确文档 ID 读取当前文档和并发控制值。文档不存在时返回空行。',
@@ -43,10 +60,10 @@ export const elasticDefinitions: ToolDefinition[] = [
   elasticTool('es_cluster_health', '查看集群健康摘要。仅 database 范围且账号具备集群监控权限时可用。',
     z.object({ sourceId }).strict()),
   { name: 'es_prepare_write', engine: 'elasticsearch', requiresWrite: true, mutation: 'journal',
-    description: '开发/测试：预览单文档写入。insert 和 update 传已映射的顶层标量字段 values。update 和 delete 必须按当前 _seq_no、_primary_term 提供并发条件。',
-    schema: z.object({ sourceId, index, id, action: z.enum(['insert', 'update', 'delete']),
+    description: '预览单文档或同索引批量写入（items）。每项须有 id，新增或更新传已映射的顶层字段 values，更新和删除须传 ifSeqNo 和 ifPrimaryTerm。',
+    schema: writeInput({ sourceId, index }, { id, action: z.enum(['insert', 'update', 'delete']),
       values: z.record(field, scalar).optional(), ifSeqNo: z.number().int().min(0).optional(),
-      ifPrimaryTerm: z.number().int().min(1).optional() }).strict() },
+      ifPrimaryTerm: z.number().int().min(1).optional() }) },
 ];
 
 export type ElasticReadParams = { id?: string; field?: string; match?: { field: string; text: string }; range?: z.infer<typeof range> };

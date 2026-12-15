@@ -1,18 +1,25 @@
+import { isDeepStrictEqual } from 'node:util';
 import { sourceConnectionLimit, type SourceConfig, type UnsupportedSource, type V2Config } from '../config/v2.js';
 import type { ReadPlan } from './policy.js';
 import { SafeError, connectionError, type ErrorCode } from './errors.js';
 import { ConcurrencyLimiter } from '../utils/concurrency.js';
 import { raceWithAbort } from '../utils/async.js';
+import { sourceAllows } from './tool-catalog.js';
+import { pendingLocalAskpass } from './local-ssh-tunnel.js';
 import type { WriteAdapter } from './write-policy.js';
 
 export interface ReadAdapter {
+  validateCachedRead?(): Promise<void>;
+  beginBatch?(signal: AbortSignal): () => Promise<void>;
   connect(): Promise<void>;
   close(): Promise<void>;
   read(plan: ReadPlan, signal: AbortSignal): AsyncIterable<unknown>;
   writer?: WriteAdapter;
   onUnavailable?(callback: (code: ErrorCode) => void): void;
 }
-export type AdapterFactory = (source: SourceConfig, config: V2Config, tlsSecretEnv?: ReadonlySet<string>) => Promise<ReadAdapter>;
+export type SqliteFile = { identity?: string };
+export type AdapterFactory = (source: SourceConfig, config: V2Config, tlsSecretEnv?: ReadonlySet<string>,
+  sqliteFile?: SqliteFile) => Promise<ReadAdapter>;
 
 // Register names only, including for sources that have never been opened.
 export function collectTlsSecretEnv(sources: readonly SourceConfig[], names = new Set<string>()): Set<string> {
@@ -42,7 +49,12 @@ type ManagedConnection = SourceConnection & {
   previews: Set<NodeJS.Timeout>;
   idleSince?: number;
   idleTimer?: NodeJS.Timeout;
+  healthTimer?: NodeJS.Timeout;
+  health?: { controller: AbortController; plan: ProbePlan; done: Promise<void> };
 };
+// Redis shares a single socket. Only the adapter knows when PING is actually
+// outstanding (as opposed to checking permissions or unwinding the iterator).
+export type ProbePlan = ReadPlan & { pendingRedisPing?: boolean };
 type SourceLease = {
   connection: SourceConnection;
   freshlyConnected: boolean;
@@ -61,6 +73,7 @@ type SourceEntry = {
   config: SourceConfig;
   // Stable key for credential tracking and the adapter factory across timer-only reloads.
   adapterConfig: SourceConfig;
+  sqliteFile?: SqliteFile;
   revoked: AbortSignal;
   revocation: AbortController;
   connection?: ManagedConnection;
@@ -86,15 +99,31 @@ type CapacityWaiter = {
 const transient = new Set<ErrorCode>(['SSH_UNAVAILABLE', 'SOURCE_UNAVAILABLE', 'REQUEST_CANCELLED']);
 const capacityError = () => new SafeError('BUDGET_EXCEEDED', { reason: 'connection_capacity' });
 
-function newEntry(config: SourceConfig): SourceEntry {
+// Changing result handling must revoke the old entry without trusting a
+// different inode. Keep the previous rebind behavior for other source edits.
+function sqliteBinding(config: SourceConfig) {
+  const { masking, schemaCache, healthCheckIntervalMs, budgets: { idleTimeoutMs, ...budgets }, ...binding } = config;
+  return { ...binding, budgets };
+}
+
+function newEntry(config: SourceConfig, previous?: SourceEntry): SourceEntry {
   const revocation = new AbortController();
-  return { config, adapterConfig: config, revocation, revoked: revocation.signal, status: 'disconnected', retryCount: 0, retryAt: 0,
+  const sqliteFile = config.engine === 'sqlite' && previous?.sqliteFile &&
+    isDeepStrictEqual(sqliteBinding(config), sqliteBinding(previous.config)) ? previous.sqliteFile : undefined;
+  return { config, adapterConfig: config, sqliteFile: config.engine === 'sqlite' ? sqliteFile ?? {} : undefined,
+    revocation, revoked: revocation.signal, status: 'disconnected', retryCount: 0, retryAt: 0,
     weight: sourceConnectionLimit(config), leases: 0, coldRequests: 0, lastUsed: 0,
     limiter: new ConcurrencyLimiter(Math.min(config.budgets.maxConcurrent, config.budgets.maxConnections), config.budgets.maxQueued) };
 }
 
 function idleTimeout(source: SourceConfig, config: V2Config): number {
   return source.budgets.idleTimeoutMs ?? config.instance.budgets.idleTimeoutMs;
+}
+
+function remainingIdleMs(source: SourceEntry, connection: ManagedConnection, config: V2Config): number {
+  const timeout = idleTimeout(source.config, config);
+  if (!timeout) return Infinity;
+  return connection.idleSince === undefined ? timeout : timeout - (performance.now() - connection.idleSince);
 }
 
 function isIdle(source: SourceEntry): boolean {
@@ -112,6 +141,12 @@ export class SourceRegistry {
   private readonly tlsSecretEnv = new Set<string>();
   private unsupportedSources: ReadonlyMap<string, UnsupportedSource>;
   private readonly waiting = new Set<CapacityWaiter>();
+  private readonly helperWaits = new Set<() => void>();
+  private readonly probes = new Set<SourceEntry>();
+  // Oracle's initial handshake cannot be interrupted. Count it through cleanup,
+  // even if a new lease, retirement or timer reload has requested cancellation.
+  private readonly oracleProbes = new Set<SourceEntry>();
+  private foreground = 0;
   private reserved = 0;
   private retiringWeight = 0;
   private replacing = false;
@@ -120,7 +155,7 @@ export class SourceRegistry {
   private closing?: Promise<void>;
   private closed = false;
   readonly globalLimiter: ConcurrencyLimiter;
-  beforeProbe?: () => Promise<void>;
+  beforeProbe?: (background?: boolean) => Promise<void>;
   beforePrepare?: (source: SourceConfig) => Promise<void>;
 
   constructor(private snapshot: V2Config, private readonly factory: AdapterFactory) {
@@ -141,12 +176,18 @@ export class SourceRegistry {
     const sources = config.sources.map(source => {
       const kept = changed.has(source.id) ? undefined : previous.get(source.id);
       if (kept) {
-        if (idleTimeout(kept.config, this.config) !== idleTimeout(source, config)) reschedule.push(kept);
-        if (kept.config.budgets.idleTimeoutMs !== source.budgets.idleTimeoutMs) kept.config = source;
+        const healthChanged = kept.config.healthCheckIntervalMs !== source.healthCheckIntervalMs;
+        if (healthChanged || idleTimeout(kept.config, this.config) !== idleTimeout(source, config)) {
+          // Recompute pending timers from the new idle budget without aborting
+          // a probe already on the wire just because its idle deadline moved.
+          if (kept.connection && (healthChanged || kept.connection.healthTimer)) this.stopHealth(kept.connection);
+          reschedule.push(kept);
+        }
+        if (healthChanged || kept.config.budgets.idleTimeoutMs !== source.budgets.idleTimeoutMs) kept.config = source;
       }
       // A credential can rotate without any JSON change. Each replacement needs
       // a fresh identity for the adapter factory's cached first-use material.
-      const entry = kept ?? newEntry(Object.freeze({ ...source }));
+      const entry = kept ?? newEntry(Object.freeze({ ...source }), previous.get(source.id));
       next.set(source.id, entry);
       return entry.config;
     });
@@ -215,17 +256,26 @@ export class SourceRegistry {
 
   pin(id: string): () => void {
     const source = this.entry(id);
+    this.preemptProbe(source);
+    // Reserve foreground demand through queueing, approval and commit. Do
+    // not allow another source's probes to take the last slot in between.
+    this.foreground++;
+    if (this.foreground + this.probes.size + this.oracleProbes.size > this.config.instance.budgets.maxConcurrent) {
+      const other = this.probes.values().next().value;
+      if (other) this.preemptProbe(other);
+    }
     source.leases++;
     this.updateIdle(source);
     return () => {
       source.lastUsed = ++this.lastUsed;
       source.leases--;
+      this.foreground--;
       this.updateIdle(source);
       this.drain();
     };
   }
 
-  keepPreview(id: string, connection: SourceConnection, expiresAt: number): () => void {
+  keepPreview(id: string, connection: SourceConnection, expiresAt: number, onExpiry?: () => void): () => void {
     const source = this.entry(id);
     const current = source.connection;
     if (!current || current !== connection) throw new SafeError('SOURCE_UNAVAILABLE');
@@ -236,7 +286,10 @@ export class SourceRegistry {
         this.drain();
       }
     };
-    const timer = setTimeout(release, Math.max(0, expiresAt - Date.now()));
+    const timer = setTimeout(() => {
+      release();
+      onExpiry?.();
+    }, Math.max(0, expiresAt - Date.now()));
     timer.unref();
     current.previews.add(timer);
     this.updateIdle(source);
@@ -249,21 +302,121 @@ export class SourceRegistry {
     clearTimeout(connection.idleTimer);
     connection.idleTimer = undefined;
     if (!isIdle(source)) {
+      this.stopHealth(connection);
       connection.idleSince = undefined;
       return;
     }
     // Reloading a timeout changes the deadline, not when the connection became idle.
-    const now = performance.now();
-    connection.idleSince ??= now;
-    const timeout = idleTimeout(source.config, this.config);
-    if (!timeout) return;
-    const remaining = timeout - (now - connection.idleSince);
+    connection.idleSince ??= performance.now();
+    const remaining = remainingIdleMs(source, connection, this.config);
     if (remaining <= 0) return this.evict(source);
+    this.scheduleHealth(source, connection);
+    if (remaining === Infinity) return;
     const timer = setTimeout(() => {
       if (source.connection === connection && connection.idleTimer === timer) this.updateIdle(source);
     }, Math.ceil(remaining));
     timer.unref();
     connection.idleTimer = timer;
+  }
+
+  private stopHealth(connection: ManagedConnection): void {
+    clearTimeout(connection.healthTimer);
+    connection.healthTimer = undefined;
+    connection.health?.controller.abort(new SafeError('REQUEST_CANCELLED'));
+  }
+
+  private preemptProbe(source: SourceEntry): void {
+    const connection = source.connection;
+    if (!connection?.health || !isIdle(source)) return;
+    this.probes.delete(source);
+    // node-redis cannot retract a sent PING. Retire its still-idle socket
+    // before sharing it with a foreground lease, keeping permits until close.
+    if (connection.health.plan.pendingRedisPing) this.evict(source);
+    else this.stopHealth(connection);
+  }
+
+  // Health work never pins a connection, changes its LRU position, or extends
+  // the idle deadline. A new lease, preview or eviction can preempt it.
+  private scheduleHealth(source: SourceEntry, connection: ManagedConnection): void {
+    const interval = source.config.healthCheckIntervalMs;
+    if (!interval || connection.healthTimer || connection.health || !sourceAllows(source.config, 'ping')) return;
+    if (source.config.engine === 'oracle' && source.limiter.snapshot().maxConcurrent < 2) return;
+    if (remainingIdleMs(source, connection, this.config) <= interval) return;
+    const timer = setTimeout(() => {
+      if (source.connection !== connection || connection.healthTimer !== timer) return;
+      connection.healthTimer = undefined;
+      if (!isIdle(source) || remainingIdleMs(source, connection, this.config) <= 0) return;
+      const controller = new AbortController();
+      const plan: ProbePlan = { tool: 'ping', limit: 1 };
+      if (source.config.engine === 'redis') plan.pendingRedisPing = false;
+      const done = this.probeIdle(source, connection, controller, plan).finally(() => {
+        connection.health = undefined;
+        if (source.connection === connection && isIdle(source)) this.scheduleHealth(source, connection);
+      });
+      connection.health = { controller, plan, done };
+    }, interval);
+    timer.unref();
+    connection.healthTimer = timer;
+  }
+
+  private canProbeOracle(source: SourceEntry): boolean {
+    // Count only free capacity and idle reservations that drain() could evict.
+    // A preview, lease, closing adapter or slow Oracle handshake still owns its
+    // reservation. Leave room for any one other source to start.
+    let available = this.config.instance.budgets.maxConnections - this.reserved;
+    let needed = 0;
+    for (const other of this.sources.values()) {
+      if (other === source || this.oracleProbes.has(other)) continue;
+      if (isIdle(other)) available += other.weight;
+      else if (other.connection) continue;
+      needed = Math.max(needed, other.weight);
+    }
+    return available >= needed;
+  }
+
+  private async probeIdle(source: SourceEntry, connection: ManagedConnection, controller: AbortController, plan: ProbePlan): Promise<void> {
+    const signal = AbortSignal.any([controller.signal, connection.signal, source.revoked]);
+    const { queryTimeoutMs } = source.config.budgets;
+    let started = false;
+    const fail = (error: unknown) => {
+      if (!started || signal.aborted || source.connection !== connection || !isIdle(source)) return;
+      const failure = connectionError(error, source.config.engine);
+      // SQLite verifies its pinned file identity on the next foreground open.
+      if (source.config.engine === 'sqlite' && failure.code === 'SCHEMA_CHANGED') return this.evict(source);
+      this.markUnavailable(source, failure.code);
+      void this.retire(source, failure);
+    };
+    const timeout = setTimeout(() => {
+      fail(new SafeError('SOURCE_UNAVAILABLE'));
+      controller.abort(new SafeError('REQUEST_CANCELLED'));
+    }, queryTimeoutMs);
+    timeout.unref();
+    try {
+      const previousIdle = idleTimeout(source.config, this.config);
+      if (this.beforeProbe) await raceWithAbort(this.beforeProbe(true), signal);
+      if (signal.aborted || !isIdle(source) || previousIdle !== idleTimeout(source.config, this.config) ||
+          remainingIdleMs(source, connection, this.config) <= 0) return;
+      // Admit immediately or skip this interval. Never put a background job in
+      // the foreground queue. While Oracle is in flight, even another engine's
+      // probe must leave a global slot available to a foreground request.
+      const oracle = source.config.engine === 'oracle';
+      const local = source.limiter.snapshot();
+      const global = this.globalLimiter.snapshot();
+      const limit = global.maxConcurrent - (oracle || this.oracleProbes.size ? 1 : 0);
+      if (local.queued || local.active >= local.maxConcurrent - (oracle ? 1 : 0)) return;
+      if (global.queued || global.active >= limit || this.foreground + this.probes.size + this.oracleProbes.size >= limit) return;
+      if (oracle && !this.canProbeOracle(source)) return;
+      (oracle ? this.oracleProbes : this.probes).add(source);
+      await this.globalLimiter.runProbe(async () => {
+        started = true;
+        for await (const row of connection.adapter.read(plan, signal)) {
+          if (row && typeof row === 'object' && 'ok' in row && row.ok === true) return;
+          break;
+        }
+        throw new SafeError('SOURCE_UNAVAILABLE');
+      }, signal, source.limiter, !oracle);
+    } catch (error) { fail(error); }
+    finally { this.probes.delete(source); this.oracleProbes.delete(source); clearTimeout(timeout); }
   }
 
   async acquire(id: string, signal: AbortSignal, expected?: RegisteredSource, probe = false): Promise<SourceLease> {
@@ -272,7 +425,8 @@ export class SourceRegistry {
     const source = this.entry(id);
     if (expected && expected !== source) throw new SafeError('SCOPE_DENIED');
     signal = AbortSignal.any([signal, source.revoked]);
-    const cold = source.status !== 'ready';
+    // pin() retires an outstanding idle Redis PING synchronously.
+    const cold = source.status !== 'ready' || (isIdle(source) && source.connection?.health?.plan.pendingRedisPing === true);
     const budgets = this.config.instance.budgets;
     if (cold && (this.coldRequests >= budgets.maxConnections + budgets.maxQueued ||
         source.coldRequests >= source.config.budgets.maxConcurrent + source.config.budgets.maxQueued)) {
@@ -440,6 +594,27 @@ export class SourceRegistry {
     const timeout = setTimeout(() => deadline.abort(capacityError()), source.config.budgets.queueTimeoutMs);
     try {
       if (retiring) await raceWithAbort(retiring, waiting);
+      // An immediate macOS password login can race the first execution of
+      // its helper. Share the offline check before taking either permit,
+      // but start normal queuing / idle eviction right away under pressure.
+      const helper = pendingLocalAskpass(source.config);
+      const available = () => !this.waiting.size &&
+        this.reserved + source.weight <= this.config.instance.budgets.maxConnections;
+      if (helper && available()) {
+        let onPressure!: () => void;
+        const pressure = new Promise<void>(resolve => {
+          onPressure = () => { if (!available()) resolve(); };
+        });
+        this.helperWaits.add(onPressure);
+        try { await raceWithAbort(Promise.race([helper, pressure]), waiting); }
+        catch (error) {
+          signal.throwIfAborted();
+          // The optional check cannot extend the queue deadline. If capacity
+          // is immediately available, fall back to a normal dial without queuing.
+          if (!deadline.signal.aborted || !available()) throw error;
+          return this.reserve(source, signal);
+        } finally { this.helperWaits.delete(onPressure); }
+      }
       return await this.reserve(source, waiting);
     } finally { clearTimeout(timeout); }
   }
@@ -456,7 +631,7 @@ export class SourceRegistry {
         await raceWithAbort(this.beforePrepare(source.adapterConfig), opening);
         opening.throwIfAborted();
       }
-      preparing = this.factory(source.adapterConfig, this.config, this.tlsSecretEnv);
+      preparing = this.factory(source.adapterConfig, this.config, this.tlsSecretEnv, source.sqliteFile);
       const adapter = await raceWithAbort(preparing, opening);
       const current = { adapter, signal: lifetime.signal, abort: (reason: SafeError) => lifetime.abort(reason),
         releaseCapacity, previews: new Set<NodeJS.Timeout>(), connecting: undefined as Promise<void> | undefined };
@@ -550,8 +725,12 @@ export class SourceRegistry {
       if (oldestBlocked) continue;
       oldestBlocked = waiter;
       let needed = this.reserved + waiter.weight - limit - this.retiringWeight;
+      // Prefer an immediately releasable idle connection to waiting on an
+      // Oracle probe, even when its idle timer has already begun retirement.
+      for (const active of this.oracleProbes) if (active.retiring) needed += active.weight;
       if (needed > 0) {
-        const idle = [...this.sources.values()].filter(isIdle).sort((a, b) => a.lastUsed - b.lastUsed);
+        const idle = [...this.sources.values()].filter(isIdle).sort((a, b) =>
+          Number(this.oracleProbes.has(a)) - Number(this.oracleProbes.has(b)) || a.lastUsed - b.lastUsed);
         for (const source of idle) {
           this.evict(source);
           needed -= source.weight;
@@ -560,6 +739,9 @@ export class SourceRegistry {
       }
       if (!waiter.bypassBudget) break;
     }
+    // Another source may have taken the last slot during the offline check.
+    // Resume normal capacity arbitration while idle eviction is still possible.
+    for (const notify of this.helperWaits) notify();
   }
 
   private evict(source: SourceEntry): void {
@@ -571,12 +753,15 @@ export class SourceRegistry {
     const connection = source.connection;
     if (!connection) return source.retiring;
     source.connection = undefined;
+    this.probes.delete(source);
     clearTimeout(connection.idleTimer);
+    this.stopHealth(connection);
     connection.abort(reason);
-    for (const timer of connection.previews) clearTimeout(timer);
+    // Unref'ed expiry callbacks also clear the operation's sensitive plan.
+    // A dropped connection no longer needs the idle reservation.
     connection.previews.clear();
     const closing = Promise.resolve().then(() => connection.adapter.close());
-    return this.trackRetirement(source, closing, connection.releaseCapacity, connection.connecting);
+    return this.trackRetirement(source, closing, connection.releaseCapacity, connection.connecting ?? connection.health?.done);
   }
 
   private trackRetirement(source: SourceEntry, closing: Promise<void>, releaseCapacity: () => void, connecting?: Promise<void>): Promise<void> {

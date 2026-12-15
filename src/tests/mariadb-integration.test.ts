@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { verifyVersionedBatch } from './helpers/schema-writes.js';
 import { execFile } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { chmod, mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
@@ -94,6 +95,7 @@ test('isolated MariaDB: shared tools, TLS/SSH, native grants and versioned write
       await writeFile(filename, JSON.stringify({ version: 4,
         instance: { name: 'mariadb', environment: 'test', journal: { directory: journalDir } }, sources: [
           { ...source, id: 'scoped', access, excludeDatabases: ['archive'] },
+          { ...source, id: 'masked', access, masking: { fields: ['label'] }, schemaCache: {}, healthCheckIntervalMs: 2000 },
           { ...source, id: 'via_ssh', ssh: ssh.config, access: { rawSql: true } },
           { ...source, id: 'partial', username: 'partial', access: { rawSql: true } },
           { ...source, id: 'unsafe_raw', username: 'writer', access: { rawSql: true } },
@@ -133,6 +135,16 @@ test('isolated MariaDB: shared tools, TLS/SSH, native grants and versioned write
         assert.equal((await call('server_runtime_status')).connections.reserved, 0);
         assert.equal(ssh!.authAttempts(), 0);
         const target = { sourceId: 'scoped', table: 'items' };
+        const batch = { sourceId: 'masked', tables: ['items', 'parents'] };
+        const multi = await call('describe_table', batch);
+        assert.deepEqual(multi.rows.map((row: Row) => row.table + '.' + row.name),
+          [...access.columns.items.map(name => 'items.' + name), 'parents.region', 'parents.id']);
+        assert.deepEqual(await call('describe_table', batch), multi);
+        const graph = await call('describe_table', { ...batch, include: ['foreign_keys', 'inferred_relationships'] });
+        assert.ok(graph.rows.some((row: Row) => row.kind === 'foreign_key'));
+        assert.ok(!graph.rows.some((row: Row) => row.kind === 'inferred_relationship'));
+        assert.deepEqual((await call('select_rows', { sourceId: 'masked', table: 'items', columns: ['label'] })).rows,
+          [{ label: '[REDACTED]' }]);
         const first = await call('list_tables', { sourceId: 'scoped', limit: 1 });
         assert.deepEqual(first.rows, [{ name: 'items', type: 'BASE TABLE', comment: '条目' }]);
         assert.ok(first.nextCursor);
@@ -180,6 +192,10 @@ test('isolated MariaDB: shared tools, TLS/SSH, native grants and versioned write
         await call('mysql_select_raw_sql', { ...partial, sql: 'DELETE FROM items' }, 'INVALID_ARGUMENT');
       });
 
+      await t.test('MariaDB conditional batch writes through stdio', async () => {
+        await verifyVersionedBatch(call, 'mysql_prepare_write', { sourceId: 'writer', table: 'items' }, [{ id: 20 }, { id: 21 }], 'label');
+        assert.deepEqual((await db.query('SELECT id FROM items WHERE id IN (20,21)'))[0], []);
+      });
       await t.test('single-target writes, exact approval, stale versions, schema changes and no replay', async () => {
         const target = { sourceId: 'writer', table: 'items', key: { id: 2 } };
         const insert = { action: 'insert', values: { label: 'added' } };

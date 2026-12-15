@@ -1,5 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { verifyVersionedBatch } from './helpers/schema-writes.js';
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
 import { mkdtemp, mkdir, writeFile, readFile, rm } from 'node:fs/promises';
@@ -232,6 +233,32 @@ test('isolated controlled writes: native scopes, CAS/TTL, schema drift, transact
           values: { name: 'native-denied' } }, dispatcher);
         assert.equal((await commit('mysql', deniedInsert, dispatcher)).code, 'WRITE_REJECTED');
       });
+      await t.test('MySQL, MongoDB and Redis batches retain row, document and key conditions', async () => {
+        await verifyVersionedBatch(call, 'mysql_prepare_write', { sourceId: 'mysql', table: 'items' },
+          [20, 21].map(id => ({ tenant: 1, id })), 'name');
+        await verifyVersionedBatch(call, 'mongodb_prepare_write', { sourceId: 'mongo', collection: 'items' },
+          [{ _id: 'batch-a' }, { _id: 'batch-b' }], 'name');
+        const keys = ['tenant:batch-a', 'tenant:batch-b'];
+        for (const action of ['create', 'replace', 'delete']) {
+          const items = keys.map(key => ({ action, key,
+            ...(action === 'create' ? {} : { expectedValue: action === 'replace' ? 'create' : 'replace', expectedTtl: { mode: 'persistent' } }),
+            ...(action === 'delete' ? {} : { value: action, ttl: { mode: 'clear' } }),
+          }));
+          const op = await prepare('redis', { items });
+          const result = await commit('redis', op);
+          assert.equal(result.directAffected, 2, JSON.stringify(result));
+          assert.deepEqual(await commit('redis', op), result);
+          assert.deepEqual(await redis!.mGet(keys), keys.map(() => action === 'delete' ? null : action));
+          if (action === 'create') {
+            const remove = { action: 'delete', key: keys[1], expectedValue: 'create', expectedTtl: { mode: 'persistent' } };
+            const stale = await prepare('redis', { items: [remove] });
+            assert.equal((await commit('redis', await prepare('redis', remove))).effect, 'deleted');
+            assert.equal((await commit('redis', await prepare('redis', items[1]))).effect, 'inserted');
+            assert.equal((await commit('redis', stale)).code, 'VERSION_CONFLICT');
+            assert.equal(await redis!.get(keys[1]), 'create');
+          }
+        }
+      });
       await t.test('MySQL complete primary key, version conflict, no-change, insert/delete and native scope', async () => {
         const input = { table: 'items', action: 'update', key: { tenant: 1, id: 1 }, expectedVersion: 0, values: { name: 'next' } };
         const id = await prepare('mysql', input);
@@ -361,6 +388,42 @@ test('isolated controlled writes: native scopes, CAS/TTL, schema drift, transact
         const timestampResult = await update(15, { moment: timestamp }); assert.equal(timestampResult.effect, 'updated'); assert.equal(timestampResult.version, 1);
         assert.equal((await read(15)).moment, timestamp);
         assert.equal((await update(15, { moment: timestamp }, 1)).effect, 'no_change'); assert.equal((await read(15)).version, 1);
+      });
+      await t.test('Redis single and batch deletes cannot overtake an in-flight replacement of the same key', async t => {
+        for (const batch of [false, true]) {
+          const key = 'tenant:inflight-' + Number(batch);
+          await redis!.set(key, 'old');
+          const remove = { action: 'delete', key, expectedValue: 'old', expectedTtl: { mode: 'persistent' } };
+          const replace = { ...remove, action: 'replace', value: 'next', ttl: { mode: 'keep' } };
+          const first = await prepare('redis', batch ? { items: [replace] } : replace);
+          const second = await prepare('redis', batch ? remove : { items: [remove] });
+          const other = await prepare('redis', { action: 'create', key: key + '-other', value: 'ok', ttl: { mode: 'clear' } });
+          const adapter = f.registry.get('redis').connection!.adapter as unknown as { dedicatedClient(): ReturnType<typeof createClient> };
+          const connect = adapter.dedicatedClient.bind(adapter);
+          let sent!: () => void, resume!: () => void;
+          const sending = new Promise<void>(resolve => { sent = resolve; });
+          const gate = new Promise<void>(resolve => { resume = resolve; });
+          // Delay the first dedicated socket only, after the real admission check.
+          const mock = t.mock.method(adapter, 'dedicatedClient', () => {
+            const client = connect();
+            const send = client.sendCommand.bind(client);
+            t.mock.method(client, 'sendCommand', async (args: string[]) => {
+              if (args[0] === 'EVAL') { sent(); await gate; }
+              return send(args);
+            });
+            return client;
+          }, { times: 1 });
+          const pending = commit('redis', first);
+          try {
+            await Promise.race([sending, pending.then(() => assert.fail('replacement did not wait for its socket'))]);
+            assert.equal((await commit('redis', second)).code, 'VERSION_CONFLICT');
+            assert.equal((await commit('redis', other)).state, 'success');
+            assert.equal(await redis!.get(key), 'old');
+          } finally { resume(); mock.mock.restore(); await pending; }
+          assert.equal((await pending).state, 'success');
+          assert.equal(await redis!.get(key), 'next');
+          assert.equal((await commit('redis', await prepare('redis', { ...remove, expectedValue: 'next' }))).state, 'success');
+        }
       });
       await t.test('Redis CAS is atomic, keep TTL is explicit, conflicts and key ACL are enforced', async () => {
         const id = await prepare('redis', { key: 'tenant:one', action: 'create', value: 'old', ttl: { mode: 'expire', seconds: 60 } }); assert.equal((await commit('redis', id)).state, 'success');

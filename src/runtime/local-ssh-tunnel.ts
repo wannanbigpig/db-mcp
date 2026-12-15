@@ -1,24 +1,62 @@
 import { execFile, spawn, type ChildProcess } from 'node:child_process';
-import { lstat, mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { rmSync } from 'node:fs';
+import { access, constants, lstat, mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { createConnection, createServer, isIP, type Server, type Socket } from 'node:net';
 import path from 'node:path';
 import { setTimeout as wait } from 'node:timers/promises';
+import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
+import type { SourceConfig } from '../config/v2.js';
 import { SafeError, type ErrorCode } from './errors.js';
+import { askpassProgram } from './ssh-askpass.js';
 import type { Tunnel, TunnelEndpoint, TunnelTarget } from './ssh-tunnel.js';
 
 const run = promisify(execFile);
 const ssh = process.platform === 'darwin' ? '/usr/bin/ssh' : 'ssh';
-const askpass = [
-  '#!/bin/sh',
-  "exec \"$DB_MCP_ASKPASS_NODE\" -e '",
-  'const socket = require("node:net").createConnection(process.env.DB_MCP_ASKPASS_SOCKET);',
-  'socket.setTimeout(2000, () => socket.destroy());',
-  'socket.once("connect", () => socket.write(String(process.ppid) + "\\n"));',
-  'socket.on("error", () => { process.exitCode = 1; });',
-  'socket.pipe(process.stdout);',
-  "'",
-].join('\n') + '\n';
+let sharedAskpass = fileURLToPath(new URL('./ssh-askpass.sh', import.meta.url));
+let checkedAskpass = false;
+let pendingCheck: Promise<void> | undefined;
+
+function usesLocalPassword({ ssh }: SourceConfig): boolean {
+  return !!ssh && !('hostKeySha256' in ssh) && !!ssh.passwordRef;
+}
+
+export function pendingLocalAskpass(source: SourceConfig): Promise<void> | undefined {
+  return pendingCheck && usesLocalPassword(source) ? pendingCheck : undefined;
+}
+
+// On macOS the first exec of a newly installed script can take most of a
+// short SSH deadline. Exercise just its offline branch, once per process.
+export function warmLocalAskpass(sources: readonly SourceConfig[]): void {
+  if (process.platform !== 'darwin' || checkedAskpass || !sources.some(usesLocalPassword)) return;
+  checkedAskpass = true;
+  pendingCheck = checkAskpass().catch(() => {
+    // The normal per-tunnel fallback remains available if preparation fails.
+  }).finally(() => { pendingCheck = undefined; });
+}
+
+async function checkAskpass(): Promise<void> {
+  try { await access(sharedAskpass, constants.X_OK); }
+  catch {
+    // Source and plain tsc runs have no packaged script. Reuse only its
+    // credential-free executable. The socket still belongs to one tunnel.
+    const directory = await mkdtemp('/tmp/dbm-askpass-');
+    process.once('exit', () => {
+      try { rmSync(directory, { recursive: true, force: true }); } catch { /* best effort at exit */ }
+    });
+    const program = path.join(directory, 'askpass');
+    await writeFile(program, askpassProgram, { mode: 0o700, flag: 'wx' });
+    sharedAskpass = program;
+  }
+  const child = spawn(sharedAskpass, ['--check'], {
+    env: {}, stdio: 'ignore', signal: AbortSignal.timeout(3000),
+  });
+  await new Promise<void>(resolve => {
+    child.once('error', () => resolve());
+    child.once('close', () => resolve());
+    child.unref();
+  });
+}
 
 function sshFailure(stderr: string): ErrorCode {
   if (/Host key verification failed|REMOTE HOST IDENTIFICATION HAS CHANGED/i.test(stderr)) return 'SSH_HOST_KEY_MISMATCH';
@@ -129,8 +167,12 @@ export class LocalSshTunnel implements Tunnel {
 
   private async prepareAskpass(directory: string, env: NodeJS.ProcessEnv, password: string): Promise<void> {
     const socketPath = path.join(directory, 'ask');
-    const program = path.join(directory, 'askpass');
-    await writeFile(program, askpass, { mode: 0o700, flag: 'wx' });
+    let program = sharedAskpass;
+    try { await access(program, constants.X_OK); }
+    catch {
+      program = path.join(directory, 'askpass');
+      await writeFile(program, askpassProgram, { mode: 0o700, flag: 'wx' });
+    }
     let sent = false;
     const server = this.passwordServer = createServer(socket => {
       socket.on('error', () => socket.destroy());

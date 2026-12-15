@@ -344,6 +344,22 @@ test('mutual TLS setup verifies client files offline and stores references only'
   } finally { await rm(dir, { recursive: true, force: true }); }
 });
 
+test('Oracle TCPS setup saves the bastion and requires a full certificate identity', async () => {
+  const dir = await mkdtemp(path.join(tmpdir(), 'db-mcp-setup-oracle-tunnel-'));
+  const values = ['5', '4', 'db.example.com', '2484', 'sales', 'reader', 'REPORTING', password, '1', '',
+    'CN=one,CN=two', 'CN=db.example.com,O=Example', 'jump', '1', 'y'];
+  const mock = mockPrompt(values);
+  try {
+    const result = await runSetup(mock.prompt, dir, entrypoint, executable);
+    assert.equal(values.length, 0);
+    const source = parseV2Config(JSON.parse(await readFile(result.configPath, 'utf8'))).sources[0];
+    assert.ok(source.engine === 'oracle');
+    assert.equal(source.sslServerCertDN, 'CN=db.example.com,O=Example');
+    assert.equal(source.ssh?.host, 'jump');
+    assert.equal(source.tls.mode, 'verify_identity');
+  } finally { await rm(dir, { recursive: true, force: true }); }
+});
+
 test('Oracle setup accepts a domain-qualified SERVICE_NAME and saves the schema separately', async () => {
   const dir = await mkdtemp(path.join(tmpdir(), 'db-mcp-setup-oracle-service-'));
   const service = 'sales.us.example.com';

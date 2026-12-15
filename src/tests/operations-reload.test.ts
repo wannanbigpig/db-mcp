@@ -3,7 +3,7 @@ import { mkdtemp, readFile, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test, { type TestContext } from 'node:test';
-import { setTimeout as wait } from 'node:timers/promises';
+import { setImmediate as nextTurn, setTimeout as wait } from 'node:timers/promises';
 import { parseV2Config } from '../config/v2.js';
 import { OperationJournal, type OperationRecord } from '../runtime/journal.js';
 import { Operations } from '../runtime/operations.js';
@@ -69,6 +69,78 @@ async function fixture(t: TestContext, approval = false, journalOptions: object 
   };
   return { directory, operations, journal, registry, writer, opened, sent, prepare, replace, schedule };
 }
+
+const batch = { sourceId: 'a', items: ['a', 'b', 'c'].map(name =>
+  ({ action: 'create', key: 'fixture:' + name, value: 'private', ttl: { mode: 'clear' } })) };
+
+for (const multiple of [false, true]) test('a delayed timer cannot admit an overdue write: batch=' + multiple, async t => {
+  const f = await fixture(t);
+  const id = multiple ? (await f.operations.prepare(tool, batch, signal) as OperationRecord).operationId : await f.prepare();
+  let now = 0;
+  t.mock.method(performance, 'now', () => now);
+  const write = f.writer.write;
+  f.writer.write = async (plan, fp, active, hooks) => write(plan, fp, active, {
+    ...hooks,
+    beforeSend: async () => {
+      await hooks.beforeSend?.();
+      if (!multiple || f.sent.length) now += f.registry.get('a').config.budgets.queryTimeoutMs;
+      assert.equal(active.aborted, false);
+    },
+  });
+  const result = await f.operations.commit('a', id, signal);
+  assert.deepEqual(f.sent, multiple ? ['a'] : []);
+  assert.equal(result.state, multiple ? 'failed' : 'not_started');
+  assert.equal(result.code, 'REQUEST_CANCELLED');
+  assert.equal(result.completed, multiple ? 1 : undefined);
+  assert.deepEqual(f.operations.blockedSources(), []);
+  assert.deepEqual(await f.operations.commit('a', id, signal), result);
+});
+
+test('revocation after the first batch item prevents any later sends', async t => {
+  const f = await fixture(t);
+  const write = f.writer.write;
+  f.writer.write = async (...args) => {
+    const result = await write(...args);
+    f.schedule();
+    return result;
+  };
+  const { operationId } = await f.operations.prepare(tool, batch, signal) as OperationRecord;
+  const result = await f.operations.commit('a', operationId, signal);
+  assert.deepEqual([result.state, result.code, result.completed, result.directAffected], ['failed', 'SCOPE_DENIED', 1, 1]);
+  assert.deepEqual(f.sent, ['a']);
+  assert.deepEqual(await f.operations.commit('a', operationId, signal), result);
+  assert.equal((await f.operations.commit('b', await f.prepare('b'), signal)).state, 'success');
+});
+
+test('an interrupted second item blocks the source and a late acknowledgement never resumes the batch', async t => {
+  const f = await fixture(t);
+  const reply = deferred<WriteOutcome>();
+  const cancel = new AbortController();
+  const { operationId } = await f.operations.prepare(tool, batch, signal) as OperationRecord;
+  f.writer.write = async (plan, _fp, _signal, hooks) => {
+    hooks.sent();
+    f.sent.push(plan.target);
+    if (f.sent.length === 2) return reply.promise;
+    return { state: 'success', directAffected: 1 };
+  };
+  const commit = f.operations.commit('a', operationId, cancel.signal);
+  await until(() => f.sent.length === 2);
+  const summary = JSON.parse(await readFile(join(f.directory, 'operations.json'), 'utf8')).records[0];
+  assert.equal(summary.state, 'pending');
+  assert.equal(summary.batchSize, undefined);
+  const durable = JSON.parse(await readFile(join(f.directory, 'write-v2-' + operationId + '.json'), 'utf8')).record;
+  assert.deepEqual([durable.state, durable.completed, durable.directAffected], ['pending', 1, 1]);
+  cancel.abort();
+  const early = await commit;
+  assert.deepEqual([early.state, early.completed, early.directAffected], ['unknown_outcome', 1, 1]);
+  await assert.rejects(f.prepare(), { code: 'WRITE_OUTCOME_UNKNOWN' });
+  reply.resolve({ state: 'success', directAffected: 1 });
+  await until(() => f.operations.status('a', operationId).state === 'failed');
+  const final = await f.operations.commit('a', operationId, signal);
+  assert.deepEqual([final.completed, final.directAffected, final.code], [2, 2, 'REQUEST_CANCELLED']);
+  assert.deepEqual(f.sent, ['fixture:a', 'fixture:b']);
+  assert.deepEqual(f.operations.blockedSources(), []);
+});
 
 test('rotating credentials expires only the old source previews and returns their capacity', async t => {
   const f = await fixture(t);
@@ -149,6 +221,60 @@ test('a preview expiring before issuance is discarded and frees the last journal
   assert.equal(f.operations.status('a', id).state, 'prepared');
   assert.deepEqual(f.sent, []);
 });
+
+test('timer reloads do not probe a preview, an approval or a timed-out write awaiting its result',
+  { timeout: 5000 }, async t => {
+    t.mock.timers.enable({ apis: ['Date', 'setTimeout'] });
+    t.mock.method(performance, 'now', () => Date.now());
+    const f = await fixture(t, true, { previewTtlMs: 1000 });
+    const id = await f.prepare();
+    const connection = f.registry.get('a').connection!;
+    let probes = 0, approvals = 0;
+    connection.adapter.read = async function* () { probes++; yield { ok: true }; };
+    const retime = (healthCheckIntervalMs: number, idleTimeoutMs: number) => {
+      const config = f.registry.config;
+      f.registry.replaceSources({ ...config, sources: config.sources.map(s => s.id !== 'a' ? s :
+        { ...s, healthCheckIntervalMs, budgets: { ...s.budgets, idleTimeoutMs } }) }, new Set());
+    };
+    const tick = async (ms: number) => { t.mock.timers.tick(ms); await nextTurn(); };
+    retime(10, 100);
+    await tick(200);
+    assert.equal(f.operations.status('a', id).state, 'prepared');
+    const sent = deferred<void>(), ack = deferred<WriteOutcome>();
+    f.writer.write = async (plan, _fingerprint, _signal, hooks) => {
+      hooks.sent();
+      f.sent.push(plan.sourceId);
+      sent.resolve();
+      return ack.promise;
+    };
+    const commit = () => f.operations.commit('a', id, signal, async () => {
+      approvals++;
+      retime(20, 80);
+      await tick(200);
+      return 'accept';
+    });
+    try {
+      const pending = Promise.all([commit(), commit()]);
+      await Promise.race([sent.promise, pending.then(() => assert.fail('write was never sent'))]);
+      retime(10, 40);
+      await tick(f.registry.get('a').config.budgets.queryTimeoutMs);
+      assert.deepEqual((await pending).map(result => result.state), ['unknown_outcome', 'unknown_outcome']);
+      await tick(200);
+      assert.ok(!connection.signal.aborted);
+      assert.deepEqual([probes, approvals, f.sent], [0, 1, ['a']]);
+    } finally { ack.resolve({ state: 'success', directAffected: 1 }); }
+    while (f.operations.status('a', id).state !== 'success') {
+      t.signal.throwIfAborted();
+      await nextTurn();
+    }
+    await nextTurn();
+    await tick(10);
+    assert.equal(probes, 1);
+    await tick(30);
+    assert.equal(f.registry.get('a').status, 'disconnected');
+    assert.equal((await commit()).state, 'success');
+    assert.deepEqual(f.sent, ['a']);
+  });
 
 test('shutdown drains an unissued preview before closing its journal and releasing the lock', { timeout: 5000 }, async t => {
   const f = await fixture(t, false, { maxOperations: 1, maxPrepared: 1 });
@@ -259,4 +385,71 @@ test('delete and re-add preserve an uncertain send until late confirmation, with
   assert.equal((await f.operations.commit('a', id, signal)).state, 'success');
   assert.deepEqual(f.sent, ['a']);
   assert.deepEqual(f.operations.blockedSources(), []);
+});
+
+for (const conflict of [false, true]) test('a grant removed during batch preview stops further reads and hides conflicts: ' + conflict, async t => {
+  const f = await fixture(t);
+  let previews = 0;
+  f.writer.preview = async () => {
+    previews++; f.schedule();
+    return { fingerprint: 'fixture', condition: conflict ? 'conflict' : 'match' };
+  };
+  await assert.rejects(f.operations.prepare(tool, batch, signal), { code: 'SCOPE_DENIED' });
+  assert.equal(previews, 1);
+  assert.deepEqual(f.sent, []);
+});
+
+test('expired idle previews drop sensitive plans without another prepare', async t => {
+  t.mock.timers.enable({ apis: ['Date', 'setTimeout'] });
+  const f = await fixture(t, false, { previewTtlMs: 1000 });
+  const { operationId } = await f.operations.prepare(tool, batch, signal) as OperationRecord;
+  const plans = Reflect.get(f.operations, 'prepared') as Map<string, unknown>;
+  assert.ok(plans.has(operationId));
+  t.mock.timers.tick(1001);
+  assert.ok(!plans.has(operationId));
+  assert.equal(f.operations.status('a', operationId).code, 'PREVIEW_EXPIRED');
+});
+
+for (const multiple of [false, true]) test('cancellation while persisting a terminal result shares one save: ' + multiple, async t => {
+  const f = await fixture(t);
+  const id = multiple ? (await f.operations.prepare(tool, batch, signal) as OperationRecord).operationId : await f.prepare();
+  const controller = new AbortController();
+  const storage = f.journal as unknown as { persist(records: Map<string, OperationRecord>): Promise<void> };
+  const persist = storage.persist.bind(storage);
+  let terminal = 0;
+  t.mock.method(storage, 'persist', async (records: Map<string, OperationRecord>) => {
+    if (records.get(id)?.state === 'success') {
+      controller.abort();
+      if (++terminal > 1) throw new Error('duplicate terminal save');
+    }
+    await persist(records);
+  });
+  const result = await f.operations.commit('a', id, controller.signal);
+  assert.equal(result.state, 'success');
+  assert.equal(terminal, 1);
+  assert.equal(result.journalDegraded, undefined);
+  assert.ok(f.journal.healthy());
+  assert.equal(f.sent.length, multiple ? 3 : 1);
+});
+
+test('one slow batch checkpoint cannot stall another source or lose concurrent progress', async t => {
+  const f = await fixture(t);
+  const id = (await f.operations.prepare(tool, batch, signal) as OperationRecord).operationId;
+  const other = await f.prepare('b');
+  const paused = deferred<void>(), resume = deferred<void>();
+  const storage = f.journal as unknown as { persistProgress(record: OperationRecord): Promise<void> };
+  const persist = storage.persistProgress.bind(storage);
+  t.mock.method(storage, 'persistProgress', async (record: OperationRecord) => {
+    if (record.completed === 1) { paused.resolve(); await resume.promise; }
+    await persist(record);
+  });
+  const current = f.operations.commit('a', id, signal);
+  try {
+    await paused.promise;
+    const result = await f.operations.commit('b', other, AbortSignal.timeout(1000));
+    assert.equal(result.state, 'success');
+    assert.equal(f.journal.get(id)?.completed, 0);
+  } finally { resume.resolve(); }
+  assert.equal((await current).completed, 3);
+  assert.equal(f.journal.get(other)?.state, 'success');
 });

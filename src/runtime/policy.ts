@@ -4,16 +4,22 @@ import { SafeError } from './errors.js';
 import { parseRedisReadKey } from './redis-key.js';
 import type { ListPosition } from './pagination.js';
 import { mongoCollectionPattern, mongoFieldPattern, mysqlIdentifierPattern, sourceAllows } from './tool-catalog.js';
-import { mongoDatabasePattern, mysqlDatabasePattern, oracleServiceNamePattern, postgresIdentifierPattern, resolveDatabase, type Database } from './database-scope.js';
+import { mongoDatabasePattern, mysqlDatabasePattern, oracleServiceNamePattern, postgresIdentifierPattern, postgresSchemaPattern, resolveDatabase, type Database } from './database-scope.js';
 import { parseMysqlSelectSql, type MysqlSqlPlaceholder, type MysqlSqlValue } from './mysql-select-sql.js';
-import { compileNativeSelect, type NativeSelect, parsePostgresSelectSql, type PostgresSqlPlaceholder, type PostgresSqlRelation, type PostgresSqlValue } from './relational-select-sql.js';
+import { compileElasticSelect, compileNativeSelect, type NativeSelect, parsePostgresSelectSql, type PostgresSqlPlaceholder, type PostgresSqlRelation, type PostgresSqlValue } from './relational-select-sql.js';
 
 export type ReadPlan = {
+  batch?: Array<{ table: string; fields?: string[] }>;
   tool: string; database?: Database; schema?: string; target?: string; fields?: string[]; filter?: Record<string, unknown>;
   orderBy?: Array<{ field: string; direction: 'asc' | 'desc' }>;
   limit: number; position?: ListPosition; prefix?: string; redisKey?: Buffer; offset?: number; bytes?: number;
   hideIndexDetails?: boolean;
   elastic?: ElasticReadParams;
+  nativeQuery?:
+    | { engine: 'redis'; command: string }
+    | { engine: 'mongodb'; pipeline?: Record<string, unknown>[]; filter?: Record<string, unknown>;
+        projection?: Record<string, number>; sort?: Record<string, 1 | -1> }
+    | { engine: 'elasticsearch'; query?: Record<string, unknown>; sql?: ReturnType<typeof compileElasticSelect> };
   mysqlSql?: { text: string; placeholderOffsets: MysqlSqlPlaceholder[]; params: MysqlSqlValue[] };
   relationalSql?: NativeSelect;
   postgresSql?: { text: string; placeholderOffsets: PostgresSqlPlaceholder[]; relations: PostgresSqlRelation[]; params: PostgresSqlValue[] };
@@ -23,7 +29,17 @@ export function authorize(source: SourceConfig, tool: string, args: Record<strin
   if (!sourceAllows(source, tool)) throw new SafeError('SCOPE_DENIED');
   const plan: ReadPlan = { tool, limit: Math.min((args.limit as number | undefined) ?? source.budgets.maxRows, source.budgets.maxRows) };
   if (tool === 'ping' || tool === 'list_databases') return plan;
-  if (source.engine === 'elasticsearch') return authorizeElasticRead(source, tool, args, plan);
+  if (source.engine === 'elasticsearch') {
+    const authorized = authorizeElasticRead(source, tool, args, plan);
+    if (tool === 'es_select_raw_sql') {
+      const sql = compileElasticSelect(args.sql as string, authorized.target!, (args.params ?? []) as PostgresSqlValue[], plan.limit);
+      return { ...authorized, nativeQuery: { engine: 'elasticsearch', sql } };
+    }
+    if (tool === 'es_query_dsl') {
+      return { ...authorized, nativeQuery: { engine: 'elasticsearch', query: args.query as Record<string, unknown> } };
+    }
+    return authorized;
+  }
   if (tool === 'list_indexes') {
     const mongo = source.engine === 'mongodb';
     const target = mongo ? 'collection' : 'table';
@@ -42,7 +58,13 @@ export function authorize(source: SourceConfig, tool: string, args: Record<strin
   if ('schemas' in source.access) {
     if (tool === 'list_schemas') return plan;
     const schema = args.schema === undefined ? source.access.schemas[0] : args.schema;
-    if (typeof schema !== 'string' || !source.access.schemas.includes(schema)) throw new SafeError('SCOPE_DENIED');
+    if (typeof schema !== 'string') throw new SafeError('SCOPE_DENIED');
+    // Discovery is a live database permission check. A previous list_schemas
+    // page is neither required nor accepted as proof of current privileges.
+    const allowed = source.engine === 'postgres' && source.access.discoverSchemas ? postgresSchemaPattern.test(schema) :
+      source.engine === 'oracle' && source.access.discoverSchemas ?
+        postgresIdentifierPattern.test(schema) && !['SYS', 'SYSTEM', 'PUBLIC'].includes(schema) : source.access.schemas.includes(schema);
+    if (!allowed) throw new SafeError('SCOPE_DENIED');
     plan.schema = schema;
     if (tool === 'mysql_select_raw_sql') {
       const params = (args.params ?? []) as PostgresSqlValue[];
@@ -79,6 +101,13 @@ export function authorize(source: SourceConfig, tool: string, args: Record<strin
     if (source.access.readScope === 'allowlist' && !targets.includes(scopeKey)) throw new SafeError('SCOPE_DENIED');
     const configuredFields = source.engine === 'mongodb' ? source.access.fields : source.access.columns;
     const allowedFields = source.access.readScope === 'allowlist' && Object.hasOwn(configuredFields, scopeKey) ? configuredFields[scopeKey] : undefined;
+    if (source.engine === 'mongodb' && (tool === 'mongodb_find_raw' || tool === 'mongodb_aggregate')) {
+      return { ...plan, target, nativeQuery: { engine: 'mongodb',
+        pipeline: args.pipeline as Record<string, unknown>[] | undefined,
+        filter: args.filter as Record<string, unknown> | undefined,
+        projection: args.projection as Record<string, number> | undefined,
+        sort: args.sort as Record<string, 1 | -1> | undefined } };
+    }
     const fields = (source.engine === 'mongodb' ? args.fields : args.columns) as string[] | undefined;
     const filter = (source.engine === 'mongodb' ? args.filter : args.where) as Record<string, unknown> | undefined;
     const orderBy = args.orderBy as ReadPlan['orderBy'];
@@ -106,6 +135,7 @@ export function authorize(source: SourceConfig, tool: string, args: Record<strin
     const bytes = Buffer.from(prefix);
     return key.subarray(0, bytes.length).equals(bytes);
   })) throw new SafeError('SCOPE_DENIED');
+  if (tool === 'redis_read_command') plan.nativeQuery = { engine: 'redis', command: args.command as string };
   return { ...plan, redisKey: key, offset: (args.offset as number | undefined) ?? 0,
     bytes: Math.min((args.bytes as number | undefined) ?? Math.floor(source.budgets.maxItemBytes / 8), Math.floor(source.budgets.maxItemBytes / 8)) };
 }

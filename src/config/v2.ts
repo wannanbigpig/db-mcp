@@ -4,6 +4,7 @@ import path from 'node:path';
 import { isIP } from 'node:net';
 import { z } from 'zod';
 import { SafeError } from '../runtime/errors.js';
+import { maskingSchema } from '../runtime/masking.js';
 import { definitions, toolSupportsEngine } from '../runtime/tool-catalog.js';
 import { elasticFieldPattern, elasticIndexPattern } from '../runtime/elasticsearch-policy.js';
 import { databaseExcluded, databaseKey, maxRedisDatabaseIndex, mongoDatabasePattern, mysqlDatabasePattern, oracleServiceNamePattern,
@@ -99,7 +100,16 @@ const keyPrefix = z.string().min(1).max(128)
   .refine(v => !/[\x00-\x1f*?\[\]\\]/.test(v) && Buffer.from(v).toString('utf8') === v);
 const journal = z.object({ directory: absolutePath, maxOperations: integer(10000, 1000),
   retentionDays: integer(90, 7), previewTtlMs: integer(300000, 60000, 1000), maxPrepared: integer(100, 20) }).strict();
+const readOptions = {
+  masking: maskingSchema.optional(),
+  healthCheckIntervalMs: z.number().int().min(0).max(2_147_483_647).optional(),
+  schemaCache: z.object({
+    ttlMs: integer(3_600_000, 60_000), maxEntries: integer(1024, 64),
+    maxBytes: integer(16 * 1024 * 1024, 2 * 1024 * 1024, 1024),
+  }).strict().optional(),
+};
 const base = {
+  ...readOptions,
   id: z.string().regex(/^[A-Za-z][A-Za-z0-9_-]{0,63}$/),
   required: z.boolean().optional().meta({ deprecated: true }), purpose: z.string().max(200).default(''),
   tls, budgets, ssh: ssh.optional(), databaseScope: z.enum(['default', 'visible']).optional(),
@@ -124,6 +134,7 @@ const fixedDatabase = {
   databaseScope: z.literal('default').default('default'), excludeDatabases: z.never().optional(),
 };
 const sqlite = z.object({
+  ...readOptions,
   id: base.id, required: base.required, purpose: base.purpose, budgets, ...fixedDatabase,
   engine: z.literal('sqlite'), filename: absolutePath.refine(value => !value.includes('\0')),
   database: z.literal('main').default('main'), ssh: z.never().optional(),
@@ -132,12 +143,13 @@ const sqlite = z.object({
     excludeTables: z.object({ main: z.array(identifier).max(128).optional() }).strict().optional(),
   }).strict().optional(),
 }).strict();
+const rawQuery = z.boolean().optional().describe('Opt into approved native reads on a dedicated database-scope reader.');
 const elasticIndex = z.string().regex(elasticIndexPattern);
 const elasticsearch = z.object({
   ...base, ...fixedDatabase, engine: z.literal('elasticsearch'), host: sshHost, port: integer(65535, 9200),
   database: z.literal('default').default('default'),
   username: z.string().min(1).max(128).regex(/^[^:\x00-\x1f\x7f]+$/), ...databasePassword,
-  access: readAccess({ indices: z.array(elasticIndex).max(128).default([]),
+  access: readAccess({ rawQuery, indices: z.array(elasticIndex).max(128).default([]),
     fields: z.record(elasticIndex, z.array(z.string().regex(elasticFieldPattern)).min(1).max(128)).default({}), allowedTools: tools }).prefault({}),
   writes: z.object({ ...writeMode, excludeIndices: z.array(elasticIndex).max(128).optional() }).strict().optional(),
 }).strict();
@@ -146,12 +158,15 @@ const qualifiedTable = z.string().refine(value => {
   const parts = value.split('.');
   return parts.length === 2 && parts.every(part => postgresIdentifierPattern.test(part));
 });
+const writeTables = z.array(qualifiedTable).min(1).max(128).describe('Explicit schema.table write targets.');
+const scopedWrites = { ...writeMode, tables: writeTables };
 const postgres = z.object({
   ...base, engine: z.literal('postgres'), host: z.string().min(1).max(253), port: integer(65535, 5432),
   database: z.string().regex(mysqlDatabasePattern).max(63), databaseScope: z.literal('default').default('default'),
   username: z.string().min(1).max(63), ...databasePassword,
-  writes: z.never().optional(), excludeDatabases: z.never().optional(),
+  writes: z.object({ ...scopedWrites, versionColumn: postgresIdentifier.default('version') }).strict().optional(), excludeDatabases: z.never().optional(),
   access: readAccess({
+    discoverSchemas: z.boolean().optional(),
     schemas: z.array(z.string().regex(postgresSchemaPattern)).min(1).max(128).default(['public']),
     tables: z.array(qualifiedTable).max(128).default([]),
     columns: z.record(qualifiedTable, z.array(postgresIdentifier).min(1).max(128)).default({}),
@@ -168,21 +183,33 @@ export function isCatalogEngine(value: unknown): value is CatalogEngine {
 function catalogSource<E extends CatalogEngine>(engine: E, port: number) {
   return postgres.extend({
     engine: z.literal(engine), host: sshHost, port: integer(65535, port),
-    access: postgres.shape.access.unwrap().extend({ schemas: catalogSchemas }).prefault({}),
+    access: postgres.shape.access.unwrap().extend({ schemas: catalogSchemas,
+      discoverSchemas: engine === 'oracle' ? z.boolean().optional() : z.never().optional() }).prefault({}),
   });
 }
+// Thin compares a map of simple DN components. Reject ambiguous and repeated names.
+export const oracleServerCertDN = z.string().max(1024).refine(value => {
+  const parts = value.split(',').map(part => part.trim());
+  return parts.every(part => /^(CN|OU|O|L|ST|C|DC|emailAddress)=[\p{L}\p{N} ._@*-]+$/u.test(part)) &&
+    parts.some(part => part.startsWith('CN=')) && new Set(parts.map(part => part.split('=')[0])).size === parts.length;
+});
 const oracle = catalogSource('oracle', 1521).extend({
+  writes: z.object({ ...scopedWrites, versionColumn: postgresIdentifier.default('VERSION') }).strict().optional(),
+  sslServerCertDN: oracleServerCertDN.optional(),
   database: z.string().regex(oracleServiceNamePattern).describe('Oracle Net SERVICE_NAME, for example sales.us.example.com.'),
 });
-const clickhouse = catalogSource('clickhouse', 8123).extend({ database: postgresIdentifier });
+const clickhouse = catalogSource('clickhouse', 8123).extend({ database: postgresIdentifier,
+  writes: z.object({ ...scopedWrites, actions: z.array(z.literal('insert')).length(1) }).strict().optional(),
+});
 const redis = z.object({
-  ...base, engine: z.literal('redis'), host: z.string().min(1).max(253), port: integer(65535, 6379),
+  ...base, schemaCache: z.never().optional(),
+  engine: z.literal('redis'), host: z.string().min(1).max(253), port: integer(65535, 6379),
   username: z.string().min(1).max(128).default('default'), ...databasePassword,
   database: redisDatabase.default(0), databases: z.array(redisDatabase).max(16).optional(),
   excludeDatabases: z.array(redisDatabase).max(16).optional(),
   writes: z.object({ ...writeMode, excludeDatabases: z.array(redisDatabase).max(16).optional(),
     excludeKeyPrefixes: z.array(keyPrefix).max(128).optional(), maxTtlSeconds: integer(604800, 86400) }).strict().optional(),
-  access: readAccess({ keyPrefixes: z.array(keyPrefix).max(16).default([]),
+  access: readAccess({ rawQuery, keyPrefixes: z.array(keyPrefix).max(16).default([]),
     allowKeyspaceScan: z.boolean().default(false), allowedTools: tools }).prefault({}),
 }).strict();
 const mongodb = z.object({
@@ -191,7 +218,7 @@ const mongodb = z.object({
   connectionString: inlineSecret.optional(), connectionStringRef: secretRef.optional(), requireIndexedReads: z.boolean().default(false),
   writes: z.object({ ...versionedWrites, excludeDatabases: z.array(mongoDatabase).max(128).optional(),
     excludeTables: z.record(mongoDatabase, z.array(mongoCollection).max(128)).optional() }).strict().optional(),
-  access: readAccess({ collections: z.array(mongoCollection).max(128).default([]),
+  access: readAccess({ rawQuery, collections: z.array(mongoCollection).max(128).default([]),
     fields: z.record(z.string(), z.array(field).min(1).max(128)).default({}), allowedTools: tools }).prefault({}),
 }).strict();
 const sourceSchemas = [mysql, postgres, oracle, clickhouse, redis, mongodb, sqlite, mariadb, elasticsearch] as const;
@@ -243,8 +270,9 @@ export class ConfigValidationError extends SafeError {
 }
 // Never expose arbitrary object keys, Zod messages, input values, or filesystem errors.
 const diagnosticFields = new Set(['$schema', 'version', 'instance', 'name', 'transport', 'environment', 'journal',
+  'schemaCache', 'maxEntries', 'maxBytes', 'ttlMs', 'healthCheckIntervalMs', 'masking', 'discoverSchemas',
   'directory', 'maxOperations', 'retentionDays', 'previewTtlMs', 'maxPrepared', 'budgets', 'maxSources', 'maxConcurrent',
-  'maxQueued', 'maxConnections', 'maxRows', 'maxResponseBytes', 'maxItemBytes', 'maxRequestBytes', 'connectTimeoutMs',
+  'rawQuery', 'sslServerCertDN', 'maxQueued', 'maxConnections', 'maxRows', 'maxResponseBytes', 'maxItemBytes', 'maxRequestBytes', 'connectTimeoutMs',
   'idleTimeoutMs', 'queueTimeoutMs', 'queryTimeoutMs', 'maxScanPages', 'sources', 'id', 'engine', 'required', 'purpose', 'tls', 'mode', 'caFile', 'certFile', 'keyRef',
   'ssh', 'host', 'port', 'username', 'hostKeySha256', 'auth', 'method', 'password', 'passwordRef', 'privateKeyRef', 'passphraseRef',
   'database', 'databaseScope', 'databases', 'excludeDatabases', 'connectionString', 'connectionStringRef', 'requireIndexedReads', 'access', 'readScope', 'schemas', 'tables', 'columns', 'collections', 'fields',
@@ -354,6 +382,9 @@ export function parseV2Config(input: unknown, allowUnsupported = false): V2Confi
       if (!toolSupportsEngine(tool, source.engine)) invalid(field, 'TOOL_ENGINE_MISMATCH');
     }
     const access = source.access;
+    if ('rawQuery' in access && access.rawQuery && (access.readScope !== 'database' || source.writes)) {
+      invalid(location + '.access.rawQuery', 'RAW_QUERY_REQUIRES_DEDICATED_READER');
+    }
     const targets = 'tables' in access ? access.tables : 'indices' in access ? access.indices :
       'collections' in access ? access.collections : access.keyPrefixes;
     if (access.readScope === 'database') {
@@ -379,8 +410,11 @@ export function parseV2Config(input: unknown, allowUnsupported = false): V2Confi
       if (source.engine === 'oracle') {
         if (certFile && !caFile) invalid(location + '.tls.caFile', 'ORACLE_MTLS_CA_REQUIRED');
         if (!certFile && caFile) invalid(location + '.tls.caFile', 'ORACLE_USE_PROCESS_CA');
-        if (source.ssh) invalid(location + '.ssh', 'ORACLE_TUNNEL_TLS_IDENTITY_UNSUPPORTED');
+        if (source.ssh && !source.sslServerCertDN) invalid(location + '.sslServerCertDN', 'ORACLE_TUNNEL_CERT_DN_REQUIRED');
       }
+    }
+    if (source.engine === 'oracle' && source.sslServerCertDN && (!source.ssh || source.tls.mode !== 'verify_identity')) {
+      invalid(location + '.sslServerCertDN', 'ORACLE_TUNNEL_TCPS_REQUIRED');
     }
     if (source.writes && source.engine !== 'sqlite' && source.tls.mode === 'disabled' &&
         source.engine !== 'mongodb' && !['127.0.0.1', '::1', 'localhost'].includes(source.host)) {
@@ -393,7 +427,18 @@ export function parseV2Config(input: unknown, allowUnsupported = false): V2Confi
       }
     } else if (source.engine !== 'mongodb' && source.engine !== 'redis') {
       if ('schemas' in source.access) {
+        if (source.access.discoverSchemas) {
+          const original = originalSources?.[sourceIndexes[index]] as { access?: object };
+          if (source.access.readScope !== 'database' || source.access.rawSql || Object.hasOwn(original.access ?? {}, 'schemas')) {
+            invalid(location + '.access.discoverSchemas', 'SCHEMA_DISCOVERY_CONFLICT');
+          }
+        }
         const { schemas, tables } = source.access;
+        if (source.writes && 'tables' in source.writes && (source.access.discoverSchemas ||
+            source.writes.tables.some(table => !schemas.includes(table.split('.')[0]) ||
+              source.access.readScope === 'allowlist' && !tables.includes(table)))) {
+          invalid(location + '.writes.tables', 'INVALID_WRITE_SCOPE');
+        }
         if (source.engine === 'clickhouse' && (schemas.length !== 1 || schemas[0] !== source.database)) {
           invalid(location + '.access.schemas', 'CLICKHOUSE_FIXED_DATABASE');
         }

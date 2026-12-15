@@ -6,7 +6,7 @@ import path from 'node:path';
 import { createInterface } from 'node:readline';
 import { PassThrough, Writable } from 'node:stream';
 import { StringDecoder } from 'node:string_decoder';
-import { defaultRelationalSchema, isCatalogEngine, parseV2Config, secretRef, type V2Config } from './v2.js';
+import { defaultRelationalSchema, isCatalogEngine, oracleServerCertDN, parseV2Config, secretRef, type V2Config } from './v2.js';
 import { createReadAdapter, readCAFile, validateMongoURI } from '../runtime/adapters.js';
 import { elasticFieldPattern, elasticIndexPattern } from '../runtime/elasticsearch-policy.js';
 import { SafeError } from '../runtime/errors.js';
@@ -18,7 +18,7 @@ export type SetupAnswers = {
   engine: Exclude<V2Config['sources'][number]['engine'], 'sqlite'>; localDevelopment: boolean; host: string; port: number;
   database?: string; schema?: string; username: string; password: string; objects?: Array<{ name: string; fields: string[] }>;
   keyPrefixes?: string[]; readScope?: 'database' | 'allowlist'; caFile?: string; authSource?: string; redisDatabase?: number;
-  certFile?: string; keyRef?: string; passphraseRef?: string;
+  sslServerCertDN?: string; certFile?: string; keyRef?: string; passphraseRef?: string;
   ssh?: { host: string; password?: string } |
     { host: string; port: number; username: string; hostKeySha256: string; auth: SetupSshAuth };
 };
@@ -106,7 +106,8 @@ export function createSetupConfig(answers: SetupInput, secretPath: string): {
         ssh = { host, ...(password === undefined ? {} : { passwordRef: sshSecret('ssh-password', password) }) };
       }
     }
-    const common = { id: answers.engine, engine: answers.engine, tls, ...(ssh ? { ssh } : {}) };
+    const common = { id: answers.engine, engine: answers.engine, tls, ...(ssh ? { ssh } : {}),
+      ...(answers.sslServerCertDN !== undefined && { sslServerCertDN: answers.sslServerCertDN }) };
     let source: unknown;
     let secret = answers.password;
     if (answers.engine === 'redis') {
@@ -425,10 +426,12 @@ export async function runSetup(prompt: SetupPrompt, directory: string, entrypoin
       return await confirmAndSave({ engine, filename, readScope, objects });
     }
     const mysqlFamily = engine === 'mysql' || engine === 'mariadb';
-    const usage = await ask('用途：1 真实业务/线上（验证 TLS）/ 2 本机开发测试（仅回环，禁用 TLS）/ 3 双向 TLS（mTLS）',
-      v => ['1', '2', '3'].includes(v), '请输入 1、2 或 3。', { defaultValue: '1' });
-    const localDevelopment = usage === '2', mutual = usage === '3';
-    const useSsh = !localDevelopment && engine !== 'oracle' &&
+    const usage = await ask('用途：1 真实业务/线上（验证 TLS）/ 2 本机开发测试（仅回环，禁用 TLS）/ 3 双向 TLS（mTLS）' +
+      (engine === 'oracle' ? ' / 4 SSH + TCPS / 5 SSH + 双向 TCPS' : ''),
+      v => ['1', '2', '3'].includes(v) || engine === 'oracle' && ['4', '5'].includes(v),
+      engine === 'oracle' ? '请输入 1 至 5。' : '请输入 1、2 或 3。', { defaultValue: '1' });
+    const localDevelopment = usage === '2', mutual = usage === '3' || usage === '5';
+    const useSsh = engine === 'oracle' ? usage === '4' || usage === '5' : !localDevelopment &&
       await ask('连接方式：1 直接连接 / 2 SSH 通道（跳板机）', value => ['1', '2'].includes(value),
         '请输入 1 或 2。SSH 服务器必须能访问数据库。', { defaultValue: '1' }) === '2';
     prompt.write(useSsh ? '数据库地址由 SSH 服务器解析并访问；请填写它能访问且与数据库 TLS 证书匹配的原地址。\n' :
@@ -479,17 +482,20 @@ export async function runSetup(prompt: SetupPrompt, directory: string, entrypoin
       passphraseRef = await ask('私钥解密口令引用（未加密直接回车）',
         value => !value || secretRef.safeParse(value).success, hint) || undefined;
     }
+    const sslServerCertDN = engine === 'oracle' && useSsh ? await ask('Oracle 服务端证书完整 DN（例 CN=db.example.com,O=Example）',
+      value => oracleServerCertDN.safeParse(value).success, '请向数据库管理员确认完整 DN，须包含 CN 且各属性只能出现一次。') : undefined;
     let ssh: SetupAnswers['ssh'];
     if (useSsh) {
       const sshHost = await ask('SSH IP、域名或 ~/.ssh/config 别名', validHost, '请填写有效的 SSH IP、域名或别名。');
-      prompt.write('SSH 读取本机的用户、端口、密钥和已知主机配置。数据库地址由 SSH 服务器解析并访问，TLS 校验原数据库主机名。\n');
+      prompt.write('SSH 读取本机的用户、端口、密钥和已知主机配置。数据库地址由 SSH 服务器解析并访问，' +
+        (sslServerCertDN ? 'TCPS 校验服务端证书完整 DN。\n' : 'TLS 校验原数据库主机名。\n'));
       const method = await ask('SSH 认证：1 本机密钥 / 2 密码', value => ['1', '2'].includes(value), '请输入 1 或 2。', { defaultValue: '1' });
       ssh = { host: sshHost, ...(method === '2' ? {
         password: await ask('SSH 密码（隐藏输入）', passwordValid, '密码不能为空、含换行或超过 64 KiB。', { secret: true }),
       } : {}) };
     }
     return await confirmAndSave({ engine, localDevelopment, host, port, database, schema, redisDatabase, username, password,
-      readScope, objects, keyPrefixes, authSource, caFile, certFile, keyRef, passphraseRef, ssh });
+      readScope, objects, keyPrefixes, authSource, caFile, certFile, keyRef, passphraseRef, sslServerCertDN, ssh });
   } catch (error) {
     if (error instanceof SetupError || error instanceof SafeError) throw error;
     throw new SetupError('CANCELLED');

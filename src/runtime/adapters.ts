@@ -2,7 +2,7 @@ import { loadDatabaseTls } from './database-tls.js';
 import { createConnection } from 'node:net';
 import { sourceConnectionLimit, type SourceConfig, type V2Config } from '../config/v2.js';
 import { resolveSecret } from '../config/secrets.js';
-import { collectTlsSecretEnv, type AdapterFactory, type ReadAdapter } from './sources.js';
+import { collectTlsSecretEnv, type AdapterFactory, type ReadAdapter, type SqliteFile } from './sources.js';
 import { SafeError } from './errors.js';
 import { SshTunnel, SshReadAdapter, sshCredentials, type TunnelEndpoint } from './ssh-tunnel.js';
 import { LocalSshTunnel } from './local-ssh-tunnel.js';
@@ -15,12 +15,13 @@ export { MysqlReadAdapter, RedisReadAdapter, MongoReadAdapter, validateMongoURI 
 
 export { readCAFile } from './database-tls.js';
 
-async function prepareAdapter(source: SourceConfig, config: V2Config, tlsSecretEnv?: ReadonlySet<string>): Promise<() => ReadAdapter> {
+async function prepareAdapter(source: SourceConfig, config: V2Config, tlsSecretEnv?: ReadonlySet<string>,
+  sqliteFile?: SqliteFile): Promise<() => ReadAdapter> {
   if (source.engine === 'sqlite') {
     const { SqliteReadAdapter } = await import('./adapters/sqlite.js');
     // A reconnect must check the file first opened by this source, even after
     // the previous adapter was retired for idleness or connection capacity.
-    const file: { identity?: string } = {};
+    const file = sqliteFile ?? {};
     return () => new SqliteReadAdapter(source, file);
   }
   const tls = await loadDatabaseTls(source.tls, source.engine);
@@ -77,18 +78,19 @@ async function prepareAdapter(source: SourceConfig, config: V2Config, tlsSecretE
   return () => new SshReadAdapter(new SshTunnel(ssh, target, credentials, ...limits), build);
 }
 
-export async function createReadAdapter(source: SourceConfig, config: V2Config, tlsSecretEnv?: ReadonlySet<string>): Promise<ReadAdapter> {
-  return (await prepareAdapter(source, config, tlsSecretEnv))();
+export async function createReadAdapter(source: SourceConfig, config: V2Config, tlsSecretEnv?: ReadonlySet<string>,
+  sqliteFile?: SqliteFile): Promise<ReadAdapter> {
+  return (await prepareAdapter(source, config, tlsSecretEnv, sqliteFile))();
 }
 
 // One factory per running service. A reconnect replaces transports and drivers
 // while preserving the first-use snapshot of target, credentials and trust roots.
 export function createAdapterFactory(): AdapterFactory {
   const prepared = new WeakMap<SourceConfig, Promise<() => ReadAdapter>>();
-  return async (source, config, tlsSecretEnv) => {
+  return async (source, config, tlsSecretEnv, sqliteFile) => {
     let build = prepared.get(source);
     if (!build) {
-      build = prepareAdapter(source, config, tlsSecretEnv);
+      build = prepareAdapter(source, config, tlsSecretEnv, sqliteFile);
       prepared.set(source, build);
     }
     return (await build)();

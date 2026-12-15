@@ -1,8 +1,10 @@
+import { verifySchemaWrites } from './helpers/schema-writes.js';
 import assert from 'node:assert/strict';
+import { sshFixture } from './helpers/ssh.js';
 import { verifyIdlePing } from './helpers/idle-ping.js';
 import { execFile } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
-import { mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
@@ -52,14 +54,20 @@ async function waitForAdmin(name: string, connect: () => Promise<AdminSession>):
   throw new Error('The isolated database did not become ready');
 }
 
-async function oracleAdmin(port: number, secret: string, database: string): Promise<AdminSession> {
+async function oracleAdmin(port: number, secret: string, database: string, sys = false): Promise<AdminSession> {
   const { default: oracle } = await import('oracledb');
-  const connection = await oracle.getConnection({ user: 'system', password: secret,
+  const connection = await oracle.getConnection({ ...(sys ? { user: 'sys', privilege: oracle.SYSDBA } : { user: 'system' }), password: secret,
     connectString: `(DESCRIPTION=(CONNECT_TIMEOUT=2)(TRANSPORT_CONNECT_TIMEOUT=2)(ADDRESS=(PROTOCOL=TCP)(HOST=127.0.0.1)(PORT=${port}))(CONNECT_DATA=(SERVICE_NAME=${database})))` });
   return { run: async sql => { await connection.execute(sql, [], { autoCommit: true }); }, close: () => connection.close() };
 }
 
 async function seed(admin: AdminSession, secret: string): Promise<void> {
+  // Keep DDL out of the live grants test. A new read-only Oracle snapshot
+  // immediately after CREATE TABLE can fail with ORA-01466.
+  await admin.run('CREATE USER MCP_ARCHIVE NO AUTHENTICATION');
+  await admin.run('GRANT UNLIMITED TABLESPACE TO MCP_ARCHIVE');
+  await admin.run('CREATE TABLE MCP_ARCHIVE.OLD_IDS (ID INT)');
+  await admin.run('INSERT INTO MCP_ARCHIVE.OLD_IDS VALUES (9)');
   assert.match(secret, /^Test_[0-9a-f]{20}_Z9$/);
   await admin.run(`CREATE USER PG_REPORTING IDENTIFIED BY "${secret}"`);
   await admin.run(`CREATE USER MCP_READER IDENTIFIED BY "${secret}"`);
@@ -88,7 +96,7 @@ async function seed(admin: AdminSession, secret: string): Promise<void> {
   await admin.run(`CREATE VIEW PG_REPORTING.DOCS AS
     SELECT ID, CASE ID WHEN 1 THEN JSON('${preciseJson}') WHEN 2 THEN JSON('null')
       WHEN 4 THEN JSON_OBJECT('a' VALUE RPAD('a', 3000, 'a'), 'b' VALUE RPAD('b', 3000, 'b') RETURNING JSON)
-      END PAYLOAD FROM PG_REPORTING.SAMPLES`);
+      END PAYLOAD, JSON('13812345678') JS_VALUE FROM PG_REPORTING.SAMPLES`);
   await admin.run('CREATE TABLE PG_REPORTING."0-invalid" (ID INT)');
   await admin.run('CREATE INDEX PG_REPORTING.REPORTING_PUBLIC_IDX ON PG_REPORTING.REPORTS (PARENT_REGION,LABEL)');
   await admin.run('CREATE INDEX PG_REPORTING.REPORTING_HIDDEN_IDX ON PG_REPORTING.REPORTS (PARENT_ID,SECRET)');
@@ -115,6 +123,8 @@ async function seed(admin: AdminSession, secret: string): Promise<void> {
   await admin.run(`CREATE USER MCP_WRITER IDENTIFIED BY "${secret}"`);
   await admin.run('GRANT CREATE SESSION TO MCP_WRITER');
   await admin.run('GRANT SELECT, UPDATE ON PG_REPORTING.REPORTS TO MCP_WRITER');
+  await admin.run("CREATE TABLE PG_REPORTING.EDITABLE (ID INT PRIMARY KEY, LABEL VARCHAR2(80) CHECK (LABEL <> 'forbidden'), VERSION INT NOT NULL) SEGMENT CREATION IMMEDIATE");
+  await admin.run('GRANT SELECT, INSERT, UPDATE, DELETE ON PG_REPORTING.EDITABLE TO MCP_WRITER');
   await admin.run('ALTER TABLE PG_REPORTING.REPORTS ADD "label" VARCHAR2(90)');
   await admin.run(addComment('"label"', hiddenComment));
   await admin.run(`CREATE TRIGGER MCP_LINGUISTIC_SESSION AFTER LOGON ON DATABASE
@@ -137,6 +147,8 @@ test('isolated Oracle exposes bounded read-only tools', { skip: !image, timeout:
   let transport: StdioClientTransport | undefined;
   let admin: AdminSession | undefined;
   let container: string | undefined;
+  let tunnel: Awaited<ReturnType<typeof sshFixture>> | undefined;
+  let serverTunnel: Awaited<ReturnType<typeof sshFixture>> | undefined;
   try {
     container = await docker(['run', '-d', '--pull=never', '--name', name, '--label', 'db-mcp.isolated-test=true',
       '--memory=3g', '--cpus=2', '-p', '127.0.0.1::' + nativePort, ...oracleTlsPorts, ...options, image]);
@@ -151,22 +163,48 @@ test('isolated Oracle exposes bounded read-only tools', { skip: !image, timeout:
     await seed(admin, secret);
     const tls = oracleTlsEnabled ? await setupOracleTls(dir, name, docker) : undefined;
 
+    if (tls) {
+      serverTunnel = await sshFixture({ port: tls.sources[0].port });
+      tunnel = await sshFixture({ port: tls.sources[1].port });
+    }
     const filename = path.join(dir, 'config.json');
     const base = { engine: 'oracle', host: '127.0.0.1', port, database, username: 'MCP_READER',
       passwordRef: 'env:DB_MCP_ORACLE_TEST_PASSWORD', tls: { mode: 'disabled' }, budgets: { maxRows: 12, maxConnections: 1 },
     };
+    const installer = await oracleAdmin(port, secret, 'FREEPDB1', true);
+    try {
+      await installer.run('CREATE USER DB_MCP_GUARD NO AUTHENTICATION');
+      await installer.run('GRANT SELECT ON SYS.DBA_TRIGGERS TO DB_MCP_GUARD');
+      await installer.run('GRANT SELECT ON SYS.DBA_CONSTRAINTS TO DB_MCP_GUARD');
+      const guard = await readFile(new URL('../../docs/oracle-write-guard.sql', import.meta.url), 'utf8');
+      await installer.run(guard.slice(guard.indexOf('CREATE OR REPLACE'), guard.lastIndexOf('/')).trim());
+      await installer.run('GRANT EXECUTE ON DB_MCP_GUARD.WRITE_ALLOWED TO MCP_WRITER');
+    } finally { await installer.close(); }
+    await t.test('Oracle versioned writes', () => verifySchemaWrites({
+      ...base, username: 'MCP_WRITER', passwordRef: undefined, password: secret,
+    }, 'PG_REPORTING', () => admin!.run('UPDATE PG_REPORTING.EDITABLE SET VERSION=9007199254740991 WHERE ID=12')));
     await t.test('concurrent ping, idle reload and reconnect', () => verifyIdlePing({ ...base, passwordRef: undefined, password: secret }));
     const raw = { ...base, access: { schemas: ['PG_REPORTING'], rawSql: true } };
     await writeFile(filename, JSON.stringify({ version: 4, instance: { name: 'oracle', environment: 'test' }, sources: [
       { ...base, id: 'reports', access: { schemas: ['PG_REPORTING'], tables: ['PG_REPORTING.PARENTS', 'PG_REPORTING.REPORTS'],
         columns: { 'PG_REPORTING.REPORTS': columns } } },
       { ...raw, id: 'raw' }, { ...raw, id: 'writer', username: 'MCP_WRITER' },
+      { ...base, id: 'discover', access: { discoverSchemas: true } },
+      { ...raw, id: 'masked', masking: { fields: ['LABEL'] }, healthCheckIntervalMs: 2000,
+        budgets: { ...base.budgets, idleTimeoutMs: 3000 } },
       { ...base, id: 'small', access: { schemas: ['PG_REPORTING'] }, budgets: { ...base.budgets, maxItemBytes: 1024 } },
+      ...(tls && serverTunnel ? [{ ...base, ...tls.sources[0], id: 'server_tunnel', host: 'db.example.org', database: 'FREEPDB1',
+        ssh: serverTunnel.config, sslServerCertDN: 'CN=localhost', access: { schemas: ['PG_REPORTING'], tables: ['PG_REPORTING.REPORT_VIEW'] },
+      }] : []),
+      ...(tls && tunnel ? ['CN=localhost', 'CN=wrong'].map((sslServerCertDN, index) => ({
+        ...base, ...tls.sources[1], id: index ? 'wrong_dn' : 'tunnel', host: 'db.example.org', database: 'FREEPDB1',
+        ssh: tunnel!.config, sslServerCertDN, access: { schemas: ['PG_REPORTING'], tables: ['PG_REPORTING.REPORT_VIEW'] },
+      })) : []),
       ...(tls?.sources ?? []).map(source => ({ ...base, ...source, database: 'FREEPDB1',
         access: { schemas: ['PG_REPORTING'], tables: ['PG_REPORTING.REPORT_VIEW'] } })),
     ] }), { mode: 0o600 });
     const entry = fileURLToPath(new URL('../index.js', import.meta.url));
-    const env = { DB_MCP_ORACLE_TEST_PASSWORD: secret, ...(tls && { NODE_EXTRA_CA_CERTS: tls.caFile }) };
+    const env = { DB_MCP_SSH_FIXTURE: 'fixture-ssh-password', DB_MCP_ORACLE_TEST_PASSWORD: secret, ...(tls && { NODE_EXTRA_CA_CERTS: tls.caFile }) };
     if (tls) {
       // Even the untrusted remote cases must pass the local checks before probing the listener.
       const check = await exec(process.execPath, [entry, '--config', filename, '--check'], { env });
@@ -200,6 +238,28 @@ test('isolated Oracle exposes bounded read-only tools', { skip: !image, timeout:
     };
     assert.deepEqual((await call('ping')).rows, [{ ok: true }]);
     assert.deepEqual((await call('list_schemas')).rows.map(row => row.schema), ['PG_REPORTING']);
+    await t.test('Oracle discovery respects owner type and live object grants even with linguistic comparisons', async () => {
+      const sourceId = 'discover';
+      const names = async () => (await call('list_schemas', { sourceId })).rows.map(row => row.schema);
+      const owners = await names();
+      assert.ok(owners.includes('PG_REPORTING'));
+      assert.ok(!owners.includes('SYS') && !owners.includes('SYSTEM'));
+      await call('select_rows', { sourceId, schema: 'SYS', table: 'DUAL' }, 'SCOPE_DENIED');
+      await call('list_tables', { sourceId, schema: 'pg_reporting' }, 'SCOPE_DENIED');
+      await call('select_rows', { sourceId, schema: 'PG_REPORTING', table: 'REPORT_UNGRANTED' }, 'SCOPE_DENIED');
+      const target = { sourceId, schema: 'PG_REPORTING', table: 'REPORTS' };
+      const keys = (await call('list_foreign_keys', target)).rows;
+      assert.ok(keys.some(row => row.name === 'FK_PARENT' && row.referencedSchema === 'PG_REPORTING'));
+      const archive = { sourceId, schema: 'MCP_ARCHIVE', table: 'OLD_IDS' };
+      assert.ok(!owners.includes('MCP_ARCHIVE'));
+      await call('select_rows', archive, 'SCOPE_DENIED');
+      await admin!.run('GRANT SELECT ON MCP_ARCHIVE.OLD_IDS TO MCP_READER');
+      assert.ok((await names()).includes('MCP_ARCHIVE'));
+      assert.deepEqual((await call('select_rows', archive)).rows, [{ ID: '9' }]);
+      await admin!.run('REVOKE SELECT ON MCP_ARCHIVE.OLD_IDS FROM MCP_READER');
+      assert.ok(!(await names()).includes('MCP_ARCHIVE'));
+      await call('select_rows', archive, 'SCOPE_DENIED');
+    });
     assert.deepEqual((await call('ping')).rows, [{ ok: true }]);
     const first = await call('list_tables', { database, limit: 1 });
     assert.deepEqual(first.rows.map(row => row.name), ['PARENTS']);
@@ -210,6 +270,17 @@ test('isolated Oracle exposes bounded read-only tools', { skip: !image, timeout:
     const metadata = (await call('describe_table', report)).rows;
     assert.deepEqual(metadata.map(row => row.name), columns);
     assert.equal(metadata.find(row => row.name === 'LABEL')?.comment, columnComment);
+    const batch = { tables: ['REPORTS', 'PARENTS'] };
+    const part = await call('describe_table', { ...batch, limit: 3 });
+    assert.ok(part.nextCursor);
+    const rest = await call('describe_table', { ...batch, cursor: part.nextCursor });
+    assert.equal(rest.truncated, false);
+    const parents = (await call('describe_table', { table: 'PARENTS' })).rows;
+    assert.deepEqual([...part.rows, ...rest.rows], [
+      ...parents.map(row => ({ kind: 'column', table: 'PARENTS', ...row })),
+      ...metadata.map(row => ({ kind: 'column', table: 'REPORTS', ...row })),
+    ]);
+    await call('describe_table', { tables: ['REPORTS', 'HIDDEN'] }, 'SCOPE_DENIED');
     const indexes = (await call('list_indexes', report)).rows;
     assert.deepEqual(indexes.find(row => row.name === 'REPORTING_PUBLIC_IDX')?.columns, ['PARENT_REGION', 'LABEL']);
     assert.ok(!indexes.some(row => row.name === 'REPORTING_HIDDEN_IDX'));
@@ -270,6 +341,7 @@ test('isolated Oracle exposes bounded read-only tools', { skip: !image, timeout:
       ['VARCHAR2(10 BYTE)', 'VARCHAR2(10 CHAR)', 'CHAR(4 BYTE)', 'NVARCHAR2(6)', 'RAW(16)', 'RAW(1000)', 'NUMBER(*,2)', 'NUMBER', 'FLOAT(32)']);
     const docs = await call('select_rows', { sourceId: 'raw', table: 'DOCS', orderBy: [{ field: 'ID', direction: 'asc' }] });
     assert.deepEqual(docs.rows.map(row => row.PAYLOAD), [preciseJson, 'null', null, JSON.stringify({ a: 'a'.repeat(3000), b: 'b'.repeat(3000) })]);
+    assert.equal(docs.rows[0].JS_VALUE, '13812345678');
     const oversized = await call('select_rows', { sourceId: 'small', table: 'DOCS', where: { ID: 4 } }, 'BUDGET_EXCEEDED');
     assert.equal(oversized.error?.details?.reason, 'item_too_large');
 
@@ -303,6 +375,22 @@ test('isolated Oracle exposes bounded read-only tools', { skip: !image, timeout:
     const previous = approvals.length;
     await call(tool, { sourceId: 'raw', sql: 'SELECT report_format(LABEL) FROM REPORTS' }, 'INVALID_ARGUMENT');
     assert.equal(approvals.length, previous);
+    await t.test('Oracle masks structured and native results across idle health checks and reconnects', async () => {
+      const sourceId = 'masked';
+      const expected = [{ ID: '1', LABEL: '[REDACTED]' }];
+      const query = { sourceId, table: 'REPORTS', columns: ['ID', 'LABEL'], where: { ID: 1 } };
+      const scalar = await call('select_rows', { sourceId, table: 'DOCS', columns: ['JS_VALUE'], where: { ID: 1 } });
+      assert.equal(JSON.parse(String(scalar.rows[0].JS_VALUE)), '138****5678');
+      await call(tool, { sourceId, sql: 'SELECT JS_VALUE FROM DOCS' }, 'SCOPE_DENIED');
+      assert.deepEqual((await call('select_rows', query)).rows, expected);
+      assert.deepEqual((await call(tool, { sourceId, sql: 'SELECT id, label FROM reports WHERE id = :1', params: [1] })).rows, expected);
+      await pause(3500);
+      const { content } = await client.callTool({ name: 'list_sources', arguments: {} });
+      assert.ok(Array.isArray(content) && content[0]?.type === 'text');
+      const status: Array<{ id: string; status: string }> = JSON.parse(content[0].text).sources;
+      assert.equal(status.find(source => source.id === sourceId)?.status, 'disconnected');
+      assert.deepEqual((await call('select_rows', query)).rows, expected);
+    });
     await t.test('Oracle verifies server-only TCPS and mandatory mutual TLS', {
       skip: tls ? false : 'Set DB_MCP_ORAPKI or DB_MCP_ORACLE_PKI_JAR to create Oracle listener wallets',
     }, async () => {
@@ -313,6 +401,10 @@ test('isolated Oracle exposes bounded read-only tools', { skip: !image, timeout:
       assert.deepEqual((await protocol('mutual')).rows, [{ PROTOCOL: 'tcps' }]);
       assert.deepEqual((await call('ping', { sourceId: 'mutual' })).rows, [{ ok: true }]);
       assert.deepEqual((await protocol('separate')).rows, [{ PROTOCOL: 'tcps' }]);
+      assert.deepEqual((await protocol('server_tunnel')).rows, [{ PROTOCOL: 'tcps' }]);
+      assert.deepEqual((await protocol('tunnel')).rows, [{ PROTOCOL: 'tcps' }]);
+      assert.ok(tunnel!.targets.some(target => target.destIP === 'db.example.org'));
+      await protocol('wrong_dn', 'DATABASE_TLS_INVALID');
       await protocol('missing', 'DATABASE_TLS_INVALID');
       await protocol('untrusted', 'DATABASE_TLS_INVALID');
       await protocol('outsider', 'DATABASE_TLS_INVALID');
@@ -320,6 +412,7 @@ test('isolated Oracle exposes bounded read-only tools', { skip: !image, timeout:
     });
   } finally {
     await Promise.allSettled([client.close(), transport?.close(), admin?.close()]);
+    await Promise.all([tunnel?.close(), serverTunnel?.close()]);
     try { if (container) await docker(['rm', '-fv', container]); }
     finally { await rm(dir, { recursive: true, force: true }); }
   }

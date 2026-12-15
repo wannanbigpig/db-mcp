@@ -1,6 +1,6 @@
 import type { SourceConfig } from '../config/v2.js';
 import { SafeError } from './errors.js';
-import { ListProgress, ListRow, OversizedItem } from './pagination.js';
+import { ListProgress, ListRow, ReadByteLimit } from './pagination.js';
 import type { ReadPlan } from './policy.js';
 import type { ReadAdapter } from './sources.js';
 import { sourceAllows } from './tool-catalog.js';
@@ -25,7 +25,7 @@ export function tableDescriptionSections(source: SourceConfig, include: readonly
 // Wrap the existing catalog streams so one signed cursor, deadline and byte budget
 // cover every section, including Oracle pages containing only filtered entries.
 export async function* readTableDescription(adapter: ReadAdapter, plan: ReadPlan, selected: Section[],
-  engine: SourceConfig['engine'], signal: AbortSignal): AsyncIterable<ListRow | ListProgress | OversizedItem> {
+  engine: SourceConfig['engine'], signal: AbortSignal): AsyncIterable<ListRow | ListProgress | ReadByteLimit> {
   const [start, offset] = Array.isArray(plan.position) ? plan.position : [selected[0].kind, 0];
   let returned = 0;
   for (const section of selected.slice(selected.findIndex(section => section.kind === start))) {
@@ -38,7 +38,7 @@ export async function* readTableDescription(adapter: ReadAdapter, plan: ReadPlan
     if (section.kind === 'table' && position > 0) continue;
     const limit = section.kind === 'table' ? 1 : Math.max(1, plan.limit - returned);
     for await (const item of adapter.read({ ...plan, tool: section.tool, limit, position }, signal)) {
-      if (item instanceof OversizedItem) { yield item; return; }
+      if (item instanceof ReadByteLimit) { yield item; return; }
       if (!(item instanceof ListRow || item instanceof ListProgress) || typeof item.next !== 'number') {
         throw new Error('Expected a paginated SQL catalog row');
       }

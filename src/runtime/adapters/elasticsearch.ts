@@ -47,7 +47,8 @@ function searchBody(plan: ReadPlan, timeout: number) {
   }
   const match = plan.elastic?.match;
   const must = match ? [{ match: { [match.field]: match.text } }] : [];
-  const base = { timeout: timeout + 'ms', query: { bool: { must, filter, must_not } } };
+  const native = plan.nativeQuery?.engine === 'elasticsearch' ? plan.nativeQuery.query : undefined;
+  const base = { timeout: timeout + 'ms', query: native ?? { bool: { must, filter, must_not } } };
   if (plan.tool === 'es_count') return { ...base, size: 0, track_total_hits: true };
   if (plan.tool === 'es_aggregate') return { ...base, size: 0, track_total_hits: false,
     aggs: { groups: { terms: { field: plan.elastic?.field, size: plan.limit, show_term_doc_count_error: true } } } };
@@ -147,6 +148,22 @@ export class ElasticsearchReadAdapter implements ReadAdapter {
       }
       const target = plan.target!;
       await this.indices(signal, target);
+      if (plan.nativeQuery?.engine === 'elasticsearch' && plan.nativeQuery.sql) {
+        const { text, params } = plan.nativeQuery.sql;
+        const result = await this.http.query('/_sql?format=json', signal, {
+          query: text, params, fetch_size: plan.limit + 1, request_timeout: time + 'ms', page_timeout: time + 'ms',
+        });
+        // SQL is already bounded by LIMIT. Never retain or expose server cursors.
+        if (result.cursor) await this.http.query('/_sql/close', signal, { cursor: result.cursor });
+        const names = records(result.columns).map(col => col.name);
+        if (!names.length || names.some(name => typeof name !== 'string') || !Array.isArray(result.rows)) throw rejected();
+        if (new Set(names).size !== names.length) throw new SafeError('INVALID_ARGUMENT', { reason: 'duplicate_result_columns', path: '$.sql' });
+        for (const values of result.rows) {
+          if (!Array.isArray(values) || values.length !== names.length) throw rejected();
+          yield Object.fromEntries(names.map((name, i) => [String(name), values[i]]));
+        }
+        return;
+      }
       if (plan.tool === 'es_describe_index') {
         const { settings, mappings } = await this.metadata(target, signal);
         yield* page(mappingRows(target, settings, mappings, plan.fields), plan);

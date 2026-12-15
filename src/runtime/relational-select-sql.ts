@@ -29,12 +29,12 @@ export function quotePostgresIdentifier(name: string): string {
 
 export type NativeDialect = 'oracle' | 'clickhouse';
 
-function tokenize(sql: string, dialect?: NativeDialect): Token[] {
+function tokenize(sql: string, dialect?: NativeDialect | 'elasticsearch'): Token[] {
   if (Buffer.byteLength(sql) > 16384 || Buffer.from(sql).toString('utf8') !== sql) unsupported();
   // PostgreSQL's standard string mode is pinned by the connection. Reject all
   // other forms of quoting, comments and user-defined operator syntax.
   const pattern = /(?<space>[ \t\r\n]+)|(?<identifier>"(?:[^"\\\x00-\x1f\x7f]|"")+")|(?<string>'(?:[^'\\\x00-\x1f\x7f]|'')*')|(?<word>[A-Za-z_][A-Za-z0-9_$]*)|(?<parameter>\$[1-9][0-9]{0,2})|(?<number>[0-9]+(?:\.[0-9]+)?(?:[eE][+-]?[0-9]+)?)|<=|>=|<>|!=|[.,()*+/%=;<>-]/y;
-  const nativeToken = dialect === 'oracle' ? /:[1-9][0-9]{0,2}/y :
+  const nativeToken = dialect === 'elasticsearch' ? /\?/y : dialect === 'oracle' ? /:[1-9][0-9]{0,2}/y :
     /`[A-Za-z_][A-Za-z0-9_$]{0,62}`|\{p[1-9][0-9]{0,2}:(?:Nullable\((?:String|Bool|U?Int(?:8|16|32|64)|Float(?:32|64)|Date|DateTime|UUID)\)|String|Bool|U?Int(?:8|16|32|64)|Float(?:32|64)|Date|DateTime|UUID)\}/y;
   const tokens: Token[] = [];
   let depth = 0;
@@ -78,7 +78,7 @@ class SelectParser {
   private i = 0;
 
   constructor(private readonly sql: string, private readonly defaultSchema: string, private readonly allowedSchemas: readonly string[],
-    private readonly dialect: 'postgres' | NativeDialect = 'postgres') {
+    private readonly dialect: 'postgres' | 'elasticsearch' | NativeDialect = 'postgres') {
     if (Buffer.byteLength(sql) > (dialect === 'postgres' ? 8192 : 16384) || !allowedSchemas.includes(defaultSchema)) unsupported();
     this.tokens = tokenize(sql);
   }
@@ -89,7 +89,7 @@ class SelectParser {
     this.list(() => this.projection());
     this.expect('FROM');
     this.relation();
-    while (this.join()) {}
+    if (this.dialect !== 'elasticsearch') while (this.join()) {}
     if (this.take('WHERE')) this.expression();
     if (this.take('GROUP')) {
       this.expect('BY');
@@ -150,7 +150,7 @@ class SelectParser {
     const token = this.current;
     if (!this.isIdentifier(token)) unsupported();
     const value = this.name(token);
-    if (Buffer.byteLength(value) > 63) unsupported();
+    if (Buffer.byteLength(value) > (this.dialect === 'elasticsearch' ? 255 : 63)) unsupported();
     this.i++;
     return token;
   }
@@ -177,6 +177,12 @@ class SelectParser {
 
   private relation(): void {
     const first = this.identifier();
+    if (this.dialect === 'elasticsearch') {
+      if (this.name(first) !== this.defaultSchema) unsupported();
+      this.edits.push({ start: first.start, end: first.end, text: quotePostgresIdentifier(this.defaultSchema) });
+      this.tableAliases.add(this.alias() ?? this.defaultSchema);
+      return;
+    }
     const second = this.take('.') ? this.identifier() : undefined;
     const schema = second ? this.name(first) : this.defaultSchema;
     const table = this.name(second ?? first);
@@ -276,7 +282,9 @@ class SelectParser {
       this.identifier();
     } else if (this.take('(')) {
       if (token.kind !== 'word' || !aggregateFunctions.has(token.text)) unsupported();
-      this.edits.push({ start: token.start, end: token.end, text: 'pg_catalog.' + token.text.toLowerCase() });
+      if (this.dialect !== 'elasticsearch') {
+        this.edits.push({ start: token.start, end: token.end, text: 'pg_catalog.' + token.text.toLowerCase() });
+      }
       if (token.text !== 'COUNT' || !this.take('*')) {
         this.take('DISTINCT');
         this.expression();
@@ -291,6 +299,19 @@ class SelectParser {
     this.i++;
     return Number(token.text);
   }
+}
+
+// Elasticsearch SQL shares the SELECT grammar but has one concrete index,
+// positional question marks and no PostgreSQL schema or inheritance syntax.
+export function compileElasticSelect(sql: string, index: string, params: PostgresSqlValue[], limit: number) {
+  let count = 0;
+  const tokens = tokenize(sql, 'elasticsearch').map(token =>
+    token.kind === 'parameter' ? '$' + ++count : sql.slice(token.start, token.end));
+  if (count !== params.length) throw new SafeError('INVALID_ARGUMENT', { reason: 'invalid_sql_params', path: '$.params' });
+  const parsed = new SelectParser(tokens.join(' '), index, [index], 'elasticsearch').parse(limit);
+  let text = parsed.text;
+  for (const { start, end } of parsed.placeholderOffsets.reverse()) text = text.slice(0, start) + '?' + text.slice(end);
+  return { text, params };
 }
 
 export function parsePostgresSelectSql(sql: string, paramCount: number, limit: number, defaultSchema: string, allowedSchemas: readonly string[]) {

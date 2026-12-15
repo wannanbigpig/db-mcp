@@ -2,6 +2,11 @@
 export const oracleIdentifierKey = (expression: string) => `NLSSORT(${expression},'NLS_SORT=BINARY')`;
 const oracleSameIdentifier = (left: string, right: string) => `${oracleIdentifierKey(left)}=${oracleIdentifierKey(right)}`;
 
+// ALL_TAB_* includes Oracle-maintained objects granted to PUBLIC. Consult the
+// dictionary in the same read-only transaction as every discovered owner.
+export const oracleUserSchema = (owner: string) => `EXISTS (SELECT 1 FROM SYS.ALL_USERS u
+  WHERE u.ORACLE_MAINTAINED='N' AND ${oracleSameIdentifier('u.USERNAME', owner)})`;
+
 // Honor table SELECT grants, including enabled roles and PUBLIC, before
 // publishing metadata from the ALL_* dictionary views.
 const canRead = (owner: string, table: string) => `(${oracleSameIdentifier(owner, 'USER')} OR EXISTS (

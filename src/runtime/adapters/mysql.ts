@@ -1,6 +1,7 @@
-import mysql, { type Connection, type ConnectionOptions, type ExecuteValues, type RowDataPacket, type ResultSetHeader } from 'mysql2';
+import mysql, { type Connection, type ConnectionOptions, type ExecuteValues, type FieldPacket, type RowDataPacket, type ResultSetHeader } from 'mysql2';
 import type { Duplex, Readable } from 'node:stream';
 import type { ReadPlan } from '../policy.js';
+import { markJsonColumns } from '../masking.js';
 import { ListRow, supportsPagination } from '../pagination.js';
 import { mysqlIdentifierPattern } from '../tool-catalog.js';
 import { databaseDenied, databaseKey, mysqlDatabaseDiscoveryPattern } from '../database-scope.js';
@@ -301,6 +302,18 @@ export class MysqlReadAdapter implements ReadAdapter {
         }
         // The binary tiebreaker keeps case variants in a repeatable order.
         sql += ' ORDER BY TABLE_NAME, CAST(TABLE_NAME AS BINARY)';
+      } else if (plan.tool === 'describe_table' && plan.batch) {
+        params.push(database);
+        const filters = plan.batch.map(({ table, fields }) => {
+          params.push(table, ...(fields ?? []));
+          const columns = fields ? ' AND ' + binary('c.COLUMN_NAME') + ' IN (' + boundNames(fields) + ')' : '';
+          return '(' + exact('c.TABLE_NAME', '?') + columns + ')';
+        });
+        sql = `SELECT /*+ MAX_EXECUTION_TIME(${timeout}) */ c.TABLE_NAME AS \`table\`, c.COLUMN_NAME AS name, ` +
+          "c.COLUMN_TYPE AS type, c.IS_NULLABLE AS nullable, NULLIF(c.COLUMN_COMMENT, '') AS comment " +
+          'FROM information_schema.COLUMNS AS c WHERE ' + exact('c.TABLE_SCHEMA', '?') +
+          ' AND ' + selectable('c') + ' AND (' + filters.join(' OR ') + ')' +
+          ' ORDER BY ' + binary('c.TABLE_NAME') + ', c.ORDINAL_POSITION';
       } else if (plan.tool === 'describe_table') {
         sql = `SELECT /*+ MAX_EXECUTION_TIME(${timeout}) */ c.COLUMN_NAME AS name, c.COLUMN_TYPE AS type, c.IS_NULLABLE AS nullable, ` +
           `NULLIF(c.COLUMN_COMMENT, '') AS comment FROM information_schema.COLUMNS AS c WHERE ` +
@@ -375,8 +388,13 @@ export class MysqlReadAdapter implements ReadAdapter {
       const options = { sql, rowsAsArray: true, disableEval: true };
       const command = connection.execute(options, params);
       let names: string[] = [];
-      command.on('fields', (fields: Array<{ name: string }>) => {
+      let jsonColumns: Set<string> | undefined;
+      command.on('fields', (fields: FieldPacket[]) => {
         names = fields.map(field => field.name);
+        if (this.source.masking) {
+          jsonColumns = new Set(fields.filter(field => field.columnType === mysql.Types.JSON ||
+            field.extendedFormat?.toLowerCase() === 'json').map(field => field.name));
+        }
         if (mysqlSql && new Set(names).size !== names.length) {
           stream?.destroy(new SafeError('INVALID_ARGUMENT', { reason: 'duplicate_result_columns', path: '$.sql' }));
         }
@@ -389,6 +407,7 @@ export class MysqlReadAdapter implements ReadAdapter {
         for await (const row of stream as AsyncIterable<unknown[]>) {
           check(signal);
           const value = Object.fromEntries(names.map((name, index) => [name, row[index]]));
+          if (jsonColumns?.size) markJsonColumns(value, jsonColumns);
           if (grouped) {
             if (group && group.name !== value.name) yield new ListRow(group, ++next);
             if (!group || group.name !== value.name) {
