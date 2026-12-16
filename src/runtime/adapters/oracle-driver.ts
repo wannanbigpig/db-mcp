@@ -7,7 +7,6 @@ import type { TunnelEndpoint } from '../ssh-tunnel.js';
 export type OracleOptions = TlsMaterial & { password: string; endpoint?: TunnelEndpoint };
 export interface OracleConnection {
   query(sql: string, values: readonly unknown[], signal: AbortSignal, result?: 'structured' | 'native'): AsyncIterable<Record<string, unknown>>;
-  oracleMajorVersion: number;
   executeControl(sql: string, signal: AbortSignal): Promise<void>;
   close(): Promise<void>;
 }
@@ -140,7 +139,6 @@ export async function openOracle(source: Source, options: OracleOptions, signal:
   try { signal.throwIfAborted(); await conn.execute('SET TRANSACTION READ ONLY'); }
   catch (error) { await conn.close(); throw error; }
   return {
-    oracleMajorVersion: Number.parseInt(conn.oracleServerVersionString, 10),
     async executeControl(sql, request) {
       request.throwIfAborted();
       const abort = () => { void conn.break().catch(() => {}); };

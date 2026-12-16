@@ -113,7 +113,7 @@ Structured MySQL queries use [`EXPLAIN FORMAT=TRADITIONAL`](https://dev.mysql.co
 
 ### Native SQL estimated plans
 
-Use a [dedicated reader](CONFIGURATION.en.md#native-sql) with both `mysql_explain` and `mysql_select_raw_sql` in `enabledTools`. Supply one supported `SELECT` with or without an `EXPLAIN` prefix. Each request needs approval of the full preview. The tool rejects `EXPLAIN ANALYZE`, writes and multiple statements. Oracle [EXPLAIN PLAN](https://docs.oracle.com/en/database/oracle/oracle-database/19/sqlrf/EXPLAIN-PLAN.html) stores plan rows in a table, so this tool excludes Oracle.
+Use a [read-only MCP source](CONFIGURATION.en.md#native-sql) with both `mysql_explain` and `mysql_select_raw_sql` in `enabledTools`. Supply one supported `SELECT` with or without an `EXPLAIN` prefix. Each request needs approval of the full preview. The tool rejects `EXPLAIN ANALYZE`, writes and multiple statements. Oracle [EXPLAIN PLAN](https://docs.oracle.com/en/database/oracle/oracle-database/19/sqlrf/EXPLAIN-PLAN.html) stores plan rows in a table, so this tool excludes Oracle.
 
 | Engine | `format` values, default first | Example prefix |
 | --- | --- | --- |
@@ -140,7 +140,7 @@ This example uses MySQL.
 
 ### Native read-only SQL
 
-Use a dedicated reader with `access.rawSql: true`, `access.readScope: "database"` and no `writes`. Add `mysql_select_raw_sql` to any explicit tool allowlist. See the [configuration guide](CONFIGURATION.en.md) for engine-specific grants.
+Use a read-only MCP source with `access.rawSql: true`, `access.readScope: "database"` and no `writes`. Add `mysql_select_raw_sql` to any explicit tool allowlist. Only a single supported `SELECT` is accepted, even if the account has write access. See the [configuration guide](CONFIGURATION.en.md#native-sql) for engine-specific requirements.
 
 | Engine | Placeholder |
 | --- | --- |

@@ -569,8 +569,8 @@ test('isolated real databases: TLS, native read-only grants, scopes, bounded dat
           await mysqlAdmin!.execute('INSERT INTO ' + database + '.entries VALUES (1, ?)', [name]);
         }
 
-        const unsafeAccounts = [
-          { username: 'native_sql_dml', grant: 'INSERT ON test.native_sql_groups' },
+        const mixedAccounts = [
+          { username: 'native_sql_dml', grant: 'INSERT, UPDATE, DELETE ON test.native_sql_groups' },
           { username: 'native_sql_file', grant: 'FILE ON *.*' },
           { username: 'native_sql_role', grant: "'native_sql_fixture_role'@'%'" },
           { username: 'native_sql_delegate', grant: 'SELECT ON test.native_sql_groups', option: ' WITH GRANT OPTION' },
@@ -578,7 +578,7 @@ test('isolated real databases: TLS, native read-only grants, scopes, bounded dat
         const reader = 'native_sql_reader';
         const globalReader = 'native_sql_global';
         const partialReader = 'native_sql_partial';
-        const usernames = [reader, globalReader, partialReader, ...unsafeAccounts.map(account => account.username)];
+        const usernames = [reader, globalReader, partialReader, ...mixedAccounts.map(account => account.username)];
         for (const username of usernames) {
           const account = mysql.escape(username) + "@'%'";
           await mysqlAdmin!.query('CREATE USER ' + account + ' IDENTIFIED BY ?', [secret]);
@@ -590,7 +590,7 @@ test('isolated real databases: TLS, native read-only grants, scopes, bounded dat
         await mysqlAdmin!.query("GRANT SELECT (label) ON test.native_sql_groups TO 'native_sql_reader'@'%'");
         await mysqlAdmin!.query("GRANT SELECT ON *.* TO 'native_sql_global'@'%'");
         await mysqlAdmin!.query("GRANT SELECT ON *.* TO 'native_sql_partial'@'%'");
-        for (const { username, grant, option = '' } of unsafeAccounts) {
+        for (const { username, grant, option = '' } of mixedAccounts) {
           await mysqlAdmin!.query('GRANT ' + grant + ' TO ' + mysql.escape(username) + "@'%'" + option);
         }
 
@@ -732,12 +732,33 @@ test('isolated real databases: TLS, native read-only grants, scopes, bounded dat
           assert.equal(approvals.length, approvalCountBeforeInvalidSql);
           await run(tool, { sourceId: reader, sql: 'SELECT id AS duplicate_label, id AS duplicate_label FROM native_sql_entries' },
             'INVALID_ARGUMENT', 'duplicate_result_columns');
-          for (const { username, grant } of unsafeAccounts) {
-            const rejected = await run(tool, { sourceId: username, sql: 'SELECT id FROM native_sql_groups' }, 'SCOPE_DENIED', 'unsafe_mysql_grants');
-            assert.ok(!JSON.stringify(rejected).includes(grant));
-            await run('mysql_explain', { sourceId: username, sql: 'SELECT id FROM native_sql_groups' }, 'SCOPE_DENIED', 'unsafe_mysql_grants');
+          for (const { username: sourceId } of mixedAccounts) {
+            const query = 'SELECT id FROM native_sql_groups WHERE id = 1';
+            assert.deepEqual((await run(tool, { sourceId, sql: query })).rows, [{ id: 1 }]);
+            const locking = query + ' LIMIT 1 FOR UPDATE SKIP LOCKED';
+            const plan = await run('mysql_explain', { sourceId, sql: locking });
+            assert.equal(plan.rows[0].table, 'native_sql_groups');
+            checkApproval({ sourceId, database: 'test', sql: 'EXPLAIN FORMAT=TRADITIONAL ' + locking });
           }
-          const sensitiveAuditValues = [secret, privateValue, privateParameter, sql, groupedApprovalSql, ...unsafeAccounts.map(account => account.grant)];
+          const sourceId = 'native_sql_dml';
+          const beforeWrites = approvals.length;
+          for (const sql of [
+            "INSERT INTO native_sql_groups VALUES (3, 'new')", "UPDATE native_sql_groups SET label = 'changed'",
+            'DELETE FROM native_sql_groups', 'SELECT 1; DELETE FROM native_sql_groups',
+            'EXPLAIN ANALYZE SELECT id FROM native_sql_groups',
+          ]) {
+            for (const name of [tool, 'mysql_explain']) await run(name, { sourceId, sql }, 'INVALID_ARGUMENT', 'unsupported_sql');
+          }
+          await run(tool, { sourceId, sql: 'SELECT id FROM native_sql_groups FOR UPDATE' }, 'INVALID_ARGUMENT', 'unsupported_sql');
+          assert.equal(approvals.length, beforeWrites);
+          for (const name of [tool, 'mysql_explain']) {
+            const input = { sourceId, sql: 'SELECT id FROM native_sql_groups' };
+            checkResult(await application.call(name, input, undefined, async () => 'decline'), 'APPROVAL_DENIED');
+            await run(name, { sourceId, sql: 'SELECT id FROM native_sql_private_entries' }, 'SOURCE_UNAVAILABLE', 'query_rejected');
+          }
+          const [unchanged] = await mysqlAdmin!.query('SELECT id, label FROM test.native_sql_groups ORDER BY id');
+          assert.deepEqual(unchanged, [{ id: 1, label: 'first' }, { id: 2, label: 'second' }]);
+          const sensitiveAuditValues = [secret, privateValue, privateParameter, sql, groupedApprovalSql, ...mixedAccounts.map(account => account.grant)];
           assert.ok(audit.every(event => sensitiveAuditValues.every(value => !event.includes(value))));
         } finally { await target.close(); }
       });

@@ -12,43 +12,10 @@ import { abortable, check, digest, quote, versionOf, type EngineSource } from '.
 
 type MysqlSource = EngineSource<'mysql' | 'mariadb'>;
 
-// SHOW GRANTS (without FOR) also includes MySQL's mandatory roles. Accept only
-// direct SELECT grants, SELECT-only partial revokes and implicit global USAGE.
-const privilegeRecipient = / (TO|FROM) `(?:[^`]|``)*`@`(?:[^`]|``)*`$/u;
-// MySQL repeats SELECT when a table-level grant and column grants coexist.
-const selectTableGrant = /^GRANT SELECT(?:(?:, SELECT)? \(`(?:[^`]|``)+`(?:, `(?:[^`]|``)+`)*\))? ON `(?:[^`]|``)+`\.`(?:[^`]|``)+`$/u;
-const selectDatabaseGrant = /^GRANT SELECT ON `(?:[^`]|``)+`\.\*$/u;
-const selectRevoke = /^REVOKE SELECT ON `(?:[^`]|``)+`\.\*$/u;
-
 async function readGrants(connection: Connection, timeout: number, signal: AbortSignal) {
   const options = { sql: 'SHOW GRANTS', rowsAsArray: true, disableEval: true, timeout };
   const [rows] = await abortable(connection.promise().query<RowDataPacket[][]>(options), signal);
   return rows;
-}
-
-// MariaDB includes the authentication clause in SHOW GRANTS for the current
-// user. Only strip known authentication, TLS and resource restrictions.
-// Role grants, grant options and any unrecognized clauses still fail closed.
-const mariaResourceLimits = / WITH(?: MAX_(?:QUERIES_PER_HOUR|UPDATES_PER_HOUR|CONNECTIONS_PER_HOUR|USER_CONNECTIONS|STATEMENT_TIME) \d+(?:\.\d+)?)+$/u;
-const mariaAuthSuffix = /(?: IDENTIFIED BY PASSWORD '\*[A-F0-9]{40}')?(?: REQUIRE (?:SSL|X509))?$/u;
-
-async function requireNativeReadGrants(connection: Connection, timeout: number, signal: AbortSignal, maria: boolean) {
-  const rows = await readGrants(connection, timeout, signal);
-  let hasSelect = false;
-  const allowed = rows.every(row => {
-    const line: unknown = row[0];
-    if (typeof line !== 'string') return false;
-    const grant = maria ? line.replace(mariaResourceLimits, '').replace(mariaAuthSuffix, '') : line;
-    const recipient = privilegeRecipient.exec(grant);
-    if (!recipient) return false;
-    const privilege = grant.slice(0, recipient.index);
-    if (recipient[1] === 'FROM') return selectRevoke.test(privilege);
-    if (privilege === 'GRANT USAGE ON *.*') return true;
-    if (privilege !== 'GRANT SELECT ON *.*' && !selectDatabaseGrant.test(privilege) && !selectTableGrant.test(privilege)) return false;
-    hasSelect = true;
-    return true;
-  });
-  if (!allowed || !hasSelect) throw new SafeError('SCOPE_DENIED', { reason: 'unsafe_mysql_grants' });
 }
 
 const mysqlColumnPrivilege = /(?:SELECT|INSERT|UPDATE|REFERENCES) \(`(?:[^`]|``)+`(?:, `(?:[^`]|``)+`)*\)/gu;
@@ -251,13 +218,10 @@ export class MysqlReadAdapter implements ReadAdapter {
         yield { ok: true };
         return;
       }
-      if (mysqlSql) {
-        await requireNativeReadGrants(connection, timeout, signal, this.source.engine === 'mariadb');
-        if (this.source.engine === 'mysql') {
-          await abortable(connection.promise().query({ sql: 'SET SESSION max_execution_time = ' + timeout, timeout }), signal);
-        }
+      if (mysqlSql && this.source.engine === 'mysql') {
+        await abortable(connection.promise().query({ sql: 'SET SESSION max_execution_time = ' + timeout, timeout }), signal);
       }
-      // A read-only transaction supplements, but never replaces, the provisioned read-only account.
+      // Structured reads and compiled SELECT/EXPLAIN use the same fresh read-only transaction.
       await abortable(connection.promise().query({ sql: 'SET SESSION TRANSACTION READ ONLY', timeout }), signal);
       await abortable(connection.promise().query({ sql: 'START TRANSACTION READ ONLY', timeout }), signal);
       check(signal);

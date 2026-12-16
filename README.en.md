@@ -7,7 +7,7 @@
 </p>
 
 <p align="center">
-  <a href="https://www.npmjs.com/package/@wannanbigpig/db-mcp/v/4.4.0"><img alt="npm 4.4.0" src="https://img.shields.io/badge/npm-4.4.0-CB3837?style=flat-square"></a>
+  <a href="https://www.npmjs.com/package/@wannanbigpig/db-mcp/v/4.4.1"><img alt="npm 4.4.1" src="https://img.shields.io/badge/npm-4.4.1-CB3837?style=flat-square"></a>
   <a href="https://nodejs.org/"><img alt="Node.js 22+" src="https://img.shields.io/badge/node-%3E%3D22-417E38?style=flat-square"></a>
   <a href="LICENSE"><img alt="MIT" src="https://img.shields.io/badge/license-MIT-1F6F8B?style=flat-square"></a>
 </p>
@@ -53,18 +53,18 @@ You need Node.js 22+ and npm. We recommend Node.js 24+ for SQLite. If you alread
 Run the wizard in a macOS or Linux terminal. Choose a database, provide connection details and select what the app can read.
 
 ```bash
-npx --yes @wannanbigpig/db-mcp@4.4.0 --setup
+npx --yes @wannanbigpig/db-mcp@4.4.1 --setup
 ```
 
 The wizard prints two absolute paths. `config.json` holds the data source settings and `client.json` contains the launch command. For Windows, multiple sources or an alternative to the Chinese prompts, use [manual configuration](docs/CONFIGURATION.en.md#manual-configuration).
 
 <details>
-<summary>Getting <code>ETARGET</code> for 4.4.0?</summary>
+<summary>Getting <code>ETARGET</code> for 4.4.1?</summary>
 
 If your npm mirror has not synced this version, use the public npm registry for this command.
 
 ```bash
-npx --yes --registry=https://registry.npmjs.org @wannanbigpig/db-mcp@4.4.0 --setup
+npx --yes --registry=https://registry.npmjs.org @wannanbigpig/db-mcp@4.4.1 --setup
 ```
 
 If your AI app uses the same mirror, add `"--registry=https://registry.npmjs.org"` after `"--yes"` in the `args` array in step 2. This leaves your global npm settings unchanged.
@@ -78,7 +78,7 @@ If your AI app uses the same mirror, add `"--registry=https://registry.npmjs.org
 ```toml
 [mcp_servers.db-mcp]
 command = "npx"
-args = ["--yes", "@wannanbigpig/db-mcp@4.4.0", "--config", "/absolute/path/db-mcp/config.json"]
+args = ["--yes", "@wannanbigpig/db-mcp@4.4.1", "--config", "/absolute/path/db-mcp/config.json"]
 ```
 
 **Claude Desktop, Cursor and other apps that use `mcpServers`** — Copy the `db-mcp` entry from `client.json` into your existing `mcpServers` object. Keep your other servers. You can also use the [full JSON example](docs/CONFIGURATION.en.md#json-clients).

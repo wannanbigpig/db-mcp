@@ -23,12 +23,6 @@ const identifierPattern = '^[A-Za-z_][A-Za-z0-9_$]{0,62}$';
 const rawDatabaseEngines = new Set(['Atomic', 'Ordinary']);
 const rawTableEngines = new Set(['MergeTree', 'ReplacingMergeTree', 'SummingMergeTree', 'AggregatingMergeTree',
   'CollapsingMergeTree', 'VersionedCollapsingMergeTree', 'Memory', 'Log', 'TinyLog', 'StripeLog']);
-// SHOW GRANTS serializes assigned roles and grant options separately from
-// directly granted privileges. Only accept the SELECT form and safe scopes.
-const grantName = /(?:[A-Za-z_][A-Za-z0-9_$]*|`(?:[^`\\\r\n]|\\[^\r\n])+`)/u.source;
-const grantObject = `(?:${grantName}|\\*)`;
-const directSelectGrant = new RegExp(`^GRANT SELECT(?:\\(${grantName}(?:, ${grantName})*\\))? ON ` +
-  `${grantObject}\\.${grantObject} TO ${grantName}$`, 'u');
 
 function catalogQuery(plan: ReadPlan, source: EngineSource<'clickhouse'>, offset: number): Query {
   const query_params: Record<string, unknown> = { schema: source.database, limit: plan.limit + 1, offset };
@@ -239,11 +233,6 @@ export class ClickHouseReadAdapter implements ReadAdapter {
 
   private async authorizeNative(plan: NonNullable<ReadPlan['relationalSql']>, signal: AbortSignal): Promise<void> {
     if (!this.source.access.rawSql || this.source.access.readScope !== 'database') throw new SafeError('SCOPE_DENIED');
-    const grants = await this.nativeMetadata('SHOW GRANTS', signal);
-    if (!grants.length || !grants.every(({ GRANTS }) => typeof GRANTS === 'string' && directSelectGrant.test(GRANTS))) {
-      throw new SafeError('SCOPE_DENIED', { reason: 'unsafe_clickhouse_grants' });
-    }
-
     const denied = () => new SafeError('SCOPE_DENIED', { reason: 'unsupported_clickhouse_relation', path: '$.sql' });
     for (const { schema, table } of plan.relations) {
       if (schema !== this.source.database || !postgresIdentifierPattern.test(schema) || !postgresIdentifierPattern.test(table)) throw denied();

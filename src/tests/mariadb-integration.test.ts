@@ -98,7 +98,7 @@ test('isolated MariaDB: shared tools, TLS/SSH, native grants and versioned write
           { ...source, id: 'masked', access, masking: { fields: ['label'] }, schemaCache: {}, healthCheckIntervalMs: 2000 },
           { ...source, id: 'via_ssh', ssh: ssh.config, access: { rawSql: true } },
           { ...source, id: 'partial', username: 'partial', access: { rawSql: true } },
-          { ...source, id: 'unsafe_raw', username: 'writer', access: { rawSql: true } },
+          { ...source, id: 'writer_readonly', username: 'writer', access: { rawSql: true } },
           { ...source, id: 'writer', username: 'writer', access,
             writes: { actions: ['insert', 'update', 'delete'], excludeTables: { reports: ['parents'] } } },
           { ...source, id: 'short', budgets: { maxConnections: 1, queryTimeoutMs: 500 } },
@@ -194,7 +194,10 @@ test('isolated MariaDB: shared tools, TLS/SSH, native grants and versioned write
         const partial = { sourceId: 'partial', sql: 'SELECT id FROM items' };
         assert.deepEqual((await call('mysql_select_raw_sql', partial)).rows, [{ id: 1 }]);
         await call('mysql_select_raw_sql', { ...partial, sql: 'SELECT secret FROM items' }, 'SOURCE_UNAVAILABLE');
-        await call('mysql_select_raw_sql', { ...partial, sourceId: 'unsafe_raw' }, 'SCOPE_DENIED');
+        const mixed = { ...partial, sourceId: 'writer_readonly' };
+        assert.deepEqual((await call('mysql_select_raw_sql', mixed)).rows, [{ id: 1 }]);
+        assert.equal((await call('mysql_explain', mixed)).rows[0].table, 'items');
+        await call('mysql_select_raw_sql', { ...mixed, sql: 'DELETE FROM items' }, 'INVALID_ARGUMENT');
         await call('mysql_select_raw_sql', { ...partial, sql: 'DELETE FROM items' }, 'INVALID_ARGUMENT');
       });
 

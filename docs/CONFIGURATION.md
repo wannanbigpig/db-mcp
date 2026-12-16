@@ -18,7 +18,7 @@
 使用 Node.js 22 或更高版本及 npm。在 macOS 或 Linux 的交互终端运行以下命令。Windows 请使用[手写配置](#配置文件)和环境变量引用。
 
 ```bash
-npx --yes @wannanbigpig/db-mcp@4.4.0 --setup
+npx --yes @wannanbigpig/db-mcp@4.4.1 --setup
 ```
 
 1. 选择[数据库类型](#按数据库选配置)。SQLite 只需提供已有文件的绝对路径和读取范围。网络数据库还需填写主机、端口、账号等信息。
@@ -69,14 +69,14 @@ npx --yes @wannanbigpig/db-mcp@4.4.0 --setup
 在保存 `config.json` 的目录运行以下命令。macOS/Linux 上若配置内含密码或完整 URI，先执行 `chmod 600 config.json`。
 
 ```bash
-npx --yes @wannanbigpig/db-mcp@4.4.0 --config "$PWD/config.json" --check
+npx --yes @wannanbigpig/db-mcp@4.4.1 --config "$PWD/config.json" --check
 ```
 
 配置路径必须是绝对路径。也可用 `DB_MCP_CONFIG` 指定，同时设置时两者必须一致。使用 `env:` 引用时，检查命令和客户端启动的 MCP 进程都需要能读取对应变量。
 
 - 成功时，stderr 输出 `CONFIG_VALID` 及各源的有效工具、读写模式、读取范围和连接方式。失败时，按脱敏字段路径、数据源下标或原因码[定位问题](#预算和故障提示)。
 - `--check` 校验配置、凭据引用、MongoDB URI 和证书材料，不创建 SSH 或数据库连接，也不验证 SQLite 文件可用性、实际握手、数据库权限或日志目录可写性。请继续执行[连接检查](#选源和连接检查)。
-- 运行 `npx --yes @wannanbigpig/db-mcp@4.4.0 --print-config-schema` 可导出 JSON Schema。编辑器提示不能覆盖所有跨字段条件，保存后仍需检查。
+- 运行 `npx --yes @wannanbigpig/db-mcp@4.4.1 --print-config-schema` 可导出 JSON Schema。编辑器提示不能覆盖所有跨字段条件，保存后仍需检查。
 
 ## 接入客户端
 
@@ -89,7 +89,7 @@ npx --yes @wannanbigpig/db-mcp@4.4.0 --config "$PWD/config.json" --check
   "mcpServers": {
     "db-mcp": {
       "command": "npx",
-      "args": ["--yes", "@wannanbigpig/db-mcp@4.4.0", "--config", "/absolute/path/db-mcp/config.json"]
+      "args": ["--yes", "@wannanbigpig/db-mcp@4.4.1", "--config", "/absolute/path/db-mcp/config.json"]
     }
   }
 }
@@ -100,7 +100,7 @@ npx --yes @wannanbigpig/db-mcp@4.4.0 --config "$PWD/config.json" --check
 ```toml
 [mcp_servers.db-mcp]
 command = "npx"
-args = ["--yes", "@wannanbigpig/db-mcp@4.4.0", "--config", "/absolute/path/db-mcp/config.json"]
+args = ["--yes", "@wannanbigpig/db-mcp@4.4.1", "--config", "/absolute/path/db-mcp/config.json"]
 ```
 
 在图形界面配置 stdio 时，命令填 `npx`，四个参数逐项添加。找不到命令时使用 `command -v npx` 返回的绝对路径。[从源码运行](DEVELOPMENT.md)时，命令改为 `node`，参数改为 `["/absolute/path/db-mcp/dist/index.js", "--config", "/absolute/path/db-mcp/config.json"]`。从 npm 升级时更新客户端固定的包版本并重启 MCP。
@@ -161,7 +161,7 @@ args = ["--yes", "@wannanbigpig/db-mcp@4.4.0", "--config", "/absolute/path/db-mc
 
 ## 可选的数据源设置
 
-本节设置从 4.3.0 开始支持。使用 `npx --yes @wannanbigpig/db-mcp@4.4.0 --config /absolute/path/config.json --check` 校验配置。现有 v4 配置无需改动，省略以下选项时保持原行为。
+本节设置从 4.3.0 开始支持。使用 `npx --yes @wannanbigpig/db-mcp@4.4.1 --config /absolute/path/config.json --check` 校验配置。现有 v4 配置无需改动，省略以下选项时保持原行为。
 
 下面的片段可以合并到单个 `sources[]` 对象中，与 `engine` 同级。按需保留选项。Redis 请去掉 `schemaCache`。
 
@@ -273,7 +273,7 @@ Oracle 建连握手可能无法立即取消。自动探测须为前台保留一�
       "purpose": "ERP 生产库，用于核对订单报表", // 可选。list_sources 会显示这段用途。
       "host": "mysql.example.com", // 必填。可加 port，默认 3306。
       "database": "reporting",    // 必填。省略工具参数 database 时使用这个库。
-      "username": "mcp_reader",   // 必填。使用专用只读 MySQL 账号。
+      "username": "mcp_reader",   // 必填。建议使用最小权限的 MySQL 账号。
       "passwordRef": "env:DB_MCP_MYSQL_PASSWORD", // 与 password 二选一。
       "tls": { "mode": "verify_identity" },        // 必填。校验证书和数据库 DNS 名。
       "access": {}               // 可省略。空对象采用默认的库内读取范围。
@@ -304,7 +304,7 @@ Oracle 建连握手可能无法立即取消。自动探测须为前台保留一�
 
 ### MySQL
 
-将 `databaseScope` 设为 `default` 锁定 `reporting` 库。这个示例只开放 `v_report_safe` 的 `id` 与 `name` 两列。开启原生 SELECT 另见[专用只读账号配置](#mysql-原生只读查询)。
+将 `databaseScope` 设为 `default` 锁定 `reporting` 库。这个示例只开放 `v_report_safe` 的 `id` 与 `name` 两列。开启原生 SELECT 另见[原生查询配置](#mysql-原生只读查询)。
 
 ```json
 {
@@ -487,26 +487,28 @@ ClickHouse 对 Decimal 列执行等值过滤时保留参数精度。对于 `Deci
 
 ### Redis、MongoDB 和 Elasticsearch 原生查询
 
-仅在使用专用只读账号的数据源设置 `"access": {"rawQuery": true, "readScope": "database"}`，同时省略 `writes` 和读取名单。保留原有受限源，按需另建只读源。工具按次请求确认，客户端不支持确认时拒绝执行。若配置 `allowedTools`，还需加入相应的[原生查询工具](TOOLS.md#原生只读查询)。已有结构化查询不受该开关影响。
+在 MCP 只读数据源上设置 `"access": {"rawQuery": true, "readScope": "database"}`，同时省略 `writes` 和读取名单。保留原有受限源，按需另建只读源。工具按次请求确认，客户端不支持确认时拒绝执行。若配置 `allowedTools`，还需加入相应的[原生查询工具](TOOLS.md#原生只读查询)。已有结构化查询不受该开关影响。
 
 ### 共用原生只读查询
 
-六种 SQL 数据库均使用已有的 `mysql_select_raw_sql`。给专用只读源设置 `access.rawSql: true` 和 `access.readScope: "database"`。若配置了 `access.allowedTools`，加入 `mysql_select_raw_sql`。工具仅接受受限的单条 SELECT，支持 JOIN、分组和指定的内置聚合。每次执行前由客户端确认 SQL、绑定值和实际行数上限。
+六种 SQL 数据库均使用已有的 `mysql_select_raw_sql`。给未配置 `writes` 的 MCP 只读源设置 `access.rawSql: true` 和 `access.readScope: "database"`。若配置了 `access.allowedTools`，加入 `mysql_select_raw_sql`。工具仅接受受限的单条 SELECT，支持 JOIN、分组和指定的内置聚合。每次执行前由客户端确认 SQL、绑定值和实际行数上限。
+
+MCP 的只读限制与数据库账号的权限独立生效。即使账号有增删改权限，未配置 `writes` 的数据源也只开放读取操作。原生查询和预估计划不会因账号另有写权限或角色而被拒绝。数据库仍会检查实际读取权限。建议使用最小权限账号，因为 `readScope: "database"` 可能开放账号可读的全部业务表。
 
 MySQL、MariaDB、SQLite、PostgreSQL 和 ClickHouse 的[原生预估计划](TOOLS.md#原生-sql-预估计划)需要同一源同时允许 `mysql_explain` 和 `mysql_select_raw_sql`。仅用结构化参数时无需启用 `rawSql`。
 
 | 数据源 | 查询条件示例 | 原生查询的授权要求 |
 | --- | --- | --- |
-| MySQL | `WHERE status = ?` | 使用直接 SELECT 授权的专用账号。库范围与现有配置一致，授权细节见下节 |
-| MariaDB | `WHERE status = ?` | 使用直接 SELECT 授权的独立只读账号，不能有额外角色或写权限 |
+| MySQL | `WHERE status = ?` | 目标对象需有读取权限。库范围由 `databaseScope` 和 `excludeDatabases` 限制 |
+| MariaDB | `WHERE status = ?` | 目标对象需有读取权限。查询在只读事务中执行 |
 | SQLite | `WHERE status = ?` | 只读打开固定文件，执行受限单条 SELECT，使用反引号引用标识符 |
-| PostgreSQL | `WHERE status = $1` | 具有表级 SELECT 的普通基表。服务在只读事务中验证账号、锁定来源表，检查写权限、角色和表类型。存在继承子表的父表请使用 `select_rows`，原生 SQL 返回 `SCOPE_DENIED` 和 `postgres_inheritance_parent`，避免只返回父表自己的行 |
-| Oracle | `WHERE status = :1` | 使用专用用户、CREATE SESSION 和直接表级 SELECT。服务在只读事务中检查账号授权、表类型和行安全策略，锁定所引用的表。服务名可为 `reports.example.com`，业务 schema 由 `access.schemas` 指定 |
-| ClickHouse | `WHERE status = {p1:String}` | 账号使用直接 SELECT 授权，按表核对可见性。支持经过核验的本地表，检查引擎、列定义及行策略。需能读取 `system.row_policies` 的 `database` 和 `table` 列 |
+| PostgreSQL | `WHERE status = $1` | 具有表级 SELECT 的普通基表。服务在只读事务中锁定来源表并检查表类型和读取权限。存在继承子表的父表请使用 `select_rows`，原生 SQL 返回 `SCOPE_DENIED` 和 `postgres_inheritance_parent`，避免只返回父表自己的行 |
+| Oracle | `WHERE status = :1` | 需要登录及读取权限。服务在只读事务中检查表类型和行安全策略，锁定所引用的表。[Oracle 不支持 SYS 的只读事务](https://docs.oracle.com/en/database/oracle/oracle-database/19/sqlrf/SET-TRANSACTION.html)，原生查询拒绝 SYS 会话。服务名可为 `reports.example.com`，业务 schema 由 `access.schemas` 指定 |
+| ClickHouse | `WHERE status = {p1:String}` | 按表核对有效的表级 SELECT 权限。支持经过核验的本地表，检查引擎、列定义及行策略。需能读取 `system.row_policies` 的 `database` 和 `table` 列 |
 
 六个示例都传 `params: ["paid"]`。SQLite、Oracle 和 ClickHouse 的确认表单显示将执行的语句和单独的参数列表。Oracle 按出现顺序绑定，重复使用占位符时会在确认表单中显示展开后的绑定顺序。Oracle 布尔参数按 `1` 和 `0` 绑定，表单展示相同的值。
 
-ClickHouse 的只读账号须允许请求设置 `readonly=2` 和查询预算。ClickHouse 在查询前检查对象，部署时应由管理员控制这些对象的 DDL。其索引元数据包括主键与数据跳过索引，主键允许重复值。
+ClickHouse 账号须允许请求设置 `readonly=2` 和查询预算。ClickHouse 在查询前检查对象，部署时应由管理员控制这些对象的 DDL。其索引元数据包括主键与数据跳过索引，主键允许重复值。
 
 ### Oracle 双向 TLS
 
@@ -518,7 +520,7 @@ Oracle TCPS 使用管理员提供的监听端口。通过 SSH 时须配置证书
 
 ## MySQL 原生只读查询
 
-为 `mysql_select_raw_sql` 配置专用 MySQL 账号和数据源。设置 `access.readScope: "database"` 和 `access.rawSql: true`，并省略 `writes`。若配置了 `access.allowedTools`，将 `mysql_select_raw_sql` 和其他需要的工具加入名单。
+为 `mysql_select_raw_sql` 配置 MCP 只读数据源。设置 `access.readScope: "database"` 和 `access.rawSql: true`，并省略 `writes`。若配置了 `access.allowedTools`，将 `mysql_select_raw_sql` 和其他需要的工具加入名单。
 
 `databaseScope: "visible"` 是默认值，允许查询账号有权读取且未被 `excludeDatabases` 排除的库。可通过工具参数 `database` 选择连接的库，也可在 SQL 中用 `库名.表名` 引用多个授权库。`databaseScope: "default"` 将两种方式都限定在配置的默认库。
 
@@ -529,7 +531,7 @@ GRANT SELECT ON `reporting`.`orders` TO 'mcp_report_reader'@'10.0.10.15';
 GRANT SELECT ON `crm`.`customers` TO 'mcp_report_reader'@'10.0.10.15';
 ```
 
-每次执行原生查询前，服务会通过 `SHOW GRANTS` 检查该连接的账号授权。账号可持有跨库或全局的直接 `SELECT` 授权。分配了角色、`GRANT OPTION`、写权限、`FILE` 或其他权限的账号会被拒绝。为视图授权前，管理员需核对其底表依赖与执行安全上下文。
+MySQL 和 MariaDB 在独立的只读事务中执行校验后的单条查询或预估计划。普通查询拒绝锁定读，计划只允许受支持的 `EXPLAIN` 格式，拒绝 `EXPLAIN ANALYZE`。为视图授权前，管理员需核对其底表依赖与执行安全上下文。
 
 ```json
 {
@@ -636,7 +638,7 @@ GRANT SELECT ON `crm`.`customers` TO 'mcp_report_reader'@'10.0.10.15';
 ```bash
 umask 077
 node -p "require('node:crypto').randomBytes(32).toString('base64url')" > /absolute/private/db-mcp.token
-npx --yes @wannanbigpig/db-mcp@4.4.0 --config /absolute/private/config.json \
+npx --yes @wannanbigpig/db-mcp@4.4.1 --config /absolute/private/config.json \
   --http-port 8765 --http-token-ref file:/absolute/private/db-mcp.token
 ```
 

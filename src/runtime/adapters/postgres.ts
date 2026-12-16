@@ -184,24 +184,6 @@ async function explainSelect(client: Client, source: PostgresSource, plan: ReadP
   return { type: node['Node Type'], rows: node['Plan Rows'] };
 }
 
-const readAccount = `
-  SELECT NOT (r.rolsuper OR r.rolcreaterole OR r.rolcreatedb OR r.rolreplication OR r.rolbypassrls)
-    AND NOT has_database_privilege(current_database(), 'CREATE')
-    AND NOT EXISTS (SELECT 1 FROM pg_database d WHERE d.datname = current_database() AND d.datdba = r.oid)
-    AND NOT EXISTS (SELECT 1 FROM pg_auth_members m WHERE m.member = r.oid)
-    AND NOT EXISTS (
-      SELECT 1 FROM pg_namespace n WHERE n.nspname NOT LIKE 'pg\\_%' AND n.nspname <> 'information_schema'
-        AND (n.nspowner = r.oid OR has_schema_privilege(n.oid, 'CREATE')))
-    AND NOT EXISTS (
-      SELECT 1 FROM ${relations} WHERE n.nspname NOT LIKE 'pg\\_%' AND n.nspname <> 'information_schema'
-        AND CASE WHEN c.relowner = r.oid THEN true
-                 WHEN c.relkind = 'S' THEN has_sequence_privilege(c.oid, 'UPDATE,USAGE')
-                 WHEN c.relkind IN ('r', 'p', 'v', 'm', 'f') THEN
-                   has_table_privilege(c.oid, 'INSERT,UPDATE,DELETE,TRUNCATE,TRIGGER,SELECT WITH GRANT OPTION')
-                   OR has_any_column_privilege(c.oid, 'INSERT,UPDATE,REFERENCES,SELECT WITH GRANT OPTION')
-                 ELSE false END) AS allowed
-  FROM pg_roles r WHERE r.rolname = current_user`;
-
 // Exclude RLS policies, views, foreign tables, custom table access methods,
 // extension data types, domains and inheritance children in native SQL.
 const ordinaryRelation = `SELECT c.relkind = 'r' AND NOT c.relrowsecurity AND c.relpersistence <> 't'
@@ -216,8 +198,6 @@ const ordinaryRelation = `SELECT c.relkind = 'r' AND NOT c.relrowsecurity AND c.
   FROM ${relations} JOIN pg_am am ON am.oid = c.relam WHERE n.nspname = $1 AND c.relname = $2`;
 
 async function checkNativeSql(client: Client, tables: readonly PostgresSqlRelation[], signal: AbortSignal): Promise<void> {
-  const grants = await abortable(client.query<{ allowed: boolean }>(readAccount), signal);
-  if (!grants.rows[0]?.allowed) throw new SafeError('SCOPE_DENIED', { reason: 'unsafe_postgres_grants' });
   // Check the relation under the same lock held by SELECT through result
   // consumption. Nobody can replace it between the metadata check and SELECT.
   for (const { schema, table } of tables) {

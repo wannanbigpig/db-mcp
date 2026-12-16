@@ -404,9 +404,10 @@ test('isolated Oracle exposes bounded read-only tools', { skip: !image, timeout:
       const result = await call(tool, { sourceId: 'raw', sql: 'SELECT ID FROM ' + table }, 'SCOPE_DENIED');
       assert.equal(result.error?.details?.reason, 'unsupported_oracle_relation');
     }
-    const writer = await call(tool, { sourceId: 'writer', sql: 'SELECT ID FROM REPORTS' }, 'SCOPE_DENIED');
-    assert.equal(writer.error?.details?.reason, 'unsafe_oracle_grants');
+    const writer = await call(tool, { sourceId: 'writer', sql: 'SELECT ID FROM REPORTS WHERE ID = 1' });
+    assert.deepEqual(writer.rows, [{ ID: '1' }]);
     const previous = approvals.length;
+    await call(tool, { sourceId: 'writer', sql: 'UPDATE REPORTS SET ID = 3' }, 'INVALID_ARGUMENT');
     await call(tool, { sourceId: 'raw', sql: 'SELECT report_format(LABEL) FROM REPORTS' }, 'INVALID_ARGUMENT');
     assert.equal(approvals.length, previous);
     await t.test('Oracle masks structured and native results across idle health checks and reconnects', async () => {

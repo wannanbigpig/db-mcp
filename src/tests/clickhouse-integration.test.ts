@@ -208,9 +208,11 @@ test('isolated ClickHouse: metadata, precision and approved native reads',
       assert.deepEqual((await call('select_rows', { table: 'measures', columns: ['reading', 'f', 'label'],
         orderBy: [{ field: 'id', direction: 'asc' }] }, 'raw_reader')).rows, values);
       assert.deepEqual((await raw('raw_reader', 'SELECT reading, f, label FROM measures ORDER BY id', [], 'accept')).rows, values);
-      for (const user of ['raw_writer', 'raw_role', 'raw_column']) {
-        assert.equal((await raw(user, 'SELECT id FROM pg_reporting.native_items', [], 'accept')).error.code, 'SCOPE_DENIED');
+      for (const user of ['raw_writer', 'raw_role']) {
+        assert.deepEqual((await raw(user, 'SELECT id FROM pg_reporting.native_items', [], 'accept')).rows, [{ id: '9007199254740993' }]);
       }
+      assert.equal((await raw('raw_writer', 'INSERT INTO native_items (id) VALUES (1)', [], 'accept')).error.code, 'INVALID_ARGUMENT');
+      assert.equal((await raw('raw_column', 'SELECT id FROM pg_reporting.native_items', [], 'accept')).error.code, 'SCOPE_DENIED');
       for (const object of ['delayed', 'native_alias', 'native_file', 'native_policy']) {
         assert.equal((await raw('raw_reader', 'SELECT id FROM pg_reporting.' + object, [], 'accept')).error.code, 'SCOPE_DENIED');
       }

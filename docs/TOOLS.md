@@ -113,7 +113,7 @@ MySQL 和 MariaDB 保留旧工具名和原有返回格式。白名单按实际�
 
 ### 原生 SQL 预估计划
 
-在[专用只读源](CONFIGURATION.md#共用原生只读查询)上，确认 `enabledTools` 同时包含 `mysql_explain` 和 `mysql_select_raw_sql`。传入单条受支持的 `SELECT`，也可以粘贴带 `EXPLAIN` 的语句。每次都要确认完整预览。拒绝 `EXPLAIN ANALYZE`、写语句和多语句。Oracle 的 [EXPLAIN PLAN](https://docs.oracle.com/en/database/oracle/oracle-database/19/sqlrf/EXPLAIN-PLAN.html) 会将计划写入表，因此未开放。
+在[MCP 只读源](CONFIGURATION.md#共用原生只读查询)上，确认 `enabledTools` 同时包含 `mysql_explain` 和 `mysql_select_raw_sql`。传入单条受支持的 `SELECT`，也可以粘贴带 `EXPLAIN` 的语句。每次都要确认完整预览。拒绝 `EXPLAIN ANALYZE`、写语句和多语句。Oracle 的 [EXPLAIN PLAN](https://docs.oracle.com/en/database/oracle/oracle-database/19/sqlrf/EXPLAIN-PLAN.html) 会将计划写入表，因此未开放。
 
 | 引擎 | `format` 可选值，首项为默认值 | 可直接粘贴的前缀示例 |
 | --- | --- | --- |
@@ -140,7 +140,7 @@ MySQL 和 MariaDB 保留旧工具名和原有返回格式。白名单按实际�
 
 ### 原生只读 SQL
 
-为专用只读源设置 `access.rawSql: true` 和 `access.readScope: "database"`，不配置 `writes`。有工具名单时加入 `mysql_select_raw_sql`。按[原生查询授权要求](CONFIGURATION.md#共用原生只读查询)配置数据库账号。
+为 MCP 只读源设置 `access.rawSql: true` 和 `access.readScope: "database"`，不配置 `writes`。有工具名单时加入 `mysql_select_raw_sql`。账号可以有额外的写权限。该工具只接受受支持的单条 `SELECT`，具体见[权限与对象要求](CONFIGURATION.md#共用原生只读查询)。
 
 | 数据库 | 占位符示例 |
 | --- | --- |

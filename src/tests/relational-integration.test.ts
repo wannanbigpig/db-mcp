@@ -200,7 +200,7 @@ test('isolated MySQL and PostgreSQL: shared relational tools, native approvals, 
         { ...pgSource, id: 'pg_ping', username: 'probe_reader', access: { allowedTools: ['ping'] } },
         { ...pgSource, id: 'pg_plan', username: 'plan_reader', access: { allowedTools: ['mysql_explain'] } },
         { ...pgSource, id: 'pg_raw', username: 'raw_reader', access: { schemas: ['public', 'history', 'PG_SALES'], rawSql: true } },
-        { ...pgSource, id: 'pg_unsafe_raw', username: 'writer', access: { rawSql: true } },
+        { ...pgSource, id: 'pg_writer_readonly', username: 'writer', access: { rawSql: true } },
       ] }), { mode: 0o600 });
       transport = new StdioClientTransport({ command: process.execPath, args: [path.resolve('dist/index.js'), '--config', filename],
         env: { DB_MCP_RELATIONAL_TEST_PASSWORD: secret }, stderr: 'pipe' });
@@ -442,8 +442,11 @@ test('isolated MySQL and PostgreSQL: shared relational tools, native approvals, 
           for (const item of approvals.slice(previous)) assert.ok(item.sql.includes("'O''Neil'"), item.sql);
           await call('mysql_select_raw_sql', { ...sourceArgs, sql: unauthorizedSql }, 'SOURCE_UNAVAILABLE');
         }
-        await call('mysql_select_raw_sql', { sourceId: 'pg_unsafe_raw', sql: 'SELECT id FROM reports' }, 'SCOPE_DENIED');
+        const mixed = { sourceId: 'pg_writer_readonly', sql: 'SELECT id FROM reports WHERE id = 1' };
+        assert.deepEqual((await call('mysql_select_raw_sql', mixed)).rows, [{ id: 1 }]);
+        assert.ok((await call('mysql_explain', mixed)).rows[0]['QUERY PLAN']);
         const previous = approvals.length;
+        await call('mysql_select_raw_sql', { ...mixed, sql: 'UPDATE reports SET id = 9' }, 'INVALID_ARGUMENT');
         await call('mysql_select_raw_sql', { sourceId: 'pg_raw', sql: 'SELECT id FROM restricted.reports' }, 'INVALID_ARGUMENT');
         await call('mysql_select_raw_sql', { sourceId: 'pg_raw', schema: 'restricted', sql: 'SELECT id FROM reports' }, 'SCOPE_DENIED');
         await call('mysql_select_raw_sql', { sourceId: 'pg_default', sql: 'SELECT id FROM reports' }, 'SCOPE_DENIED');
