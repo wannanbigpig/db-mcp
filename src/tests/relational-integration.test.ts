@@ -409,6 +409,20 @@ test('isolated MySQL and PostgreSQL: shared relational tools, native approvals, 
       });
 
       await t.test('the existing native SQL tool prompts on each execution and preserves native privileges on both engines', async () => {
+        const cte = 'WITH selected AS (SELECT id, label FROM reports WHERE id IN (SELECT id FROM reports WHERE id = $1)) ' +
+          'SELECT UPPER(label) AS title FROM selected';
+        const inputPg = { sourceId: 'pg_raw', schema: 'public', sql: cte, params: [1] };
+        assert.deepEqual((await call('mysql_select_raw_sql', inputPg)).rows, [{ title: "O'NEIL" }]);
+        const plan = await call('mysql_explain', { ...inputPg, sql: 'EXPLAIN (VERBOSE, FORMAT JSON) ' + cte });
+        assert.ok(JSON.parse(String(plan.rows[0]['QUERY PLAN']))[0].Plan);
+        assert.match(approvals.at(-1)!.sql, /id = 1/);
+        assert.doesNotMatch(approvals.at(-1)!.sql, /LIMIT/i);
+        for (const [format, signature] of [['TEXT', /cost=/], ['YAML', /Plan:/], ['XML', /<explain\b/]] as const) {
+          const { rows } = await call('mysql_explain', { ...inputPg, format });
+          assert.match(String(rows[0]['QUERY PLAN']), signature, format);
+        }
+        await call('mysql_explain', { ...inputPg, sql: 'EXPLAIN (ANALYZE, FORMAT JSON) ' + cte }, 'INVALID_ARGUMENT');
+        await call('mysql_explain', { ...inputPg, sql: cte.replace('FROM reports', 'FROM restricted.reports') }, 'INVALID_ARGUMENT');
         const rawNames = (await client.listTools()).tools.map(tool => tool.name).filter(name => name.includes('raw_sql'));
         assert.deepEqual(rawNames, ['mysql_select_raw_sql']);
         for (const [sourceId, placeholder, unauthorizedSql] of [

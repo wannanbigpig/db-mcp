@@ -54,11 +54,38 @@ async function waitForAdmin(name: string, connect: () => Promise<AdminSession>):
   throw new Error('The isolated database did not become ready');
 }
 
-async function oracleAdmin(port: number, secret: string, database: string, sys = false): Promise<AdminSession> {
+async function fixtureConnection(port: number, secret: string, database: string, user: 'sys' | 'system' | 'MCP_WRITER') {
   const { default: oracle } = await import('oracledb');
-  const connection = await oracle.getConnection({ ...(sys ? { user: 'sys', privilege: oracle.SYSDBA } : { user: 'system' }), password: secret,
+  return oracle.getConnection({ user, ...(user === 'sys' && { privilege: oracle.SYSDBA }), password: secret,
     connectString: `(DESCRIPTION=(CONNECT_TIMEOUT=2)(TRANSPORT_CONNECT_TIMEOUT=2)(ADDRESS=(PROTOCOL=TCP)(HOST=127.0.0.1)(PORT=${port}))(CONNECT_DATA=(SERVICE_NAME=${database})))` });
+}
+
+async function oracleAdmin(port: number, secret: string, database: string, sys = false): Promise<AdminSession> {
+  const connection = await fixtureConnection(port, secret, database, sys ? 'sys' : 'system');
   return { run: async sql => { await connection.execute(sql, [], { autoCommit: true }); }, close: () => connection.close() };
+}
+
+async function verifyWriteFixture(port: number, secret: string, database: string) {
+  // The preview's read-only snapshot can predate the freshly created table or its PK.
+  // Probe with the writer and start a new snapshot on ORA-01466 before testing any writes.
+  const connection = await fixtureConnection(port, secret, database, 'MCP_WRITER');
+  try {
+    const deadline = performance.now() + 5000;
+    for (;;) {
+      await connection.execute('SET TRANSACTION READ ONLY');
+      try {
+        await connection.execute('SELECT VERSION FROM PG_REPORTING.EDITABLE WHERE ID = :1', [12]);
+        break;
+      } catch (error) {
+        if ((error as { errorNum?: number }).errorNum !== 1466 || performance.now() >= deadline) throw error;
+      } finally { await connection.rollback(); }
+      await pause(100);
+    }
+    // Verify the new function and its grants before charging its first load to the preview deadline.
+    const guard = await connection.execute('SELECT DB_MCP_GUARD.WRITE_ALLOWED(:1, :2) FROM SYS.DUAL',
+      ['PG_REPORTING', 'EDITABLE']);
+    assert.deepEqual(guard.rows, [[1]], 'WRITE_ALLOWED must allow the isolated EDITABLE table');
+  } finally { await connection.close(); }
 }
 
 async function seed(admin: AdminSession, secret: string): Promise<void> {
@@ -180,9 +207,12 @@ test('isolated Oracle exposes bounded read-only tools', { skip: !image, timeout:
       await installer.run(guard.slice(guard.indexOf('CREATE OR REPLACE'), guard.lastIndexOf('/')).trim());
       await installer.run('GRANT EXECUTE ON DB_MCP_GUARD.WRITE_ALLOWED TO MCP_WRITER');
     } finally { await installer.close(); }
-    await t.test('Oracle versioned writes', () => verifySchemaWrites({
-      ...base, username: 'MCP_WRITER', passwordRef: undefined, password: secret,
-    }, 'PG_REPORTING', () => admin!.run('UPDATE PG_REPORTING.EDITABLE SET VERSION=9007199254740991 WHERE ID=12')));
+    await t.test('Oracle versioned writes', async () => {
+      await verifyWriteFixture(port, secret, database);
+      await verifySchemaWrites({
+        ...base, username: 'MCP_WRITER', passwordRef: undefined, password: secret,
+      }, 'PG_REPORTING', () => admin!.run('UPDATE PG_REPORTING.EDITABLE SET VERSION=9007199254740991 WHERE ID=12'));
+    });
     await t.test('concurrent ping, idle reload and reconnect', () => verifyIdlePing({ ...base, passwordRef: undefined, password: secret }));
     const raw = { ...base, access: { schemas: ['PG_REPORTING'], rawSql: true } };
     await writeFile(filename, JSON.stringify({ version: 4, instance: { name: 'oracle', environment: 'test' }, sources: [
@@ -363,6 +393,10 @@ test('isolated Oracle exposes bounded read-only tools', { skip: !image, timeout:
       assert.match(item.sql, /FETCH FIRST 12 ROWS ONLY$/);
     }
     assert.deepEqual((await call(tool, { sourceId: 'raw', sql: 'SELECT * FROM PG_REPORTING.SAMPLES ORDER BY ID' })).rows, samples);
+    assert.deepEqual((await call(tool, { sourceId: 'raw',
+      sql: 'SELECT LOWER(label) AS title FROM reports WHERE id IN (SELECT id FROM reports WHERE id=:1)', params: [1],
+    })).rows, [{ TITLE: "o'neil" }]);
+    await call('mysql_explain', { sourceId: 'raw', sql: 'SELECT ID FROM REPORTS' }, 'SCOPE_DENIED');
     assert.deepEqual((await call(tool, { sourceId: 'raw',
       sql: 'SELECT MIN(TS) AS "earliest", COUNT(*) AS N FROM SAMPLES WHERE ID >= :1', params: [2],
     })).rows, [{ earliest: samples[1].TS, N: '3' }]);

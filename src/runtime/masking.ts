@@ -148,7 +148,8 @@ export function maskReadRow(config: z.infer<typeof maskingSchema>, plan: ReadPla
       !isDeepStrictEqual(item, masked) ? hidden : masked;
   }
 
-  if (dataTools.has(plan.tool)) return visit(value, '');
+  // Native plans may include predicates with bound literals in the optimizer output.
+  if (dataTools.has(plan.tool) || (plan.tool === 'mysql_explain' && (plan.mysqlSql || plan.postgresSql || plan.relationalSql))) return visit(value, '');
   if (!value || typeof value !== 'object') return value;
   if (plan.tool.startsWith('redis_')) {
     return maskRedis(value as Record<string, unknown>, rule, (text, name) => visit(text, '', 0, rule(name)));

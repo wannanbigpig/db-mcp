@@ -1,4 +1,5 @@
 import { SafeError } from './errors.js';
+import { splitExplain } from './explain.js';
 
 export type MysqlSqlValue = string | number | boolean | null;
 export type MysqlSqlPlaceholder = { offset: number; avoidOrdinal?: true };
@@ -11,6 +12,18 @@ type SqlToken = {
 };
 
 const aggregateFunctions = new Set(['COUNT', 'SUM', 'AVG', 'MIN', 'MAX']);
+const castTypes = new Set(['SIGNED', 'UNSIGNED', 'INTEGER', 'DECIMAL', 'CHAR', 'BINARY', 'DATE', 'TIME', 'DATETIME',
+  'FLOAT', 'DOUBLE', 'REAL', 'JSON', 'TEXT', 'NUMERIC', 'BLOB']);
+const scalarFunctions = new Set([
+  'JSON_EXTRACT', 'JSON_UNQUOTE', 'JSON_LENGTH', 'JSON_TYPE', 'JSON_CONTAINS', 'JSON_VALID', 'JSON_OBJECT', 'JSON_ARRAY',
+  'NOW', 'UTC_TIMESTAMP', 'CURRENT_TIMESTAMP', 'CURRENT_DATE', 'CURDATE', 'CURTIME', 'DATE_ADD', 'DATE_SUB', 'DATE', 'TIME',
+  'TIMESTAMP', 'STRFTIME', 'DATETIME', 'DATE_FORMAT', 'DATEDIFF', 'YEAR', 'MONTH', 'DAY', 'HOUR', 'MINUTE', 'SECOND',
+  'UNIX_TIMESTAMP', 'FROM_UNIXTIME', 'IF', 'IFNULL', 'NULLIF', 'COALESCE', 'GREATEST', 'LEAST', 'ABS', 'ROUND', 'FLOOR',
+  'CEIL', 'CEILING', 'MOD', 'POWER', 'SQRT', 'LENGTH', 'CHAR_LENGTH', 'SUBSTR', 'SUBSTRING', 'LEFT', 'RIGHT', 'TRIM',
+  'LTRIM', 'RTRIM', 'LOWER', 'UPPER', 'CONCAT', 'CONCAT_WS', 'REPLACE', 'INSTR', 'LOCATE', 'HEX', 'UNHEX',
+  'ROW_NUMBER', 'RANK', 'DENSE_RANK', 'LAG', 'LEAD', 'FIRST_VALUE', 'LAST_VALUE', 'NTILE', 'JSON_ARRAYAGG', 'JSON_OBJECTAGG',
+]);
+const intervalUnits = new Set(['MICROSECOND', 'SECOND', 'MINUTE', 'HOUR', 'DAY', 'WEEK', 'MONTH', 'QUARTER', 'YEAR']);
 const keywords = new Set([
   'SELECT', 'ALL', 'DISTINCT', 'DISTINCTROW', 'HIGH_PRIORITY', 'STRAIGHT_JOIN', 'SQL_BIG_RESULT',
   'SQL_BUFFER_RESULT', 'SQL_CALC_FOUND_ROWS', 'SQL_NO_CACHE', 'SQL_SMALL_RESULT',
@@ -34,7 +47,7 @@ function tokenize(sql: string): SqlToken[] {
 
   // Restrict quoting to doubled delimiters. No interpretation depends on
   // ANSI_QUOTES, NO_BACKSLASH_ESCAPES, or MySQL comment and hint handling.
-  const pattern = /(?<space>[ \t\r\n]+)|(?<identifier>[\x60](?:[^\x60\\\x00-\x1f\x7f]|[\x60][\x60])+[\x60])|(?<string>'(?:[^'\\\x00-\x1f\x7f]|'')*')|(?<word>[A-Za-z_][A-Za-z0-9_$]*)|(?<number>[0-9]+(?:\.[0-9]+)?(?:[eE][+-]?[0-9]+)?)|<=>|<=|>=|<>|!=|[.?,()*+/%=;<>-]/y;
+  const pattern = /(?<space>[ \t\r\n]+)|(?<identifier>[\x60](?:[^\x60\\\x00-\x1f\x7f]|[\x60][\x60])+[\x60])|(?<string>'(?:[^'\\\x00-\x1f\x7f]|'')*')|(?<word>[A-Za-z_][A-Za-z0-9_$]*)|(?<number>[0-9]+(?:\.[0-9]+)?(?:[eE][+-]?[0-9]+)?)|->>?|<=>|<=|>=|<>|!=|[.?,()*+/%=;<>-]/y;
   const tokens: SqlToken[] = [];
   let depth = 0;
   for (let start = 0; start < sql.length; start = pattern.lastIndex) {
@@ -61,17 +74,63 @@ class SelectParser {
   private position = 0;
   private readonly placeholderOffsets: MysqlSqlPlaceholder[] = [];
 
-  constructor(private readonly sql: string) {
+  constructor(private readonly sql: string, private readonly planEngine?: 'mysql' | 'mariadb' | 'sqlite') {
     this.tokens = tokenize(sql);
   }
 
   parse(paramCount: number): { limit?: SqlToken; semicolon?: SqlToken; databases: string[]; placeholderOffsets: MysqlSqlPlaceholder[] } {
+    const limit = this.select();
+    const semicolon = this.take(';');
+    if (this.current) unsupportedSql();
+    if (this.placeholderOffsets.length !== paramCount) {
+      throw new SafeError('INVALID_ARGUMENT', { reason: 'invalid_sql_params', path: '$.params' });
+    }
+    return { limit, semicolon, databases: [...this.databases], placeholderOffsets: this.placeholderOffsets };
+  }
+
+  // Nested SELECTs share the token/depth budgets, database checks and parameter order.
+  private select(): SqlToken | undefined {
+    if (this.take('WITH')) {
+      this.take('RECURSIVE');
+      this.list(() => {
+        this.identifier();
+        if (this.take('(')) { this.list(() => this.identifier()); this.expect(')'); }
+        this.expect('AS');
+        this.expect('(');
+        this.select();
+        this.expect(')');
+      });
+    }
+    this.selectBlock();
+    while (this.take('UNION') || this.take('INTERSECT') || this.take('EXCEPT')) {
+      if (!this.take('ALL')) this.take('DISTINCT');
+      this.selectBlock();
+    }
+    this.order();
+    const limit = this.take('LIMIT') ? this.limit() : undefined;
+    const lockingPlan = this.planEngine === 'mysql' || this.planEngine === 'mariadb';
+    if (lockingPlan && this.take('FOR')) {
+      if (!this.take('SHARE')) this.expect('UPDATE');
+      if (this.take('OF')) this.list(() => this.identifier());
+      if (this.take('SKIP')) this.expect('LOCKED');
+      else this.take('NOWAIT');
+    } else if (lockingPlan && this.take('LOCK')) {
+      this.expect('IN'); this.expect('SHARE'); this.expect('MODE');
+    }
+    return limit;
+  }
+
+  private selectBlock(): void {
+    if (this.take('(')) { this.select(); this.expect(')'); return; }
     this.expect('SELECT');
     if (!this.take('DISTINCT')) this.take('ALL');
+    this.take('STRAIGHT_JOIN');
     this.list(() => this.projection());
     if (this.take('FROM')) {
-      this.relation();
-      while (this.join()) {}
+      this.list(() => {
+        this.relation();
+        while (this.join()) {}
+      });
     }
     if (this.take('WHERE')) this.expression();
     if (this.take('GROUP')) {
@@ -79,6 +138,9 @@ class SelectParser {
       this.list(() => this.positionExpression());
     }
     if (this.take('HAVING')) this.expression();
+  }
+
+  private order(): void {
     if (this.take('ORDER')) {
       this.expect('BY');
       this.list(() => {
@@ -86,13 +148,6 @@ class SelectParser {
         if (!this.take('ASC')) this.take('DESC');
       });
     }
-    const limit = this.take('LIMIT') ? this.limit() : undefined;
-    const semicolon = this.take(';');
-    if (this.current) unsupportedSql();
-    if (this.placeholderOffsets.length !== paramCount) {
-      throw new SafeError('INVALID_ARGUMENT', { reason: 'invalid_sql_params', path: '$.params' });
-    }
-    return { limit, semicolon, databases: [...this.databases], placeholderOffsets: this.placeholderOffsets };
   }
 
   private get current(): SqlToken | undefined {
@@ -155,12 +210,29 @@ class SelectParser {
   }
 
   private relation(): void {
+    if (this.take('(')) {
+      this.select();
+      this.expect(')');
+      this.take('AS');
+      this.identifier();
+      return;
+    }
     const token = this.identifier();
     if (this.take('.')) {
       this.identifier();
       this.recordDatabase(token);
     }
     this.alias();
+    while (this.take('USE') || this.take('FORCE') || this.take('IGNORE')) {
+      if (!this.take('INDEX')) this.expect('KEY');
+      if (this.take('FOR') && !this.take('JOIN')) {
+        if (!this.take('ORDER')) this.expect('GROUP');
+        this.expect('BY');
+      }
+      this.expect('(');
+      this.list(() => this.identifier());
+      this.expect(')');
+    }
   }
 
   private join(): boolean {
@@ -174,7 +246,7 @@ class SelectParser {
       this.expect('JOIN');
     } else if (this.take('INNER')) {
       this.expect('JOIN');
-    } else if (!this.take('JOIN')) {
+    } else if (!this.take('JOIN') && !this.take('STRAIGHT_JOIN')) {
       return false;
     }
     this.relation();
@@ -221,13 +293,14 @@ class SelectParser {
       const negated = this.take('NOT');
       if (this.take('IN')) {
         this.expect('(');
-        this.list(() => this.expression());
+        if (this.current?.text === 'SELECT' || this.current?.text === 'WITH') this.select();
+        else this.list(() => this.expression());
         this.expect(')');
       } else if (this.take('BETWEEN')) {
         this.arithmetic(1);
         this.expect('AND');
         this.arithmetic(1);
-      } else if (this.take('LIKE')) {
+      } else if (this.take('LIKE') || this.take('REGEXP') || this.take('RLIKE')) {
         this.arithmetic(1);
       } else if (negated) {
         unsupportedSql();
@@ -238,6 +311,16 @@ class SelectParser {
   private arithmetic(minPrecedence: number): void {
     while (this.take('+') || this.take('-')) {}
     this.primary();
+    if (this.take('->') || this.take('->>')) {
+      if (this.current?.kind !== 'string') unsupportedSql();
+      this.position++;
+    }
+    if (this.tokens[this.position + 1]?.text === '(' && this.take('OVER')) {
+      this.expect('(');
+      if (this.take('PARTITION')) { this.expect('BY'); this.list(() => this.expression()); }
+      this.order();
+      this.expect(')');
+    }
     for (;;) {
       const precedence = arithmeticPrecedence.get(this.current?.text ?? '');
       if (precedence === undefined || precedence < minPrecedence) return;
@@ -253,8 +336,29 @@ class SelectParser {
       return;
     }
     if (this.take('(')) {
-      this.expression();
+      if (this.current?.text === 'SELECT' || this.current?.text === 'WITH') this.select();
+      else this.list(() => this.expression());
       this.expect(')');
+      return;
+    }
+    if (this.take('CASE')) {
+      if (this.current?.text !== 'WHEN') this.expression();
+      do { this.expect('WHEN'); this.expression(); this.expect('THEN'); this.expression(); } while (this.current?.text === 'WHEN');
+      if (this.take('ELSE')) this.expression();
+      this.expect('END');
+      return;
+    }
+    if (this.take('EXISTS')) {
+      this.expect('(');
+      this.select();
+      this.expect(')');
+      return;
+    }
+    const next = this.tokens[this.position + 1];
+    if ((next?.kind === 'number' || next?.kind === 'string' || next?.text === '?') && this.take('INTERVAL')) {
+      this.primary();
+      if (!intervalUnits.has(this.current?.text ?? '')) unsupportedSql();
+      this.position++;
       return;
     }
     if (this.take('NULL') || this.take('TRUE') || this.take('FALSE')) return;
@@ -263,10 +367,45 @@ class SelectParser {
       this.position++;
       return;
     }
-    const name = this.identifier();
+    const name = token?.kind === 'word' && scalarFunctions.has(token.text) && this.tokens[this.position + 1]?.text === '('
+      ? this.tokens[this.position++] : this.identifier();
     const open = this.take('(');
     if (open) {
-      if (name.kind !== 'word' || !aggregateFunctions.has(name.text) || name.end !== open.start) unsupportedSql();
+      if (name.kind !== 'word' || name.end !== open.start) unsupportedSql();
+      if (name.text === 'CAST') {
+        this.expression();
+        this.expect('AS');
+        const type = this.current?.text;
+        if (!type || !castTypes.has(type)) unsupportedSql();
+        this.position++;
+        if (type === 'SIGNED' || type === 'UNSIGNED') this.take('INTEGER');
+        else if (this.take('(')) {
+          this.unsignedInteger();
+          if (this.take(',')) this.unsignedInteger();
+          this.expect(')');
+        }
+        this.expect(')');
+        return;
+      }
+      if (name.text === 'GROUP_CONCAT') {
+        this.take('DISTINCT');
+        this.list(() => this.expression());
+        this.order();
+        if (this.take('SEPARATOR')) {
+          if (this.current?.kind !== 'string') unsupportedSql();
+          this.position++;
+        }
+        this.expect(')');
+        return;
+      }
+      if (scalarFunctions.has(name.text)) {
+        if (!this.take(')')) {
+          this.list(() => this.expression());
+          this.expect(')');
+        }
+        return;
+      }
+      if (!aggregateFunctions.has(name.text)) unsupportedSql();
       const distinct = this.take('DISTINCT');
       if (name.text === 'COUNT' && !distinct && this.take('*')) {
         this.expect(')');
@@ -292,6 +431,15 @@ class SelectParser {
   }
 
   private limitNumber(): SqlToken {
+    if (this.planEngine && this.current?.text === '?') {
+      const placeholder = this.expect('?');
+      this.placeholderOffsets.push({ offset: placeholder.start });
+      return placeholder;
+    }
+    return this.unsignedInteger();
+  }
+
+  private unsignedInteger(): SqlToken {
     const token = this.current;
     if (token?.kind !== 'number' || !/^\d+$/.test(token.text) || BigInt(token.text) > 0xffff_ffff_ffff_ffffn) unsupportedSql();
     this.position++;
@@ -308,12 +456,21 @@ export function parseMysqlSelectSql(sql: string, paramCount: number, rowLimit: n
   } else if (BigInt(limit.text) > BigInt(rowLimit)) {
     text = sql.slice(0, limit.start) + rowLimit + sql.slice(limit.end, end);
   }
-  // LIMIT always follows every placeholder. Only leading whitespace moves
-  // their offsets when normalizing the executable statement.
+  return statement(text, databases, placeholderOffsets);
+}
+
+export function compileMysqlExplain(sql: string, paramCount: number, format?: unknown, engine: 'mysql' | 'mariadb' | 'sqlite' = 'mysql') {
+  const { body, prefix } = splitExplain(engine, sql, format);
+  const { semicolon, databases, placeholderOffsets } = new SelectParser(body, engine).parse(paramCount);
+  // Return only the prefixed statement. Changing a SELECT's LIMIT can change its plan.
+  return statement(body.slice(0, semicolon?.start), databases, placeholderOffsets, prefix);
+}
+
+function statement(text: string, databases: string[], placeholderOffsets: MysqlSqlPlaceholder[], prefix = '') {
   const trimmed = text.trimStart();
   const leadingWhitespace = text.length - trimmed.length;
-  return { text: trimmed.trimEnd(), databases, placeholderOffsets: placeholderOffsets.map(placeholder => ({
-    ...placeholder, offset: placeholder.offset - leadingWhitespace,
+  return { text: prefix + trimmed.trimEnd(), databases, placeholderOffsets: placeholderOffsets.map(placeholder => ({
+    ...placeholder, offset: placeholder.offset - leadingWhitespace + prefix.length,
   })) };
 }
 

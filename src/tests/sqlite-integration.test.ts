@@ -248,6 +248,12 @@ test('isolated SQLite file through real stdio MCP', { skip: !supported || !proce
       approved = true;
       assert.deepEqual((await call('mysql_select_raw_sql', native)).rows, [{ id: 1 }]);
       assert.ok(JSON.stringify(approvals.at(-1)).includes('Neil'));
+      const search = await call('mysql_explain', { ...native, sql: 'EXPLAIN QUERY PLAN SELECT * FROM main.items WHERE id=?', params: [1] });
+      assert.match(String(search.rows[0].detail), /SEARCH/);
+      const bytecode = await call('mysql_explain', { ...native, format: 'BYTECODE' });
+      assert.equal(bytecode.rows[0].opcode, 'Init');
+      assert.equal(bytecode.truncated, true);
+      await call('mysql_explain', { ...native, sql: 'EXPLAIN ANALYZE ' + native.sql }, 'INVALID_ARGUMENT');
       assert.deepEqual((await call('select_rows', { sourceId, table: 'secrets' })).rows,
         [{ n: '9007199254740993', binary: { base64: '/wA=' } }]);
       const strings = await call('select_rows', { sourceId, table: 'strings', orderBy: [{ field: 'id', direction: 'asc' }] });
@@ -257,6 +263,15 @@ test('isolated SQLite file through real stdio MCP', { skip: !supported || !proce
         sql: 'SELECT value AS title, ? AS TITLE FROM strings WHERE id = 1', params: ['\uFEFFABC\0XYZ'] })).rows,
       [{ title: '订单\0suffix', TITLE: '\uFEFFABC\0XYZ' }]);
       assert.equal((await call('mysql_select_raw_sql', { sourceId, sql: 'SELECT n FROM big ORDER BY n LIMIT 500' })).rows.length, 2);
+      const all = { sourceId: 'short', sql: 'SELECT * FROM big' };
+      assert.equal((await call('mysql_select_raw_sql', all)).rows.length, 100);
+      assert.equal((await call('mysql_select_raw_sql', { ...all, limit: 125 })).rows.length, 125);
+      assert.equal((await call('select_rows', { sourceId: 'full', table: 'big' })).rows.length, 100);
+      assert.deepEqual((await call('mysql_select_raw_sql', { ...all,
+        sql: 'SELECT end, over, interval FROM (SELECT 1 AS end, 2 AS over, 3 AS interval) t' })).rows,
+      [{ end: 1, over: 2, interval: 3 }]);
+      assert.deepEqual((await call('mysql_select_raw_sql', { ...all,
+        sql: 'SELECT COUNT(*) AS total FROM (SELECT n FROM big LIMIT 500) t' })).rows, [{ total: 500 }]);
       await call('mysql_select_raw_sql', { sourceId, sql: 'SELECT id, id FROM items' }, 'INVALID_ARGUMENT');
       for (const sql of ['SELECT 1; SELECT 2', 'PRAGMA table_list', "SELECT * FROM pragma_table_xinfo('items')", 'UPDATE items SET label = NULL']) {
         await call('mysql_select_raw_sql', { sourceId, sql }, 'INVALID_ARGUMENT');

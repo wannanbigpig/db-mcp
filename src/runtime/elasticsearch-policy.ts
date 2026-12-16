@@ -17,7 +17,8 @@ const id = z.string().min(1).max(512).refine(value => value !== '.' && value !==
 const field = z.string().regex(elasticFieldPattern);
 const fields = z.array(field).min(1).max(128).optional().describe('从 _source 返回的授权字段，可使用点路径。');
 const scalar = z.union([z.string().max(4096), z.number().min(Number.MIN_SAFE_INTEGER).max(Number.MAX_SAFE_INTEGER), z.boolean(), z.null()]);
-const limit = z.number().int().min(1).max(1000).optional();
+const limit = z.number().int().min(1).max(1000).optional()
+  .describe('查询数据默认 100 条，元数据分页默认使用数据源 maxRows。实际数量均受 maxRows 限制。');
 const boundary = z.union([z.string().min(1).max(128), z.number().min(Number.MIN_SAFE_INTEGER).max(Number.MAX_SAFE_INTEGER)]).optional();
 const range = z.object({ field, gt: boundary, gte: boundary, lt: boundary, lte: boundary }).strict().refine(value =>
   [value.gt, value.gte, value.lt, value.lte].some(item => item !== undefined) &&
@@ -33,6 +34,10 @@ const singleField = <T extends z.ZodType>(schema: T) =>
 const leaf = z.union([
   z.object({ match_all: z.object({}).strict() }).strict(),
   z.object({ term: singleField(scalar) }).strict(),
+  z.object({ terms: singleField(z.array(scalar).min(1).max(128)) }).strict(),
+  z.object({ ids: z.object({ values: z.array(id).min(1).max(128) }).strict() }).strict(),
+  z.object({ prefix: singleField(z.string().min(1).max(256)) }).strict(),
+  z.object({ match_phrase: singleField(z.string().min(1).max(4096)) }).strict(),
   z.object({ match: singleField(z.string().max(4096)) }).strict(),
   z.object({ exists: z.object({ field }).strict() }).strict(),
   z.object({ range: singleField(z.object({ gt: boundary, gte: boundary, lt: boundary, lte: boundary }).strict()) }).strict(),
@@ -44,8 +49,9 @@ const elasticTool = (name: string, description: string, schema: z.ZodObject): To
   ({ name, description, engine: ['elasticsearch'], schema });
 
 export const elasticDefinitions: ToolDefinition[] = [
-  elasticTool('es_query_dsl', '逐次确认受限 Query DSL。仅允许具体索引和单层 bool、match_all、term、match、exists、range。',
-    z.object({ sourceId, index, query: dsl, fields, limit }).strict()),
+  elasticTool('es_query_dsl', '逐次确认具体索引上的 Query DSL。支持单层 bool、match_all、term、terms、ids、prefix、match、match_phrase、exists、range 和排序。',
+    z.object({ sourceId, index, query: dsl, fields, limit,
+      orderBy: z.array(z.object({ field, direction: z.enum(['asc', 'desc']) }).strict()).max(8).optional() }).strict()),
   elasticTool('es_select_raw_sql', '逐次确认单索引 Elasticsearch SQL SELECT。index 必须与 FROM 一致，使用 ? 占位符。',
     z.object({ sourceId, index, sql: z.string().min(1).max(8192), params: z.array(scalar).max(128).optional(), limit }).strict()),
   elasticTool('es_describe_index', '分页列出 Elasticsearch 索引中获授权的映射字段、类型和多字段。',

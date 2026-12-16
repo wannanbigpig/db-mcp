@@ -33,6 +33,15 @@ test('native SELECT preserves quoted names, parameter identity, and the accepted
   assert.match(clickhouse.text, /count \( \* \).*\{p1:String\}.*\{p2:UInt64\} LIMIT 10 OFFSET 2$/);
 });
 
+test('ClickHouse applies the tool limit to the union and preserves the last branch and plan', () => {
+  const sql = 'SELECT id FROM a WHERE id={p1:UInt32} UNION ALL SELECT id FROM b LIMIT 3 OFFSET 2';
+  const query = compileNativeSelect('clickhouse', sql, [1], 100, 'reports', ['reports']);
+  assert.match(query.text, /^SELECT \* FROM \( SELECT .* UNION ALL SELECT .* LIMIT 3 OFFSET 2 \) LIMIT 100$/);
+  assert.deepEqual(query.relations, [{ schema: 'reports', table: 'a' }, { schema: 'reports', table: 'b' }]);
+  assert.equal(compileNativeSelect('clickhouse', sql, [1], 100, 'reports', ['reports'], 'EXPLAIN PLAN ').text,
+    'EXPLAIN PLAN ' + query.text.slice('SELECT * FROM ( '.length, -' ) LIMIT 100'.length));
+});
+
 test('native SELECT rejects out-of-scope tables, unknown qualifiers, unsupported SQL and mismatched parameters', () => {
   for (const engine of ['oracle', 'clickhouse'] as const) {
     const schema = engine === 'oracle' ? 'PUBLIC_REPORTS' : 'public_reports';

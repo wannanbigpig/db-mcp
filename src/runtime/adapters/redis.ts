@@ -266,14 +266,16 @@ export class RedisReadAdapter implements ReadAdapter {
     }
     const key = plan.redisKey!;
     const formatted = formatRedisReadKey(key);
-    const command = plan.nativeQuery?.engine === 'redis' ? plan.nativeQuery.command : undefined;
+    const { command, argument } = plan.nativeQuery?.engine === 'redis' ? plan.nativeQuery : {};
     if (command && command !== 'GET' && command !== 'TYPE') {
-      const result = await send(() => client.sendCommand<number>([command, key])).catch(error => {
+      const result = await send(() => client.sendCommand<number | null>(argument === undefined ? [command, key] : [command, key, argument])).catch(error => {
         if (error instanceof ErrorReply && /^WRONGTYPE(?: |$)/.test(error.message)) throw new SafeError('REDIS_WRONG_TYPE');
         throw error;
       });
       check(signal);
-      if (!Number.isSafeInteger(result)) throw new SafeError('SOURCE_UNAVAILABLE', { reason: 'query_rejected' });
+      if (!Number.isSafeInteger(result) && !(result === null && (command === 'ZRANK' || command === 'ZREVRANK'))) {
+        throw new SafeError('SOURCE_UNAVAILABLE', { reason: 'query_rejected' });
+      }
       yield { key: formatted, command, result };
     } else if (plan.tool === 'redis_type' || command === 'TYPE') {
       yield { key: formatted, type: await send(() => client.type(key)) };

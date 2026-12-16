@@ -1,6 +1,70 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { parseMysqlSelectSql, previewMysqlSql } from '../runtime/mysql-select-sql.js';
+import { compileMysqlExplain, parseMysqlSelectSql, previewMysqlSql } from '../runtime/mysql-select-sql.js';
+
+test('native reads accept nested SELECTs and functions, but only EXPLAIN accepts locking clauses', () => {
+  const sql = "SELECT a.id, (SELECT MAX(id) FROM history.events WHERE state=?) AS last_id " +
+    'FROM (SELECT id FROM sales.orders WHERE id IN (SELECT id FROM crm.clients WHERE active=?)) a ' +
+    'WHERE EXISTS (SELECT 1 FROM logs.entries m WHERE m.id=a.id ' +
+    "AND JSON_UNQUOTE(JSON_EXTRACT(m.doc,'$.version'))=? AND m.ts<=(UTC_TIMESTAMP(3)+INTERVAL ? HOUR)) " +
+    'ORDER BY ? FOR UPDATE SKIP LOCKED';
+  const query = compileMysqlExplain('  ' + sql + '; \n', 5, 'JSON');
+  assert.equal(query.text, 'EXPLAIN FORMAT=JSON ' + sql);
+  assert.deepEqual(query.databases, ['history', 'sales', 'crm', 'logs']);
+  assert.equal(previewMysqlSql(query.text, query.placeholderOffsets, ['open', true, '2', 8, 3]),
+    query.text.replace('state=?', "state='open'").replace('active=?', 'active=TRUE')
+      .replace('))=?', "))='2'").replace('INTERVAL ?', 'INTERVAL 8').replace('ORDER BY ?', 'ORDER BY CAST(3 AS SIGNED)'));
+  for (const statement of [
+    'SELECT id FROM (SELECT id FROM a) t', 'SELECT (SELECT id FROM t)', 'SELECT id FROM a WHERE id IN (SELECT id FROM b)',
+    'SELECT id FROM a WHERE EXISTS (SELECT 1 FROM b)', "SELECT JSON_EXTRACT(doc,'$.id') FROM a",
+    'SELECT UTC_TIMESTAMP(3)+INTERVAL 8 HOUR', 'SELECT a.id FROM a, b',
+    'SELECT id FROM (SELECT id FROM orders) AS inner_orders', 'SELECT id FROM orders UNION SELECT id FROM customers',
+  ]) {
+    assert.equal(compileMysqlExplain(statement, 0).text, 'EXPLAIN FORMAT=TRADITIONAL ' + statement);
+    assert.equal(parseMysqlSelectSql(statement, 0, 20).text, statement + ' LIMIT 20');
+  }
+  assert.throws(() => parseMysqlSelectSql(sql, 5, 20), { code: 'INVALID_ARGUMENT' });
+});
+
+test('pasted plans preserve the original query and nested limits while reads cap the outer result', () => {
+  const sql = 'WITH ranked AS (SELECT a.id, ROW_NUMBER() OVER (PARTITION BY a.owner ORDER BY a.ts DESC) AS n ' +
+    'FROM sales.orders a FORCE INDEX (by_owner) WHERE a.tag=? LIMIT 500) ' +
+    'SELECT CASE WHEN n=1 THEN id ELSE 0 END AS chosen FROM ranked UNION ALL SELECT id FROM crm.events';
+  const query = compileMysqlExplain('  eXpLaiN\n FoRmAt = jSoN\t' + sql + ';', 1, 'json');
+  assert.equal(query.text, 'EXPLAIN FORMAT=JSON ' + sql);
+  assert.deepEqual(query.databases, ['sales', 'crm']);
+  assert.equal(previewMysqlSql(query.text, query.placeholderOffsets, ['x']), query.text.replace('?', "'x'"));
+  assert.equal(compileMysqlExplain('DESCRIBE SELECT 1', 0).text, 'EXPLAIN FORMAT=TRADITIONAL SELECT 1');
+  assert.equal(parseMysqlSelectSql(sql + ' LIMIT 150', 1, 100).text, sql + ' LIMIT 100');
+  assert.throws(() => compileMysqlExplain('EXPLAIN FORMAT=TREE SELECT 1', 0, 'JSON'), { code: 'INVALID_ARGUMENT' });
+});
+
+test('plans preserve bound LIMIT and OFFSET values and support common reporting expressions', () => {
+  const sql = "SELECT CAST(price AS DECIMAL(10,2)), GROUP_CONCAT(DISTINCT sku ORDER BY sku SEPARATOR ',') FROM orders " +
+    'WHERE tag=? GROUP BY price LIMIT ? OFFSET ?';
+  const result = compileMysqlExplain(sql, 3, 'tree');
+  assert.equal(previewMysqlSql(result.text, result.placeholderOffsets, ['blue', 500, 2]),
+    "EXPLAIN FORMAT=TREE " + sql.replace('tag=?', "tag='blue'").replace('LIMIT ? OFFSET ?', 'LIMIT 500 OFFSET 2'));
+  assert.throws(() => compileMysqlExplain('SELECT CAST(price AS custom_type) FROM orders', 0), { code: 'INVALID_ARGUMENT' });
+  assert.throws(() => parseMysqlSelectSql(sql, 3, 100), { code: 'INVALID_ARGUMENT' });
+});
+
+test('native EXPLAIN accepts only an estimated plan for one supported SELECT', () => {
+  for (const sql of [
+    'EXPLAIN EXPLAIN SELECT 1', 'EXPLAIN ANALYZE SELECT 1', 'ANALYZE TABLE t', 'UPDATE t SET id=1', 'SELECT 1; SELECT 2',
+    'EXPLAIN FOR CONNECTION 1', 'EXPLAIN FORMAT=JSON INTO @v SELECT 1', 'WITH t AS (DELETE FROM a) SELECT * FROM t',
+    'SELECT /* report */ id FROM t', 'SELECT id INTO output FROM t', 'SELECT id FROM t FOR UPDATE SKIP',
+    'SELECT id FROM t WHERE EXISTS (DELETE FROM t)', 'SELECT id FROM t WHERE id IN (SELECT custom_fn(id) FROM t)',
+    'SELECT * FROM (SELECT id INTO output FROM t) a', 'SELECT (SELECT id FROM t; SELECT 1)',
+    'SELECT JSON_UNQUOTE(custom_fn(id)) FROM t', 'SELECT id FROM t FOR UPDATE SKIP LOCKED; DELETE FROM t',
+  ]) {
+    assert.throws(() => compileMysqlExplain(sql, 0), { code: 'INVALID_ARGUMENT', details: { reason: 'unsupported_sql', path: '$.sql' } }, sql);
+  }
+  assert.throws(() => compileMysqlExplain('SELECT 1', 0, 'ANALYZE'), { code: 'INVALID_ARGUMENT' });
+  assert.throws(() => compileMysqlExplain('SELECT 1 WHERE EXISTS (SELECT ?)', 0), {
+    code: 'INVALID_ARGUMENT', details: { reason: 'invalid_sql_params', path: '$.params' },
+  });
+});
 
 test('native MySQL SELECT accepts a joined grouped query and binds only its placeholders', () => {
   const sql = [
@@ -86,9 +150,9 @@ test('native MySQL SELECT fails closed on unsupported SQL and source qualifiers'
     'SELECT a.id FROM a JOIN `other`.`extra`.`b` ON a.id = b.id',
     'SELECT other.COUNT(id) FROM orders',
     'SELECT other.extra.orders.id FROM orders',
-    'SELECT a.id FROM a, b',
-    'SELECT id FROM (SELECT id FROM orders) AS inner_orders',
-    'SELECT id FROM orders UNION SELECT id FROM customers',
+    'SELECT a.id FROM a, b FOR UPDATE',
+    'SELECT id FROM (SELECT id FROM orders FOR UPDATE) AS inner_orders',
+    'SELECT id FROM orders UNION DELETE FROM customers',
     'SELECT id FROM orders LIMIT ?',
     'SELECT id FROM orders LIMIT -1',
     'SELECT id FROM orders LIMIT 18446744073709551616',
@@ -103,6 +167,12 @@ test('native MySQL SELECT fails closed on unsupported SQL and source qualifiers'
       code: 'INVALID_ARGUMENT', details: { reason: 'unsupported_sql', path: '$.sql' },
     });
   }
+});
+
+test('window, CASE and interval expressions keep existing SQLite identifiers usable', () => {
+  const sql = 'SELECT end, over, interval, t.end AS end_time FROM periods t';
+  assert.equal(parseMysqlSelectSql(sql, 0, 100).text, sql + ' LIMIT 100');
+  assert.equal(compileMysqlExplain(sql, 0, undefined, 'sqlite').text, 'EXPLAIN QUERY PLAN ' + sql);
 });
 
 test('native MySQL SELECT rejects missing or extra bound values', () => {

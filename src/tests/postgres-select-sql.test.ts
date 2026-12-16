@@ -32,7 +32,7 @@ test('PostgreSQL native SELECT requires a supported query and exactly the number
     'SELECT * FROM "sales".orders FOR UPDATE', 'SELECT * INTO backup FROM orders',
     'SELECT pg_catalog.set_config(\'x\', \'y\', true) FROM orders', 'SELECT unsafe() FROM orders',
     'SELECT id::custom_type FROM orders', 'SELECT * FROM orders; SELECT * FROM orders',
-    'SELECT id FROM orders WHERE id IN (SELECT id FROM items)', 'SELECT * FROM orders /* text */',
+    'SELECT id FROM orders WHERE id IN (SELECT id FROM private.items)', 'SELECT * FROM orders /* text */',
     'SELECT * FROM ONLY orders', 'SELECT * FROM orders *', 'SELECT * FROM orders LIMIT ALL',
     'SELECT id FROM orders WHERE id = $01', 'SELECT id FROM orders WHERE id = $$a$$',
   ]) assert.throws(() => parse(sql), { code: 'INVALID_ARGUMENT' }, sql);

@@ -1,11 +1,12 @@
 import type { SourceConfig } from '../config/v2.js';
 import { authorizeElasticRead, type ElasticReadParams } from './elasticsearch-policy.js';
 import { SafeError } from './errors.js';
+import { splitExplain } from './explain.js';
 import { parseRedisReadKey } from './redis-key.js';
 import type { ListPosition } from './pagination.js';
 import { mongoCollectionPattern, mongoFieldPattern, mysqlIdentifierPattern, sourceAllows } from './tool-catalog.js';
 import { mongoDatabasePattern, mysqlDatabasePattern, oracleServiceNamePattern, postgresIdentifierPattern, postgresSchemaPattern, resolveDatabase, type Database } from './database-scope.js';
-import { parseMysqlSelectSql, type MysqlSqlPlaceholder, type MysqlSqlValue } from './mysql-select-sql.js';
+import { compileMysqlExplain, parseMysqlSelectSql, type MysqlSqlPlaceholder, type MysqlSqlValue } from './mysql-select-sql.js';
 import { compileElasticSelect, compileNativeSelect, type NativeSelect, parsePostgresSelectSql, type PostgresSqlPlaceholder, type PostgresSqlRelation, type PostgresSqlValue } from './relational-select-sql.js';
 
 export type ReadPlan = {
@@ -16,7 +17,7 @@ export type ReadPlan = {
   hideIndexDetails?: boolean;
   elastic?: ElasticReadParams;
   nativeQuery?:
-    | { engine: 'redis'; command: string }
+    | { engine: 'redis'; command: string; argument?: string }
     | { engine: 'mongodb'; pipeline?: Record<string, unknown>[]; filter?: Record<string, unknown>;
         projection?: Record<string, number>; sort?: Record<string, 1 | -1> }
     | { engine: 'elasticsearch'; query?: Record<string, unknown>; sql?: ReturnType<typeof compileElasticSelect> };
@@ -25,9 +26,19 @@ export type ReadPlan = {
   postgresSql?: { text: string; placeholderOffsets: PostgresSqlPlaceholder[]; relations: PostgresSqlRelation[]; params: PostgresSqlValue[] };
 };
 
+// Keep metadata page sizes and estimated plans independent of the default data read size.
+const boundedReads = new Set(['select_rows', 'mysql_select', 'mysql_select_raw_sql', 'redis_keys',
+  'mongodb_find', 'mongodb_find_raw', 'mongodb_aggregate', 'es_search', 'es_aggregate', 'es_query_dsl', 'es_select_raw_sql']);
+
 export function authorize(source: SourceConfig, tool: string, args: Record<string, unknown>): ReadPlan {
   if (!sourceAllows(source, tool)) throw new SafeError('SCOPE_DENIED');
-  const plan: ReadPlan = { tool, limit: Math.min((args.limit as number | undefined) ?? source.budgets.maxRows, source.budgets.maxRows) };
+  const nativeExplain = tool === 'mysql_explain' && args.sql !== undefined;
+  if (nativeExplain && !sourceAllows(source, 'mysql_select_raw_sql')) throw new SafeError('SCOPE_DENIED');
+  if (tool === 'mysql_explain' && source.engine === 'clickhouse' && !nativeExplain) {
+    throw new SafeError('INVALID_ARGUMENT', { reason: 'invalid_type', path: '$.sql' });
+  }
+  const defaultLimit = boundedReads.has(tool) ? 100 : source.budgets.maxRows;
+  const plan: ReadPlan = { tool, limit: Math.min((args.limit as number | undefined) ?? defaultLimit, source.budgets.maxRows) };
   if (tool === 'ping' || tool === 'list_databases') return plan;
   if (source.engine === 'elasticsearch') {
     const authorized = authorizeElasticRead(source, tool, args, plan);
@@ -66,14 +77,17 @@ export function authorize(source: SourceConfig, tool: string, args: Record<strin
         postgresIdentifierPattern.test(schema) && !['SYS', 'SYSTEM', 'PUBLIC'].includes(schema) : source.access.schemas.includes(schema);
     if (!allowed) throw new SafeError('SCOPE_DENIED');
     plan.schema = schema;
-    if (tool === 'mysql_select_raw_sql') {
+    if (tool === 'mysql_select_raw_sql' || nativeExplain) {
       const params = (args.params ?? []) as PostgresSqlValue[];
+      const sql = args.sql as string;
+      const { body, prefix } = nativeExplain && (source.engine === 'postgres' || source.engine === 'clickhouse')
+        ? splitExplain(source.engine, sql, args.format) : { body: sql, prefix: '' };
       if (source.engine === 'postgres') {
-        const query = parsePostgresSelectSql(args.sql as string, params.length, plan.limit, schema, source.access.schemas);
+        const query = parsePostgresSelectSql(body, params.length, plan.limit, schema, source.access.schemas, prefix);
         return { ...plan, postgresSql: { ...query, params } };
       }
       if (source.engine === 'oracle' || source.engine === 'clickhouse') {
-        const query = compileNativeSelect(source.engine, args.sql as string, params, plan.limit, schema, source.access.schemas);
+        const query = compileNativeSelect(source.engine, body, params, plan.limit, schema, source.access.schemas, prefix);
         return { ...plan, relationalSql: query };
       }
       throw new SafeError('SCOPE_DENIED');
@@ -81,9 +95,12 @@ export function authorize(source: SourceConfig, tool: string, args: Record<strin
   } else if (args.schema !== undefined) {
     throw new SafeError('INVALID_ARGUMENT', { reason: 'unknown_field', path: '$' });
   }
-  if (tool === 'mysql_select_raw_sql') {
+  if (tool === 'mysql_select_raw_sql' || nativeExplain) {
+    if (source.engine !== 'mysql' && source.engine !== 'mariadb' && source.engine !== 'sqlite') throw new SafeError('SCOPE_DENIED');
     const params = (args.params ?? []) as NonNullable<ReadPlan['mysqlSql']>['params'];
-    const { text, databases, placeholderOffsets } = parseMysqlSelectSql(args.sql as string, params.length, plan.limit);
+    const { text, databases, placeholderOffsets } = nativeExplain
+      ? compileMysqlExplain(args.sql as string, params.length, args.format, source.engine)
+      : parseMysqlSelectSql(args.sql as string, params.length, plan.limit);
     for (const referenced of databases) {
       if (!mysqlDatabasePattern.test(referenced)) throw new SafeError('INVALID_ARGUMENT', { reason: 'unsupported_sql', path: '$.sql' });
       resolveDatabase(source, referenced, '$.sql');
@@ -135,7 +152,7 @@ export function authorize(source: SourceConfig, tool: string, args: Record<strin
     const bytes = Buffer.from(prefix);
     return key.subarray(0, bytes.length).equals(bytes);
   })) throw new SafeError('SCOPE_DENIED');
-  if (tool === 'redis_read_command') plan.nativeQuery = { engine: 'redis', command: args.command as string };
+  if (tool === 'redis_read_command') plan.nativeQuery = { engine: 'redis', command: args.command as string, argument: args.argument as string | undefined };
   return { ...plan, redisKey: key, offset: (args.offset as number | undefined) ?? 0,
     bytes: Math.min((args.bytes as number | undefined) ?? Math.floor(source.budgets.maxItemBytes / 8), Math.floor(source.budgets.maxItemBytes / 8)) };
 }

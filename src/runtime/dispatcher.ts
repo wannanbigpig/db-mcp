@@ -180,7 +180,7 @@ export class Dispatcher {
     const sql = query ? undefined : bound ? bound.text : postgres ? previewPostgresSql(postgres.text, postgres.placeholderOffsets, postgres.params) :
       previewMysqlSql(plan.mysqlSql!.text, plan.mysqlSql!.placeholderOffsets, plan.mysqlSql!.params);
     const details = JSON.stringify(query ? {
-      sourceId, database, tool: plan.tool, target: plan.target, fields: plan.fields, limit: plan.limit, ...query,
+      sourceId, database, tool: plan.tool, target: plan.target, fields: plan.fields, orderBy: plan.orderBy, limit: plan.limit, ...query,
       ...(query.engine === 'redis' && { key: formatRedisReadKey(plan.redisKey!), ...(query.command === 'GET' && { bytes: plan.bytes }) }),
     } : { sourceId, database, ...(postgres || native ? { schema: plan.schema } : {}), sql, ...(bound && { params: bound.params }) }, null, 2)
       .replace(/[\p{Bidi_Control}\u2028\u2029]/gu, char => '\\u' + char.charCodeAt(0).toString(16).padStart(4, '0'));
@@ -373,7 +373,9 @@ export class Dispatcher {
           const wireBytes = Buffer.byteLength(JSON.stringify(json)) - 2 + (rows.length ? 1 : 0);
           if (envelopeBytes + rowBytes + wireBytes > budgets.maxResponseBytes) { reason = 'response_bytes'; break; }
           rows.push({ json, wireBytes, next: row?.next }); rowBytes += wireBytes;
-          if (!listScope && rows.length >= plan.limit) {
+          // Native EXPLAIN may return multiple plan rows even for a SELECT with LIMIT 1.
+          // Read one more row at the budget boundary to distinguish a complete plan.
+          if (!listScope && rows.length >= plan.limit && !(name === 'mysql_explain' && input.sql !== undefined)) {
             if (!singleResultTools.has(name)) reason = 'row_limit';
             break;
           }

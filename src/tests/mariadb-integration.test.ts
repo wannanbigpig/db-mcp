@@ -181,6 +181,12 @@ test('isolated MariaDB: shared tools, TLS/SSH, native grants and versioned write
         assert.deepEqual((await call('mysql_select_raw_sql', raw)).rows, [{ payload: '{"id":9007199254740993}' }]);
         assert.ok(ssh!.authAttempts() > 0);
         assert.match(String(prompts.at(-1)?.sql), /'O''Neil'/);
+        assert.equal((await call('mysql_explain', raw)).rows[0].table, 'items');
+        const plan = await call('mysql_explain', { ...raw, sql: 'EXPLAIN FORMAT=JSON ' + raw.sql });
+        // MariaDB can use SQL-style escaping for apostrophes inside attached_condition.
+        assert.match(String(plan.rows[0].EXPLAIN), /"query_block"\s*:/);
+        assert.match(String(plan.rows[0].EXPLAIN), /"table_name"\s*:\s*"items"/);
+        await call('mysql_explain', { ...raw, sql: 'ANALYZE ' + raw.sql }, 'INVALID_ARGUMENT');
         assert.deepEqual((await call('select_rows', { sourceId: 'via_ssh', database: 'archive', table: 'items' })).rows,
           [{ id: 2, label: 'archived' }]);
         assert.deepEqual((await call('list_tables', { sourceId: 'via_ssh' })).rows.map((row: Row) => row.name),

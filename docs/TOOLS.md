@@ -6,6 +6,8 @@
 
 下方 JSON 均为工具的输入参数。示例中的数据源 ID、库名、表名和字段名需换成实际获准使用的值。**先用 `list_sources` 查看目标源的 `enabledTools`**。客户端工具列表可能同时包含其他源的工具。
 
+查表、查询文档、聚合和 Redis 扫描省略工具参数 `limit` 时，默认最多返回 **100** 条。显式传入 `limit` 可调整，实际数量仍受数据源 `maxRows` 和字节预算限制。SQL 只限制最外层查询结果，不改写子查询的条数。限制返回行数无法保证只扫描 100 行。
+
 ## 选源与连接
 
 | 工具 | 何时使用 | 会访问数据库吗 |
@@ -43,7 +45,7 @@ MySQL、MariaDB、SQLite、PostgreSQL、Oracle 和 ClickHouse 共用下列工具
 | `list_indexes` | 传 `table` 查看索引及有序字段。ClickHouse 可查主键和数据跳过索引，主键允许重复值 |
 | `list_foreign_keys` | 除 ClickHouse 外，列出源表和引用表两端的列都获授权的完整外键 |
 | `select_rows` | 传 `table`，可选 `columns`、`where`、`orderBy` 和 `limit`。等值过滤中的 `null` 表示 `IS NULL` |
-| `mysql_explain` | 对 MySQL、MariaDB、SQLite 或 PostgreSQL 的授权基表查看预估执行计划，使用结构化查询参数 |
+| `mysql_explain` | MySQL、MariaDB、SQLite、PostgreSQL 支持结构化和原生查询计划。ClickHouse 仅支持原生查询计划 |
 | `mysql_select_raw_sql` | 六种 SQL 源共用的单条只读 `SELECT`，默认关闭，每次调用都须确认 |
 
 ### 一次读取结构和注释
@@ -107,7 +109,34 @@ MySQL 和 MariaDB 保留旧工具名和原有返回格式。白名单按实际�
 { "sourceId": "reports", "table": "orders", "columns": ["id"], "where": { "id": 1 }, "limit": 1 }
 ```
 
-MySQL 使用 [`EXPLAIN FORMAT=TRADITIONAL`](https://dev.mysql.com/doc/refman/8.4/en/explain.html)。开放全部列时可见候选索引、选中索引及优化器备注。配置列名单后隐藏索引与分区细节。PostgreSQL 可另传 `schema`，通过 `EXPLAIN (FORMAT JSON)` 返回节点类型 `type` 和估算行数 `rows`。
+结构化模式下，MySQL 使用 [`EXPLAIN FORMAT=TRADITIONAL`](https://dev.mysql.com/doc/refman/8.4/en/explain.html)。开放全部列时可见候选索引、选中索引及优化器备注。配置列名单后隐藏索引与分区细节。PostgreSQL 可另传 `schema`，通过 `EXPLAIN (FORMAT JSON)` 返回节点类型 `type` 和估算行数 `rows`。
+
+### 原生 SQL 预估计划
+
+在[专用只读源](CONFIGURATION.md#共用原生只读查询)上，确认 `enabledTools` 同时包含 `mysql_explain` 和 `mysql_select_raw_sql`。传入单条受支持的 `SELECT`，也可以粘贴带 `EXPLAIN` 的语句。每次都要确认完整预览。拒绝 `EXPLAIN ANALYZE`、写语句和多语句。Oracle 的 [EXPLAIN PLAN](https://docs.oracle.com/en/database/oracle/oracle-database/19/sqlrf/EXPLAIN-PLAN.html) 会将计划写入表，因此未开放。
+
+| 引擎 | `format` 可选值，首项为默认值 | 可直接粘贴的前缀示例 |
+| --- | --- | --- |
+| MySQL | `TRADITIONAL`、`JSON`、`TREE` | `EXPLAIN FORMAT=TREE` |
+| MariaDB | `TRADITIONAL`、`JSON` | `EXPLAIN FORMAT=JSON` |
+| PostgreSQL | `TEXT`、`JSON`、`XML`、`YAML` | `EXPLAIN (VERBOSE, FORMAT JSON)` |
+| SQLite | `QUERY PLAN`、`BYTECODE` | `EXPLAIN QUERY PLAN`，单独的 `EXPLAIN` 返回字节码 |
+| ClickHouse | `PLAN`、`PIPELINE`、`AST`、`SYNTAX`、`ESTIMATE` | `EXPLAIN PIPELINE` |
+
+以下示例用于 MySQL。
+
+```json
+{
+  "sourceId": "reports-sql",
+  "sql": "SELECT a.id FROM tasks a WHERE a.due_at <= UTC_TIMESTAMP(3) + INTERVAL 8 HOUR AND EXISTS (SELECT 1 FROM events e WHERE e.task_id = a.id AND JSON_UNQUOTE(JSON_EXTRACT(e.payload, '$.version')) = ?) ORDER BY a.due_at, a.id LIMIT 1 FOR UPDATE SKIP LOCKED",
+  "params": ["2"],
+  "format": "JSON"
+}
+```
+
+- `params` 占位符和 `database`、`schema` 范围与下方原生查询一致。省略 `table`、`columns`、`where`、`orderBy` 和工具参数 `limit`。若前缀已指定格式，`format` 必须与其一致。
+- 保留 SQL 原有的 `LIMIT` 或不设限的状态。计划本身受行数和字节预算限制，请检查 `truncated`。MySQL 的 `JSON`、`TREE` 计划文本在 `rows[0].EXPLAIN`。
+- MySQL 和 MariaDB 可查看带 `FOR UPDATE SKIP LOCKED` 的查询计划。普通查询仍拒绝锁定读。具体语法和格式还须由数据库版本支持。
 
 ### 原生只读 SQL
 
@@ -132,7 +161,7 @@ MySQL 使用 [`EXPLAIN FORMAT=TRADITIONAL`](https://dev.mysql.com/doc/refman/8.4
 }
 ```
 
-MySQL 仅接受单层 `SELECT`。支持 `JOIN`、`WHERE`、`GROUP BY`、`HAVING`、`ORDER BY`、`LIMIT` 以及 `COUNT`、`SUM`、`AVG`、`MIN`、`MAX` 等聚合函数。写语句、多语句、注释、提示、未知函数、锁定读和 `INTO` 在执行前被拒绝。查询在只读事务中使用绑定参数执行，受时间、响应字节和行数限制，默认最多返回 200 行聚合结果。
+六种 SQL 引擎支持单条只读查询，包括子查询、`UNION`、`CASE` 和常用内置函数。MySQL、MariaDB、SQLite 和 PostgreSQL 还支持 `WITH`。MySQL 可用 `EXISTS`、派生表、JSON 提取、时间运算、窗口排序和索引选择。嵌套引用同样检查授权。写语句、多语句、注释、优化器提示、未知函数、锁定读和 `INTO` 会被拒绝。
 
 每次执行前都需在独立的 MCP 表单中核对源、目标库、SQL、绑定值及实际行数上限。MySQL 预览展示代入参数后的 SQL，执行仍使用 `?` 绑定。客户端不支持表单、拒绝、取消或 60 秒内未同意时，查询不执行。重试需再次确认，选源确认不能代替本次审批。
 
@@ -142,10 +171,10 @@ MySQL 仅接受单层 `SELECT`。支持 `JOIN`、`WHERE`、`GROUP BY`、`HAVING`
 
 | 工具 | 参数范围 |
 | --- | --- |
-| `redis_read_command` | 单个 `key`，支持 `GET`、`TYPE`、`TTL`、`PTTL`、`EXISTS`、`STRLEN`、`LLEN`、`HLEN`、`SCARD`、`ZCARD`。`GET` 使用 `GETRANGE`，与 `redis_get` 返回相同的 Base64 片段，`TYPE` 返回 `type`，其他命令返回 `result` |
-| `mongodb_find_raw` | `filter` 支持标量、`$oid`、`$eq`、`$ne`、`$gt`、`$gte`、`$lt`、`$lte`、`$in`、`$nin` 和 `$exists`。`projection` 使用 0 或 1，`sort` 使用 1 或 -1 |
-| `mongodb_aggregate` | `pipeline` 最多 16 个阶段，支持 `$match`、`$project`、`$sort`、`$skip`、`$limit` 和 `$count`。末尾自动限制行数，禁用磁盘溢写。开启 `requireIndexedReads` 时，无法确认索引计划将拒绝执行 |
-| `es_query_dsl` | `query` 接受 `match_all`、`term`、`match`、`range`、`exists` 或一层 `bool`，不接受脚本。`fields` 限制返回的 `_source` |
+| `redis_read_command` | 单个 `key`，支持 `GET`、`TYPE`、`TTL`、`PTTL`、`EXISTS`、`STRLEN`、`LLEN`、`HLEN`、`SCARD`、`ZCARD`、`XLEN`、`EXPIRETIME`、`PEXPIRETIME`。`HEXISTS`、`HSTRLEN`、`SISMEMBER`、`ZRANK`、`ZREVRANK` 还须用 `argument` 指定字段或成员。`GET` 使用 `GETRANGE`，与 `redis_get` 返回相同的 Base64 片段，`TYPE` 返回 `type`，其他命令返回 `result` |
+| `mongodb_find_raw` | `filter` 支持标量、`$oid`、`$eq`、`$ne`、`$gt`、`$gte`、`$lt`、`$lte`、`$in`、`$nin`、`$exists`、`$all`、`$size`、`$type` 和一层 `$and`、`$or`、`$nor`。`projection` 使用 0 或 1，`sort` 使用 1 或 -1 |
+| `mongodb_aggregate` | `pipeline` 最多 16 个阶段，支持 `$match`、`$project`、`$sort`、`$skip`、`$limit`、`$count`、`$unwind`、`$sortByCount` 和 `$group`。分组键用字段路径或 `null`，累加器支持 `$sum`、`$avg`、`$min`、`$max`、`$first`、`$last`。末尾自动限制行数，禁用磁盘溢写。开启 `requireIndexedReads` 时，无法确认索引计划将拒绝执行 |
+| `es_query_dsl` | `query` 接受 `match_all`、`term`、`terms`、`ids`、`prefix`、`match`、`match_phrase`、`range`、`exists` 或一层 `bool`。用 `orderBy` 排序，不接受脚本。`fields` 限制返回的 `_source` |
 | `es_select_raw_sql` | 调用 `/_sql`。`FROM` 仅限与 `index` 一致的具体索引，不支持 JOIN。可用 `?` 和 `params` 绑定参数，返回按列名组织的行 |
 
 以下各行是独立的参数示例，按上表顺序调用。Redis 和 MongoDB 的多库源可另传 `database`。

@@ -99,6 +99,13 @@ function* read(db: SqliteDatabase, source: Source, plan: ReadPlan): Generator<Re
     return;
   }
   if (plan.mysqlSql) {
+    if (plan.tool === 'mysql_explain') {
+      // EXPLAIN is a top-level statement, so it cannot use query()'s CTE wrapper.
+      for (const row of db.prepare(plan.mysqlSql.text).iterate(...plan.mysqlSql.params.map(bind))) {
+        yield Object.fromEntries(Object.entries(row).map(([name, value]) => [name, scalar(value)]));
+      }
+      return;
+    }
     yield* query(db, plan.mysqlSql.text, plan.mysqlSql.params);
     return;
   }
@@ -152,7 +159,7 @@ function* read(db: SqliteDatabase, source: Source, plan: ReadPlan): Generator<Re
 export function sqliteRead(db: SqliteDatabase, source: Source, plan: ReadPlan) {
   const rows = [];
   const offset = typeof plan.position === 'number' ? plan.position : 0;
-  const limit = plan.limit + (supportsPagination(plan.tool) ? 1 : 0);
+  const limit = plan.limit + (supportsPagination(plan.tool) || (plan.tool === 'mysql_explain' && plan.mysqlSql) ? 1 : 0);
   let skipped = 0, bytes = 0;
   for (const row of read(db, source, plan)) {
     if (skipped++ < offset) continue;

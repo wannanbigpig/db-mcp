@@ -110,7 +110,7 @@ test('isolated real databases: TLS, native read-only grants, scopes, bounded dat
       await redisAdmin.set('tenant1:big', '中'.repeat(400000));
       await redisAdmin.hSet('tenant1:hash', 'field', 'value');
       await redisAdmin.set('tenant2:hidden', 'hidden-value');
-      await redisAdmin.sendCommand(['ACL', 'SETUSER', 'reader', 'on', '>' + secret, '~tenant1:*', '-@all', '+ping', '+getrange', '+type', '+memory|usage', '+scan', '+ttl']);
+      await redisAdmin.sendCommand(['ACL', 'SETUSER', 'reader', 'on', '>' + secret, '~tenant1:*', '-@all', '+ping', '+getrange', '+type', '+memory|usage', '+scan', '+ttl', '+hexists', '+zrank']);
       const db = mongoAdmin.db('test');
       await db.collection('reports').insertMany([{ id: 1, name: 'hello', password: 'hidden-value' }, { id: 2, name: '世界' }, { id: 99, name: '中'.repeat(20000) }]);
       await db.collection('hidden').insertOne({ secret: 'hidden-value' });
@@ -149,13 +149,19 @@ test('isolated real databases: TLS, native read-only grants, scopes, bounded dat
           assert.equal((await run('redis_read_command', { ...redis, command: 'TYPE' }))[0].type, 'string');
           assert.equal((await run('redis_read_command', { ...redis, command: 'GET' }))[0].value, Buffer.from('hello').toString('base64'));
           assert.equal((await run('redis_read_command', { ...redis, command: 'TTL' }))[0].result, -1);
+          assert.equal((await run('redis_read_command', { ...redis, key: 'tenant1:hash', command: 'HEXISTS', argument: 'field' }))[0].result, 1);
+          assert.equal((await run('redis_read_command', { ...redis, key: 'tenant1:missing', command: 'ZRANK', argument: 'x' }))[0].result, null);
           const mongo = { sourceId: 'mongo', collection: 'reports' };
           const rows = await run('mongodb_find_raw', { ...mongo, filter: { id: { $in: [1, 2] } },
             projection: { _id: 0, name: 1, password: 1 }, sort: { id: 1 } });
           assert.deepEqual(rows, [{ name: 'hello', password: '[REDACTED]' }, { name: '世界' }]);
           assert.deepEqual(await run('mongodb_aggregate', { ...mongo,
             pipeline: [{ $match: { id: { $lt: 99 } } }, { $count: 'total' }] }), [{ total: { $numberInt: '2' } }]);
-          assert.equal(approvals, 5);
+          const grouped = await run('mongodb_aggregate', { ...mongo, pipeline: [
+            { $match: { $or: [{ id: 1 }, { id: 2 }] } }, { $group: { _id: null, total: { $sum: '$id' } } },
+          ] });
+          assert.deepEqual(grouped, [{ _id: null, total: { $numberInt: '3' } }]);
+          assert.equal(approvals, 8);
         } finally { await target.close(); }
       });
       await t.test('opt-in masking, concurrent catalog pages and read-only probes over TLS', async () => {
@@ -494,6 +500,56 @@ test('isolated real databases: TLS, native read-only grants, scopes, bounded dat
           assert.deepEqual(mixed.map(row => [Number(row.SEQ_IN_INDEX), row.COLUMN_NAME]), [[1, 'label'], [2, 'private_value']]);
         } finally { await target.close(); }
       });
+      await t.test('native MySQL EXPLAIN returns the estimated plan for a locking queue query in all formats', async () => {
+        await mysqlAdmin!.query('CREATE TABLE test.wecom_archive_attachments (' +
+          'attachment_id INT PRIMARY KEY, seq INT, sdkfileid TEXT, filename TEXT, expected_md5 CHAR(32), expected_size INT, attempts INT, ' +
+          'corp_id VARCHAR(32), tenant_id INT, status VARCHAR(32), next_attempt DATETIME(3), KEY queue (corp_id,tenant_id,next_attempt,attachment_id))');
+        await mysqlAdmin!.query('CREATE TABLE test.wecom_archive_messages (' +
+          'corp_id VARCHAR(32), tenant_id INT, seq INT, envelope JSON, PRIMARY KEY (corp_id,tenant_id,seq))');
+        await mysqlAdmin!.query("INSERT INTO test.wecom_archive_attachments VALUES (1,7,'file','fixture.txt',NULL,10,0,'fixture',1,'pending',UTC_TIMESTAMP(3))");
+        await mysqlAdmin!.query("INSERT INTO test.wecom_archive_messages VALUES ('fixture',1,7,JSON_OBJECT('publickey_ver','2'))");
+        await mysqlAdmin!.query("CREATE USER 'explain_reader'@'%' IDENTIFIED BY ?", [secret]);
+        await mysqlAdmin!.query("GRANT SELECT ON test.wecom_archive_attachments TO 'explain_reader'@'%'");
+        await mysqlAdmin!.query("GRANT SELECT ON test.wecom_archive_messages TO 'explain_reader'@'%'");
+        const original = config.sources.find(source => source.engine === 'mysql')!;
+        const target = new SourceRegistry(parseV2Config({ ...config, sources: [{
+          ...original, username: 'explain_reader', access: { rawSql: true }, budgets: { maxRows: 10, maxItemBytes: 16384 },
+        }] }), createAdapterFactory());
+        const sql = 'SELECT attachment_id,seq,sdkfileid,filename,expected_md5,expected_size,attempts FROM wecom_archive_attachments a ' +
+          "WHERE corp_id=? AND tenant_id=1 AND status IN ('pending','error','downloading') " +
+          'AND next_attempt<=(UTC_TIMESTAMP(3)+INTERVAL 8 HOUR) AND EXISTS (SELECT 1 FROM wecom_archive_messages m ' +
+          'WHERE m.corp_id=a.corp_id AND m.tenant_id=a.tenant_id AND m.seq=a.seq ' +
+          "AND JSON_UNQUOTE(JSON_EXTRACT(m.envelope,'$.publickey_ver'))='2') ORDER BY next_attempt,attachment_id LIMIT 1 FOR UPDATE SKIP LOCKED";
+        const args = { sourceId: original.id, sql, params: ['fixture'] };
+        try {
+          const application = new Dispatcher(target);
+          const previews: string[] = [];
+          for (const format of ['TRADITIONAL', 'JSON', 'TREE']) {
+            const result = await application.call('mysql_explain', { ...args, format }, undefined, async message => {
+              previews.push(JSON.parse(message.slice(message.indexOf('\n') + 1)).sql);
+              return 'accept';
+            });
+            assert.equal(result.isError, undefined, result.content[0].text);
+            const { rows, truncated } = JSON.parse(result.content[0].text);
+            assert.equal(truncated, false);
+            assert.equal(previews.at(-1), 'EXPLAIN FORMAT=' + format + ' ' + sql.replace('?', "'fixture'"));
+            if (format === 'TRADITIONAL') assert.deepEqual(rows.map((row: { table: string }) => row.table).sort(), ['a', 'm']);
+            if (format === 'JSON') assert.ok(JSON.parse(rows[0].EXPLAIN).query_block);
+            if (format === 'TREE') assert.match(rows[0].EXPLAIN, /-> Limit: 1/);
+          }
+          assert.equal(previews.length, 3);
+          const denied = await application.call('mysql_select_raw_sql', args);
+          assert.equal(JSON.parse(denied.content[0].text).error.details.reason, 'unsupported_sql');
+          const read = await application.call('mysql_select_raw_sql',
+            { ...args, sql: sql.split(' FOR UPDATE')[0] }, undefined, async () => 'accept');
+          assert.equal(JSON.parse(read.content[0].text).rows?.[0]?.attachment_id, 1, read.content[0].text);
+          const pasted = await application.call('mysql_explain', {
+            sourceId: original.id, sql: 'explain format=tree WITH candidates AS (SELECT seq, ROW_NUMBER() OVER ' +
+              '(ORDER BY next_attempt) AS n FROM wecom_archive_attachments) SELECT seq FROM candidates WHERE n = 1',
+          }, undefined, async () => 'accept');
+          assert.match(JSON.parse(pasted.content[0].text).rows[0].EXPLAIN, /row_number/i);
+        } finally { await target.close(); }
+      });
       await t.test('opt-in MySQL SQL reads honor native grants and bound the result without limiting aggregation input', async () => {
         const privateValue = 'native-sql-private-value';
         const privateParameter = 'native-sql-private-parameter';
@@ -679,6 +735,7 @@ test('isolated real databases: TLS, native read-only grants, scopes, bounded dat
           for (const { username, grant } of unsafeAccounts) {
             const rejected = await run(tool, { sourceId: username, sql: 'SELECT id FROM native_sql_groups' }, 'SCOPE_DENIED', 'unsafe_mysql_grants');
             assert.ok(!JSON.stringify(rejected).includes(grant));
+            await run('mysql_explain', { sourceId: username, sql: 'SELECT id FROM native_sql_groups' }, 'SCOPE_DENIED', 'unsafe_mysql_grants');
           }
           const sensitiveAuditValues = [secret, privateValue, privateParameter, sql, groupedApprovalSql, ...unsafeAccounts.map(account => account.grant)];
           assert.ok(audit.every(event => sensitiveAuditValues.every(value => !event.includes(value))));

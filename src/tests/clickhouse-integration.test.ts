@@ -171,6 +171,21 @@ test('isolated ClickHouse: metadata, precision and approved native reads',
       assert.equal(registry.get('raw_reader').status, 'disconnected');
       assert.deepEqual((await raw('raw_reader', rawSql, ['exact-row'], 'accept')).rows,
         [{ id: '9007199254740993', amount: '123456789101112.1234' }]);
+      const union = await dispatcher.call('mysql_select_raw_sql', {
+        sourceId: 'raw_reader', sql: 'SELECT id FROM native_items UNION ALL SELECT id FROM reports LIMIT 1', limit: 1,
+      }, undefined, async message => {
+        const { sql } = JSON.parse(message.slice(message.indexOf('\n') + 1));
+        assert.match(sql, /^SELECT \* FROM \( .* UNION ALL .* LIMIT 1 \) LIMIT 1$/);
+        return 'accept';
+      });
+      assert.deepEqual(JSON.parse(union.content[0].text).rows, [{ id: '9007199254740993' }]);
+      for (const format of ['PLAN', 'PIPELINE', 'AST', 'SYNTAX', 'ESTIMATE']) {
+        const plan = await dispatcher.call('mysql_explain', {
+          sourceId: 'raw_reader', sql: 'EXPLAIN ' + format + ' ' + rawSql, params: ['exact-row'],
+        }, undefined, async () => 'accept');
+        assert.equal(plan.isError, undefined, format + ' ' + plan.content[0].text);
+        assert.ok(JSON.parse(plan.content[0].text).rows.length, format);
+      }
       const matchMeasure = async (where: Record<string, unknown>) =>
         (await call('select_rows', { table: 'measures', columns: ['id'], where }, 'raw_reader')).rows;
       for (const price of [1.239, '1.239', '1239e-3', 1e-7, '-1.201']) {

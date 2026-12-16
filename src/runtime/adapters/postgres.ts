@@ -348,7 +348,7 @@ export class PostgresReadAdapter implements ReadAdapter {
         return;
       }
       await abortable(client.query('BEGIN READ ONLY'), signal);
-      if (plan.tool === 'mysql_explain') {
+      if (plan.tool === 'mysql_explain' && !plan.postgresSql) {
         yield await explainSelect(client, this.source, plan, signal);
         return;
       }

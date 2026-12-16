@@ -9,7 +9,10 @@ type Token = { kind: 'word' | 'identifier' | 'string' | 'number' | 'parameter' |
 type Edit = Pick<Token, 'start' | 'end' | 'text'>;
 
 const aggregateFunctions = new Set(['COUNT', 'SUM', 'AVG', 'MIN', 'MAX']);
+const readFunctions = new Set([...aggregateFunctions, 'LOWER', 'UPPER', 'LENGTH', 'ABS', 'ROUND', 'FLOOR', 'CEIL',
+  'SUBSTR', 'CONCAT', 'COALESCE', 'NULLIF']);
 const keywords = new Set([
+  'WHEN', 'THEN', 'ELSE', 'END', 'CASE', 'EXISTS',
   'SELECT', 'DISTINCT', 'ALL', 'FROM', 'AS', 'ONLY', 'TABLE', 'LATERAL', 'JOIN', 'INNER', 'LEFT', 'RIGHT', 'FULL', 'OUTER', 'CROSS', 'NATURAL', 'ON', 'USING',
   'WHERE', 'GROUP', 'BY', 'HAVING', 'ORDER', 'ASC', 'DESC', 'NULLS', 'FIRST', 'LAST', 'LIMIT', 'OFFSET', 'FETCH', 'ROWS', 'ROW',
   'NOT', 'AND', 'OR', 'IS', 'NULL', 'TRUE', 'FALSE', 'BETWEEN', 'IN', 'LIKE', 'ILIKE', 'ESCAPE', 'COLLATE', 'OPERATOR',
@@ -75,6 +78,7 @@ class SelectParser {
   private readonly ordinalParams = new Set<number>();
   private readonly tableAliases = new Set<string>();
   private readonly columnQualifiers = new Set<string>();
+  private readonly ctes = new Set<string>();
   private i = 0;
 
   constructor(private readonly sql: string, private readonly defaultSchema: string, private readonly allowedSchemas: readonly string[],
@@ -83,19 +87,43 @@ class SelectParser {
     this.tokens = tokenize(sql);
   }
 
-  parse(limit: number): { text: string; placeholderOffsets: PostgresSqlPlaceholder[] } {
+  private selectBlock(): void {
     this.expect('SELECT');
     if (!this.take('DISTINCT')) this.take('ALL');
     this.list(() => this.projection());
-    this.expect('FROM');
-    this.relation();
-    if (this.dialect !== 'elasticsearch') while (this.join()) {}
+    if (this.take('FROM')) {
+      this.relation();
+      if (this.dialect !== 'elasticsearch') while (this.join()) {}
+    } else if (this.dialect !== 'postgres') unsupported();
     if (this.take('WHERE')) this.expression();
     if (this.take('GROUP')) {
       this.expect('BY');
       this.list(() => this.positionExpression());
     }
     if (this.take('HAVING')) this.expression();
+  }
+
+  private query(limit?: number): void {
+    const local: string[] = [];
+    if (this.dialect === 'postgres' && this.take('WITH')) {
+      this.list(() => {
+        const name = this.name(this.identifier());
+        if (this.ctes.has(name)) unsupported();
+        this.expect('AS');
+        this.expect('(');
+        this.query();
+        this.expect(')');
+        this.ctes.add(name);
+        local.push(name);
+      });
+    }
+    this.selectBlock();
+    const clickhouseUnion = this.dialect === 'clickhouse' && this.current?.text === 'UNION';
+    while (this.dialect !== 'elasticsearch' && this.take('UNION')) {
+      if (!this.take('ALL')) this.take('DISTINCT');
+      this.selectBlock();
+    }
+    for (const name of local) this.ctes.delete(name);
     if (this.take('ORDER')) {
       this.expect('BY');
       this.list(() => {
@@ -105,17 +133,32 @@ class SelectParser {
       });
     }
     const boundsStart = this.tokens[this.i - 1]!.end;
-    const rowLimit = this.take('LIMIT') ? Math.min(limit, this.integer()) : limit;
+    const requested = this.take('LIMIT') ? this.integer() : undefined;
     const offset = this.take('OFFSET') ? this.integer() : undefined;
+    // Cap only the outer data query. Inner queries and plans retain their own bounds.
+    if (limit !== undefined && clickhouseUnion) {
+      // In ClickHouse a trailing LIMIT belongs to the final branch. Preserve
+      // that branch's bounds and apply the tool budget to the combined rows.
+      this.edits.push({ start: 0, end: 0, text: 'SELECT * FROM (' },
+        { start: this.tokens[this.i - 1].end, end: this.sql.length, text: ') LIMIT ' + limit });
+    } else if (limit !== undefined) {
+      const rowLimit = Math.min(limit, requested ?? limit);
+      this.edits.push({ start: boundsStart, end: this.sql.length, text: ' LIMIT ' + rowLimit + (offset === undefined ? '' : ' OFFSET ' + offset) });
+    }
+  }
+
+  parse(limit?: number): { text: string; placeholderOffsets: PostgresSqlPlaceholder[] } {
+    this.query(limit);
+    const end = this.tokens[this.i - 1].end;
     this.take(';');
     if (this.current || (this.dialect !== 'postgres' && [...this.columnQualifiers].some(name => !this.tableAliases.has(name)))) unsupported();
-    this.edits.push({ start: boundsStart, end: this.sql.length, text: ' LIMIT ' + rowLimit + (offset === undefined ? '' : ' OFFSET ' + offset) });
     let position = 0;
     let result = '';
     for (const edit of this.edits.sort((a, b) => a.start - b.start)) {
       result += this.sql.slice(position, edit.start) + edit.text;
       position = edit.end;
     }
+    if (limit === undefined) result += this.sql.slice(position, end);
     const originalParams = this.tokens.filter(item => item.kind === 'parameter');
     // Generated relation and aggregate names contain no parameter tokens, so
     // their rewrites preserve the parameter sequence and only move offsets.
@@ -176,6 +219,14 @@ class SelectParser {
   }
 
   private relation(): void {
+    if (this.dialect !== 'elasticsearch' && this.take('(')) {
+      this.query();
+      this.expect(')');
+      const alias = this.alias();
+      if (!alias) unsupported();
+      this.tableAliases.add(alias);
+      return;
+    }
     const first = this.identifier();
     if (this.dialect === 'elasticsearch') {
       if (this.name(first) !== this.defaultSchema) unsupported();
@@ -186,6 +237,10 @@ class SelectParser {
     const second = this.take('.') ? this.identifier() : undefined;
     const schema = second ? this.name(first) : this.defaultSchema;
     const table = this.name(second ?? first);
+    if (!second && this.ctes.has(table)) {
+      this.alias();
+      return;
+    }
     if (!this.allowedSchemas.includes(schema) || (this.dialect === 'postgres' && !postgresSchemaPattern.test(schema))) unsupported();
     const qualified = quotePostgresIdentifier(schema) + '.' + quotePostgresIdentifier(table);
     this.relations.set(qualified, { schema, table });
@@ -246,7 +301,8 @@ class SelectParser {
         this.calculate();
       } else if (this.take('IN')) {
         this.expect('(');
-        this.list(() => this.calculate());
+        if (this.dialect !== 'elasticsearch' && this.current?.text === 'SELECT') this.query();
+        else this.list(() => this.calculate());
         this.expect(')');
       } else if (this.take('LIKE') || this.take('ILIKE')) this.calculate();
       else if (not) unsupported();
@@ -266,8 +322,22 @@ class SelectParser {
 
   private atom(): void {
     if (this.take('(')) {
-      this.expression();
+      if (this.dialect !== 'elasticsearch' && this.current?.text === 'SELECT') this.query();
+      else this.expression();
       this.expect(')');
+      return;
+    }
+    if (this.dialect !== 'elasticsearch' && this.take('EXISTS')) {
+      this.expect('(');
+      this.query();
+      this.expect(')');
+      return;
+    }
+    if (this.take('CASE')) {
+      if (this.current?.text !== 'WHEN') this.expression();
+      do { this.expect('WHEN'); this.expression(); this.expect('THEN'); this.expression(); } while (this.current?.text === 'WHEN');
+      if (this.take('ELSE')) this.expression();
+      this.expect('END');
       return;
     }
     const token = this.current;
@@ -281,13 +351,13 @@ class SelectParser {
       this.columnQualifiers.add(this.name(token));
       this.identifier();
     } else if (this.take('(')) {
-      if (token.kind !== 'word' || !aggregateFunctions.has(token.text)) unsupported();
-      if (this.dialect !== 'elasticsearch') {
+      if (token.kind !== 'word' || !readFunctions.has(token.text)) unsupported();
+      if (this.dialect !== 'elasticsearch' && !(this.dialect === 'postgres' && ['COALESCE', 'NULLIF'].includes(token.text))) {
         this.edits.push({ start: token.start, end: token.end, text: 'pg_catalog.' + token.text.toLowerCase() });
       }
       if (token.text !== 'COUNT' || !this.take('*')) {
-        this.take('DISTINCT');
-        this.expression();
+        if (aggregateFunctions.has(token.text)) this.take('DISTINCT');
+        this.list(() => this.expression());
       }
       this.expect(')');
     }
@@ -314,14 +384,15 @@ export function compileElasticSelect(sql: string, index: string, params: Postgre
   return { text, params };
 }
 
-export function parsePostgresSelectSql(sql: string, paramCount: number, limit: number, defaultSchema: string, allowedSchemas: readonly string[]) {
+export function parsePostgresSelectSql(sql: string, paramCount: number, limit: number, defaultSchema: string, allowedSchemas: readonly string[], prefix = '') {
   const parser = new SelectParser(sql, defaultSchema, allowedSchemas);
-  const { text, placeholderOffsets } = parser.parse(limit);
+  const { text, placeholderOffsets } = parser.parse(prefix ? undefined : limit);
   const indexes = new Set(placeholderOffsets.map(item => item.index));
   if (indexes.size !== paramCount || [...indexes].some(index => index >= paramCount)) {
     throw new SafeError('INVALID_ARGUMENT', { reason: 'invalid_sql_params', path: '$.params' });
   }
-  return { text, placeholderOffsets, relations: [...parser.relations.values()] };
+  for (const item of placeholderOffsets) { item.start += prefix.length; item.end += prefix.length; }
+  return { text: prefix + text, placeholderOffsets, relations: [...parser.relations.values()] };
 }
 
 function previewValue(value: PostgresSqlValue, avoidOrdinal?: true): string {
@@ -355,7 +426,7 @@ export type NativeSelect = {
 };
 
 export function compileNativeSelect(engine: NativeDialect, sql: string, params: PostgresSqlValue[], limit: number,
-  schema: string, schemas: readonly string[]): NativeSelect {
+  schema: string, schemas: readonly string[], prefix = ''): NativeSelect {
   if (Buffer.byteLength(sql) > 8192) unsupported();
   const input = tokenize(sql, engine);
   if (input.at(-1)?.text === ';') input.pop();
@@ -368,7 +439,7 @@ export function compileNativeSelect(engine: NativeDialect, sql: string, params: 
     if (engine === 'clickhouse' && token.text === '(' && input[index - 1]?.text === 'COUNT' && input[index + 1]?.text === ')') return '( *';
     if (token.kind === 'string' || token.kind === 'number' || token.kind === 'symbol') return raw;
     if (token.kind === 'word' && (keywords.has(token.text) || token.text === 'NEXT' ||
-        (aggregateFunctions.has(token.text) && input[index + 1]?.text === '('))) return token.text;
+        (readFunctions.has(token.text) && input[index + 1]?.text === '('))) return token.text;
     const name = token.kind === 'identifier' ? raw.slice(1, -1) : engine === 'oracle' ? token.text : raw;
     if (!/^[A-Za-z_][A-Za-z0-9_$]{0,62}$/.test(name)) unsupported();
     if (engine === 'oracle' && /^(?:NEXTVAL|CURRVAL|ROWID|ROWNUM|ORA_ROWSCN)$/i.test(name)) unsupported();
@@ -396,16 +467,14 @@ export function compileNativeSelect(engine: NativeDialect, sql: string, params: 
     }
   }
   const parser = new SelectParser(tokens.join(' '), schema, schemas, engine);
-  const parsed = parser.parse(maxRows);
+  const parsed = parser.parse(prefix ? undefined : maxRows);
   const used = new Set(parsed.placeholderOffsets.map(p => p.index));
   if (used.size !== params.length || [...used].some(index => index >= params.length)) {
     throw new SafeError('INVALID_ARGUMENT', { reason: 'invalid_sql_params', path: '$.params' });
   }
   const compiled = tokenize(parsed.text);
-  const bounds = compiled.findIndex(token => token.text === 'LIMIT');
+  const bounds = engine === 'oracle' ? compiled.findIndex(token => token.text === 'LIMIT') : compiled.length;
   const body = compiled.slice(0, bounds);
-  const rowCount = number(compiled[bounds + 1]?.text);
-  const offset = compiled[bounds + 2]?.text === 'OFFSET' ? number(compiled[bounds + 3]?.text) : undefined;
   const inputs = input.filter(token => token.kind === 'parameter');
   const values: PostgresSqlValue[] = engine === 'oracle' ? [] : [...params];
   const output: string[] = [];
@@ -413,7 +482,7 @@ export function compileNativeSelect(engine: NativeDialect, sql: string, params: 
   for (let i = 0; i < body.length; i++) {
     const token = body[i];
     if (token.text === 'ONLY') continue;
-    if (token.text === 'PG_CATALOG' && body[i + 1]?.text === '.' && aggregateFunctions.has(body[i + 2]?.text)) {
+    if (token.text === 'PG_CATALOG' && body[i + 1]?.text === '.' && readFunctions.has(body[i + 2]?.text)) {
       const fn = body[i + 2].text;
       output.push(engine === 'clickhouse' ? fn.toLowerCase() : fn);
       i += 2;
@@ -429,12 +498,11 @@ export function compileNativeSelect(engine: NativeDialect, sql: string, params: 
     } else output.push(token.text);
   }
   if (engine === 'oracle') {
+    const rowCount = number(compiled[bounds + 1]?.text);
+    const offset = compiled[bounds + 2]?.text === 'OFFSET' ? number(compiled[bounds + 3]?.text) : undefined;
     if (offset !== undefined) output.push('OFFSET ' + offset + ' ROWS');
     output.push('FETCH FIRST ' + rowCount + ' ROWS ONLY');
-  } else {
-    output.push('LIMIT ' + rowCount);
-    if (offset !== undefined) output.push('OFFSET ' + offset);
   }
-  const text = output.join(' ');
+  const text = prefix + output.join(' ');
   return { engine, text, params: values, relations: [...parser.relations.values()] };
 }

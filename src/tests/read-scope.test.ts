@@ -65,6 +65,93 @@ test('native MySQL reads authorize the selected database and all explicit refere
   }
 });
 
+test('native mysql_explain requires both tools, checks nested references and never widens normal SELECT', () => {
+  const sql = 'SELECT a.id FROM reports a WHERE EXISTS (SELECT 1 FROM archive.events m WHERE m.id=a.id) LIMIT 1 FOR UPDATE SKIP LOCKED';
+  for (const access of [{}, scoped('mysql'), { rawSql: true, allowedTools: ['mysql_explain'] },
+    { rawSql: true, allowedTools: ['mysql_select_raw_sql'] }]) {
+    const source = parseV2Config(input('mysql', access)).sources[0];
+    assert.throws(() => authorize(source, 'mysql_explain', { sql }), { code: 'SCOPE_DENIED' });
+  }
+  const profile = input('mysql', { rawSql: true });
+  const raw = profile.sources[0];
+  const excluded = parseV2Config({ ...profile, sources: [{ ...raw, excludeDatabases: ['Archive'] }] }).sources[0];
+  const fixed = parseV2Config({ ...profile, sources: [{ ...raw, databaseScope: 'default' }] }).sources[0];
+  const maria = parseV2Config({ ...profile, sources: [{ ...raw, engine: 'mariadb' }] }).sources[0];
+  assert.equal(authorize(maria, 'mysql_explain', { sql }).mysqlSql?.text, 'EXPLAIN FORMAT=TRADITIONAL ' + sql);
+  assert.throws(() => authorize(maria, 'mysql_explain', { sql, format: 'TREE' }), { code: 'INVALID_ARGUMENT' });
+  assert.throws(() => authorize(excluded, 'mysql_explain', { sql }), {
+    code: 'SCOPE_DENIED', details: { reason: 'database_denied', path: '$.sql' },
+  });
+  assert.throws(() => authorize(fixed, 'mysql_explain', { sql }), {
+    code: 'INVALID_ARGUMENT', details: { reason: 'database_selection_disabled', path: '$.sql' },
+  });
+  assert.throws(() => authorize(fixed, 'mysql_select_raw_sql', { sql }), {
+    code: 'INVALID_ARGUMENT', details: { reason: 'unsupported_sql', path: '$.sql' },
+  });
+});
+
+test('mysql_explain publishes mutually exclusive structured and native inputs', async () => {
+  const { AjvJsonSchemaValidator } = await import('@modelcontextprotocol/sdk/validation/ajv-provider.js');
+  const sources = parseV2Config(input('mysql', { rawSql: true })).sources;
+  const schema = catalog(sources).find(tool => tool.name === 'mysql_explain')!.inputSchema;
+  const validate = new AjvJsonSchemaValidator().getValidator(schema);
+  const native = { sourceId: 'mysql', sql: 'SELECT ?', params: [1], format: 'JSON' };
+  const structured = { sourceId: 'mysql', table: 'reports', where: { id: 1 }, limit: 1 };
+  assert.ok(validate(native).valid && validate(structured).valid);
+  for (const invalid of [{ sourceId: 'mysql' }, { ...structured, sql: 'SELECT 1' }, { ...structured, format: 'JSON' },
+    { ...native, limit: 1 }, { ...native, columns: ['id'] }, { ...native, format: 'ANALYZE' }]) {
+    assert.ok(!validate(invalid).valid);
+  }
+});
+
+test('native mysql_explain approves the exact plan before connecting and budgets plan rows independently', async () => {
+  const profile = input('mysql', { rawSql: true });
+  const config = parseV2Config({ ...profile, sources: [{ ...profile.sources[0], budgets: { maxRows: 1 }, masking: {} }] });
+  const plans: ReadPlan[] = [];
+  const registry = new SourceRegistry(config, async () => ({
+    connect: async () => {}, close: async () => {},
+    async *read(plan) {
+      plans.push(plan);
+      if (plan.mysqlSql?.text.startsWith('EXPLAIN FORMAT=TREE')) yield { EXPLAIN: 'Filter: alice@example.test' };
+      else { yield { table: 'a' }; yield { table: 'm' }; }
+    },
+  }));
+  try {
+    const dispatcher = new Dispatcher(registry);
+    const tool = 'mysql_explain';
+    const sql = "SELECT a.id FROM reports a JOIN events m ON m.id=a.id WHERE a.name=? LIMIT 50 FOR UPDATE SKIP LOCKED";
+    const args = { sourceId: 'mysql', sql, params: ["O'Neil"] };
+    for (const extra of [{ table: 'reports' }, { schema: 'public' }, { columns: ['id'] }, { where: {} }, { limit: 1 },
+      { orderBy: [] }, { analyze: true }, { format: 'ANALYZE' }, { params: [] }, { sql: 'EXPLAIN ANALYZE SELECT ?' },
+      { sql: 'SELECT ?; SELECT 1' }, { sql: 'SELECT custom_fn(?)' }, { sql: 'SELECT ? INTO @out' }]) {
+      const denied = await dispatcher.call(tool, { ...args, ...extra });
+      assert.equal(JSON.parse(denied.content[0].text).error.code, 'INVALID_ARGUMENT', JSON.stringify(extra));
+    }
+    for (const extra of [{}, { table: 'reports', format: 'JSON' }, { table: 'reports', params: [] }]) {
+      const denied = await dispatcher.call(tool, { sourceId: 'mysql', ...extra });
+      assert.equal(JSON.parse(denied.content[0].text).error.code, 'INVALID_ARGUMENT');
+    }
+    assert.equal(JSON.parse((await dispatcher.call(tool, args)).content[0].text).error.code, 'APPROVAL_UNAVAILABLE');
+    const previews: string[] = [];
+    const call = async (decision: 'accept' | 'decline', format?: string) => {
+      const result = await dispatcher.call(tool, { ...args, format }, undefined, async message => {
+        previews.push(JSON.parse(message.slice(message.indexOf('\n') + 1)).sql);
+        return decision;
+      });
+      return JSON.parse(result.content[0].text);
+    };
+    assert.equal((await call('decline')).error.code, 'APPROVAL_DENIED');
+    assert.equal(registry.get('mysql').status, 'disconnected');
+    assert.deepEqual(await call('accept'), { rows: [{ table: 'a' }], truncated: true, reason: 'row_limit' });
+    assert.deepEqual(await call('accept', 'TREE'), { rows: [{ EXPLAIN: 'Filter: al***@example.test' }], truncated: false });
+    assert.deepEqual(previews, ['TRADITIONAL', 'TRADITIONAL', 'TREE'].map(format =>
+      'EXPLAIN FORMAT=' + format + ' ' + sql.replace('?', "'O''Neil'")));
+    assert.equal(plans.length, 2);
+    assert.equal(plans[0].mysqlSql?.text, 'EXPLAIN FORMAT=TRADITIONAL ' + sql);
+    assert.deepEqual(plans[0].mysqlSql?.params, args.params);
+  } finally { await registry.close(); }
+});
+
 test('native MySQL reads never connect after approval expires even if the client accepts', async t => {
   const config = parseV2Config(input('mysql', { rawSql: true }));
   const registry = new SourceRegistry(config, async () => assert.fail('Expired approval must not connect'));

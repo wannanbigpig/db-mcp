@@ -6,6 +6,8 @@
 
 The JSON examples show tool arguments. Substitute authorized source IDs, databases, tables and fields. **Check `enabledTools` for the target source in `list_sources`**. The client’s tool list may include tools available only on other sources.
 
+Table and document reads, aggregations and Redis scans default to **100** results when you omit the tool's `limit` argument. Set `limit` to request another size, subject to the source's `maxRows` and byte budgets. SQL limits apply to the outer result. Subqueries retain their own limits. The engine may scan more rows than it returns.
+
 ## Sources and connections
 
 | Tool | When to use it | Contacts the database |
@@ -43,7 +45,7 @@ MySQL, MariaDB, SQLite, PostgreSQL, Oracle and ClickHouse share the tools below,
 | `list_indexes` | Pass `table` for indexes and ordered fields. ClickHouse exposes primary and data skipping indexes. Its primary key can contain duplicates |
 | `list_foreign_keys` | Complete relationships with all columns authorized on both ends. Unavailable on ClickHouse |
 | `select_rows` | Pass `table` and optionally `columns`, `where`, `orderBy` and `limit`. A `null` equality filter means `IS NULL` |
-| `mysql_explain` | Estimated plans for structured queries on authorized base tables in MySQL, MariaDB, SQLite and PostgreSQL |
+| `mysql_explain` | Structured and native plans for MySQL, MariaDB, SQLite and PostgreSQL. Native plans only for ClickHouse |
 | `mysql_select_raw_sql` | One read-only `SELECT` on any of the six SQL engines. Disabled by default and requires approval on every call |
 
 ### Read structure and comments together
@@ -107,7 +109,34 @@ Call `mysql_explain` to examine a lookup by `id` on a base table. The `limit` ap
 { "sourceId": "reports", "table": "orders", "columns": ["id"], "where": { "id": 1 }, "limit": 1 }
 ```
 
-MySQL uses [`EXPLAIN FORMAT=TRADITIONAL`](https://dev.mysql.com/doc/refman/8.4/en/explain.html). Full column access exposes candidate indexes, chosen indexes and optimizer notes. A column allowlist hides index and partition details. PostgreSQL accepts `schema` and uses `EXPLAIN (FORMAT JSON)` to return the plan node `type` and estimated `rows`.
+Structured MySQL queries use [`EXPLAIN FORMAT=TRADITIONAL`](https://dev.mysql.com/doc/refman/8.4/en/explain.html). Full column access exposes candidate indexes, chosen indexes and optimizer notes. A column allowlist hides index and partition details. PostgreSQL accepts `schema` and uses `EXPLAIN (FORMAT JSON)` to return the plan node `type` and estimated `rows`.
+
+### Native SQL estimated plans
+
+Use a [dedicated reader](CONFIGURATION.en.md#native-sql) with both `mysql_explain` and `mysql_select_raw_sql` in `enabledTools`. Supply one supported `SELECT` with or without an `EXPLAIN` prefix. Each request needs approval of the full preview. The tool rejects `EXPLAIN ANALYZE`, writes and multiple statements. Oracle [EXPLAIN PLAN](https://docs.oracle.com/en/database/oracle/oracle-database/19/sqlrf/EXPLAIN-PLAN.html) stores plan rows in a table, so this tool excludes Oracle.
+
+| Engine | `format` values, default first | Example prefix |
+| --- | --- | --- |
+| MySQL | `TRADITIONAL`, `JSON`, `TREE` | `EXPLAIN FORMAT=TREE` |
+| MariaDB | `TRADITIONAL`, `JSON` | `EXPLAIN FORMAT=JSON` |
+| PostgreSQL | `TEXT`, `JSON`, `XML`, `YAML` | `EXPLAIN (VERBOSE, FORMAT JSON)` |
+| SQLite | `QUERY PLAN`, `BYTECODE` | `EXPLAIN QUERY PLAN` or `EXPLAIN` for bytecode |
+| ClickHouse | `PLAN`, `PIPELINE`, `AST`, `SYNTAX`, `ESTIMATE` | `EXPLAIN PIPELINE` |
+
+This example uses MySQL.
+
+```json
+{
+  "sourceId": "reports-sql",
+  "sql": "SELECT a.id FROM tasks a WHERE a.due_at <= UTC_TIMESTAMP(3) + INTERVAL 8 HOUR AND EXISTS (SELECT 1 FROM events e WHERE e.task_id = a.id AND JSON_UNQUOTE(JSON_EXTRACT(e.payload, '$.version')) = ?) ORDER BY a.due_at, a.id LIMIT 1 FOR UPDATE SKIP LOCKED",
+  "params": ["2"],
+  "format": "JSON"
+}
+```
+
+- The same placeholders and `database` and `schema` rules apply as for native SQL below. Omit `table`, `columns`, `where`, `orderBy` and the tool's `limit` argument. If you supply a format in both places, the values must agree.
+- The tool preserves the original SQL `LIMIT` or its absence. Check `truncated` for row and byte limits on the plan itself. MySQL returns `JSON` and `TREE` plans in `rows[0].EXPLAIN`.
+- MySQL and MariaDB allow `FOR UPDATE SKIP LOCKED` in plans. Regular reads still reject locking clauses. Syntax and format availability depend on the database version.
 
 ### Native read-only SQL
 
@@ -132,7 +161,7 @@ This `mysql_select_raw_sql` example joins and aggregates across MySQL databases.
 }
 ```
 
-MySQL accepts a single `SELECT` without nested queries. It supports `JOIN`, `WHERE`, `GROUP BY`, `HAVING`, `ORDER BY`, `LIMIT` and aggregates including `COUNT`, `SUM`, `AVG`, `MIN` and `MAX`. It rejects writes, multiple statements, comments, optimizer hints, unknown functions, locking reads and `INTO` before execution. The query uses bound parameters in a read-only transaction with time and byte limits. The default row budget caps aggregate output at 200 rows.
+All six SQL engines accept a single read-only query with subqueries, `UNION`, `CASE` and selected built-in functions. MySQL, MariaDB, SQLite and PostgreSQL also support `WITH`. MySQL supports `EXISTS`, derived tables, JSON extraction, date arithmetic, window ordering and index selection. Nested references undergo the same authorization checks. The parser rejects writes, multiple statements, comments, optimizer hints, unknown functions, locking reads and `INTO`.
 
 Each call requires a separate MCP form to review the source, target database, SQL, parameter values and effective row limit. MySQL previews show substituted values and execution uses `?` bindings. The query stops if the client lacks form support, the user declines or cancels, or approval takes longer than 60 seconds. Every retry requires fresh approval, independent of source selection.
 
@@ -142,10 +171,10 @@ Enable `access.rawQuery` on a dedicated database-scope reader without `writes`. 
 
 | Tool | Accepted input |
 | --- | --- |
-| `redis_read_command` | One `key`. Use `GET`, `TYPE`, `TTL`, `PTTL`, `EXISTS`, `STRLEN`, `LLEN`, `HLEN`, `SCARD` or `ZCARD`. GET uses bounded GETRANGE and returns the same Base64 fragment as `redis_get`. TYPE returns `type`. Other commands return `result`. |
-| `mongodb_find_raw` | Scalar or `$oid` equality and field operators `$eq`, `$ne`, `$gt`, `$gte`, `$lt`, `$lte`, `$in`, `$nin` and `$exists`. Projection uses 0 or 1. Sort uses 1 or -1. |
-| `mongodb_aggregate` | Up to 16 stages of `$match`, `$project`, `$sort`, `$skip`, `$limit` and `$count`. The adapter appends a row limit and disables disk spill. With `requireIndexedReads`, unrecognized plans are denied. |
-| `es_query_dsl` | Send `match_all`, `term`, `match`, `exists`, `range` or a single `bool` layer in `query`. Use `fields` for the returned source. |
+| `redis_read_command` | One `key`. Use `GET`, `TYPE`, `TTL`, `PTTL`, `EXISTS`, `STRLEN`, `LLEN`, `HLEN`, `SCARD`, `ZCARD`, `XLEN`, `EXPIRETIME` or `PEXPIRETIME`. For `HEXISTS`, `HSTRLEN`, `SISMEMBER`, `ZRANK` and `ZREVRANK`, pass the field or member in `argument`. GET uses bounded GETRANGE and returns the same Base64 fragment as `redis_get`. TYPE returns `type`. Other commands return `result`. |
+| `mongodb_find_raw` | Scalar or `$oid` equality and field operators `$eq`, `$ne`, `$gt`, `$gte`, `$lt`, `$lte`, `$in`, `$nin`, `$exists`, `$all`, `$size`, `$type` and one layer of `$and`, `$or` or `$nor`. Projection uses 0 or 1. Sort uses 1 or -1. |
+| `mongodb_aggregate` | Up to 16 stages of `$match`, `$project`, `$sort`, `$skip`, `$limit`, `$count`, `$unwind`, `$sortByCount` and `$group`. Group by field path or `null` using `$sum`, `$avg`, `$min`, `$max`, `$first` or `$last`. The adapter appends a row limit and disables disk spill. With `requireIndexedReads`, unrecognized plans are denied. |
+| `es_query_dsl` | Send `match_all`, `term`, `terms`, `ids`, `prefix`, `match`, `match_phrase`, `exists`, `range` or a single `bool` layer in `query`. Sort with `orderBy`. Use `fields` for the returned source. |
 | `es_select_raw_sql` | One SELECT via `/_sql`. FROM must match the concrete `index`. Use `?` parameters. No joins. |
 
 ```jsonl

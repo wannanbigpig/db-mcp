@@ -312,7 +312,7 @@ export class ClickHouseReadAdapter implements ReadAdapter {
         return;
       }
       if (plan.relationalSql) {
-        if (plan.tool !== 'mysql_select_raw_sql') throw new SafeError('SCOPE_DENIED');
+        if (plan.tool !== 'mysql_select_raw_sql' && plan.tool !== 'mysql_explain') throw new SafeError('SCOPE_DENIED');
         await this.authorizeNative(plan.relationalSql, signal);
         yield* this.readRows({ query: plan.relationalSql.text,
           query_params: Object.fromEntries(plan.relationalSql.params.map((value, index) => ['p' + (index + 1), value])),

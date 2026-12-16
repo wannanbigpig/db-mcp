@@ -3,6 +3,7 @@ import test from 'node:test';
 import { parseV2Config } from '../config/v2.js';
 import { versionedWriter, type WriteSession } from '../runtime/adapters/versioned-sql-write.js';
 import { Dispatcher } from '../runtime/dispatcher.js';
+import { authorize } from '../runtime/policy.js';
 import { SourceRegistry } from '../runtime/sources.js';
 import { catalog, sourceAllows } from '../runtime/tool-catalog.js';
 import { authorizeWrite, type SchemaWritePlan } from '../runtime/write-policy.js';
@@ -17,6 +18,61 @@ const oracle = { ...source, id: 'ora', engine: 'oracle', tls: { mode: 'verify_id
 const ch = { ...source, id: 'ch', engine: 'clickhouse', writes: { actions: ['insert'], tables: ['sales.events'] } };
 const config = (sources: object[], writer = false, environment = 'test') => parseV2Config({ version: 4,
   instance: { name: 'test', environment, ...(writer && { journal: { directory: '/fixture' } }) }, sources });
+
+test('unbounded queries default to 100 across engines, preserving lower caps, overrides and metadata paging', () => {
+  const sqlSources = [
+    ...['mysql', 'mariadb'].map(engine => ({ ...source, id: engine, engine })),
+    { id: 'sqlite', engine: 'sqlite', filename: '/tmp/report.db' },
+    { ...pg, writes: undefined }, { ...ch, writes: undefined }, oracle,
+  ].map(item => ({ ...item, access: { rawSql: true } }));
+  for (const item of config(sqlSources).sources) {
+    assert.equal(authorize(item, 'select_rows', { table: 'reports' }).limit, 100);
+    assert.equal(authorize(item, 'select_rows', { table: 'reports', limit: 150 }).limit, 150);
+    assert.equal(authorize(item, 'list_tables', {}).limit, item.budgets.maxRows);
+    const plan = authorize(item, 'mysql_select_raw_sql', { sql: 'SELECT * FROM reports' });
+    assert.equal(plan.limit, 100);
+    assert.match((plan.mysqlSql ?? plan.postgresSql ?? plan.relationalSql)!.text, /(?:LIMIT 100|FETCH FIRST 100 ROWS ONLY)$/);
+    const [small] = config([{ ...sqlSources.find(other => other.engine === item.engine), budgets: { maxRows: 8 } }]).sources;
+    assert.equal(authorize(small, 'select_rows', { table: 'reports' }).limit, 8);
+  }
+  const [cache, docs, search] = config([{ ...raw[0], access: { rawQuery: true, allowKeyspaceScan: true } }, ...raw.slice(1)]).sources;
+  assert.equal(authorize(cache, 'redis_keys', {}).limit, 100);
+  for (const tool of ['mongodb_find', 'mongodb_find_raw', 'mongodb_aggregate']) {
+    assert.equal(authorize(docs, tool, { collection: 'reports' }).limit, 100);
+  }
+  assert.equal(authorize(docs, 'mongodb_find_one', { collection: 'reports' }).limit, 1);
+  for (const tool of ['es_search', 'es_query_dsl', 'es_aggregate', 'es_select_raw_sql']) {
+    assert.equal(authorize(search, tool, { index: 'reports', sql: 'SELECT * FROM reports' }).limit, 100);
+  }
+});
+
+test('native plan formats stay dialect-specific, preserve SQL row counts and exclude executing plans', () => {
+  for (const [item, formats] of [
+    [{ ...pg, writes: undefined }, ['TEXT', 'JSON', 'XML', 'YAML']],
+    [{ ...ch, writes: undefined }, ['PLAN', 'PIPELINE', 'AST', 'SYNTAX', 'ESTIMATE']],
+    [{ id: 'sqlite', engine: 'sqlite', filename: '/tmp/report.db' }, ['QUERY PLAN', 'BYTECODE']],
+  ] as const) {
+    const [reader] = config([{ ...item, access: { rawSql: true }, budgets: { maxRows: 5 } }]).sources;
+    const explain = (sql: string, format?: string) => {
+      const plan = authorize(reader, 'mysql_explain', { sql, format });
+      return (plan.mysqlSql ?? plan.postgresSql ?? plan.relationalSql)!.text;
+    };
+    for (const format of formats) {
+      const text = explain('SELECT id FROM reports LIMIT 500', format.toLowerCase());
+      assert.match(text, /^EXPLAIN .*LIMIT 500$/);
+      assert.ok(format === 'BYTECODE' ? text.startsWith('EXPLAIN SELECT') : text.includes(format));
+    }
+    for (const sql of ['EXPLAIN ANALYZE SELECT * FROM reports', 'EXPLAIN (ANALYZE, FORMAT JSON) SELECT * FROM reports',
+      'EXPLAIN DELETE FROM reports', 'EXPLAIN SELECT * FROM reports; UPDATE reports SET id=2']) {
+      assert.throws(() => explain(sql), { code: 'INVALID_ARGUMENT' });
+    }
+    assert.throws(() => explain('SELECT * FROM reports', 'TREE'), { code: 'INVALID_ARGUMENT' });
+    if (item.engine === 'postgres') {
+      assert.equal(explain('EXPLAIN (VERBOSE, FORMAT JSON) SELECT 1'), 'EXPLAIN (VERBOSE, FORMAT JSON) SELECT 1');
+      assert.throws(() => explain('WITH t AS (DELETE FROM reports) SELECT * FROM t'), { code: 'INVALID_ARGUMENT' });
+    }
+  }
+});
 
 test('new native reads are opt-in, scoped to dedicated readers and preserve existing tools', () => {
   const old = config([redis, mongo, es]).sources;
@@ -53,7 +109,12 @@ test('new reads reject unsupported syntax and require a fresh approval before co
   try {
     const invalid: [string, object][] = [
       ['redis_read_command', { sourceId: 'cache', command: 'SET', key: 'k' }],
+      ['redis_read_command', { sourceId: 'cache', command: 'HEXISTS', key: 'k' }],
+      ['redis_read_command', { sourceId: 'cache', command: 'GET', key: 'k', argument: 'other' }],
       ['mongodb_find_raw', { ...collection, filter: { $where: 'true' } }],
+      ['mongodb_find_raw', { ...collection, filter: { $or: [{ $where: 'true' }] } }],
+      ['mongodb_aggregate', { ...collection, pipeline: [{ $group: { _id: null, total: { $function: {} } } }] }],
+      ['es_query_dsl', { ...index, query: { terms: { id: { index: 'other', path: 'id' } } } }],
       ['mongodb_aggregate', { ...collection, pipeline: [{ $out: 'other' }] }],
       ['mongodb_aggregate', { ...collection, pipeline: [{ $match: {}, $merge: 'other' }] }],
       ['es_query_dsl', { ...index, query: { script: {} } }],
@@ -64,6 +125,10 @@ test('new reads reject unsupported syntax and require a fresh approval before co
     for (const [name, args] of invalid) assert.equal((await call(name, args, true)).error?.code, 'INVALID_ARGUMENT', name);
     const valid: [string, object][] = [
       ['redis_read_command', { sourceId: 'cache', command: 'TTL', key: 'key' }],
+      ['redis_read_command', { sourceId: 'cache', command: 'HSTRLEN', key: 'key', argument: 'label' }],
+      ['mongodb_find_raw', { ...collection, filter: { $and: [{ tags: { $size: 3 } }, { id: { $type: 'number' } }] } }],
+      ['mongodb_aggregate', { ...collection, pipeline: [{ $unwind: '$tags' }, { $sortByCount: '$tags' }] }],
+      ['es_query_dsl', { ...index, query: { bool: { should: [{ prefix: { sku: 'aa' } }, { match_phrase: { label: 'aa bb' } }] } } }],
       ['mongodb_find_raw', { ...collection, filter: { id: { $gt: 0 } } }],
       ['mongodb_aggregate', { ...collection, pipeline: [{ $limit: 1 }] }],
       ['es_query_dsl', { ...index, query: { exists: { field: 'name' } } }],
