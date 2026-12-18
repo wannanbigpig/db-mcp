@@ -1,4 +1,5 @@
 import { formatRedisReadKey } from './redis-key.js';
+import { approvalPreview, readSummary } from './approval-preview.js';
 import { randomUUID } from 'node:crypto';
 import type { CallToolResult } from '@modelcontextprotocol/sdk/types.js';
 import { SourceRegistry } from './sources.js';
@@ -59,6 +60,13 @@ export class Dispatcher {
   private readonly cursorSets = new WeakMap<object, ListCursors>();
   private selected?: { id: string; revoked: AbortSignal };
   private pendingSelection?: { owner: AbortSignal; result: Promise<string> };
+  // One Dispatcher per MCP session. Never share a grant through the source registry.
+  private readApproval?: { sourceId: string; database: string | number; revoke: AbortController; lifetime: AbortSignal; result: Promise<boolean> };
+
+  private clearReadApproval(): void {
+    this.readApproval?.revoke.abort(new SafeError('REQUEST_CANCELLED'));
+    this.readApproval = undefined;
+  }
 
   constructor(private readonly registry: SourceRegistry, private readonly audit: AuditSink = () => {}, private readonly fixedOperations?: Operations,
     private readonly configReload?: ConfigReload) {}
@@ -141,6 +149,7 @@ export class Dispatcher {
     const choose = (id: string) => {
       const revoked = versions.get(id);
       if (!revoked || revoked.aborted) throw new SafeError('SOURCE_SELECTION_REQUIRED');
+      if (this.readApproval?.sourceId !== id) this.clearReadApproval();
       this.selected = { id, revoked };
       return id;
     };
@@ -167,10 +176,44 @@ export class Dispatcher {
   }
 
   private async approveQuery(sourceId: string, database: string | number, plan: ReadPlan,
-    callerSignal: AbortSignal, requestApproval?: RequestApproval): Promise<void> {
+    callerSignal: AbortSignal, requestApproval?: RequestApproval): Promise<AbortSignal | undefined> {
     callerSignal.throwIfAborted();
+    if (!requestApproval) throw new SafeError('APPROVAL_UNAVAILABLE', { reason: plan.nativeQuery ? 'query_approval_unavailable' : 'sql_approval_unavailable' });
+    const crossDatabase = plan.mysqlSql?.databases.some(name => name !== database);
+    if (this.configReload?.error) this.clearReadApproval();
+    if (crossDatabase || this.configReload?.error) {
+      await this.promptQuery(sourceId, database, plan, callerSignal, requestApproval, false);
+      return;
+    }
+    const previous = this.readApproval;
+    if (previous && !previous.lifetime.aborted && previous.sourceId === sourceId && previous.database === database) {
+      if (await raceWithAbort(previous.result, callerSignal)) {
+        previous.lifetime.throwIfAborted();
+        return previous.lifetime;
+      }
+    }
+    // Concurrent calls can both finish source selection before either requests approval.
+    this.clearReadApproval();
+    const revoke = new AbortController();
+    const lifetime = AbortSignal.any([revoke.signal, this.registry.configSignal]);
+    const result = this.promptQuery(sourceId, database, plan, callerSignal, requestApproval, true);
+    const grant = { sourceId, database, revoke, lifetime, result };
+    this.readApproval = grant;
+    let accepted = false;
+    try {
+      accepted = await result;
+      if (accepted) {
+        lifetime.throwIfAborted();
+        return lifetime;
+      }
+    } finally {
+      if (!accepted && this.readApproval === grant) this.readApproval = undefined;
+    }
+  }
+
+  private async promptQuery(sourceId: string, database: string | number, plan: ReadPlan,
+    callerSignal: AbortSignal, requestApproval: RequestApproval, sessionRead: boolean): Promise<boolean> {
     const query = plan.nativeQuery;
-    if (!requestApproval) throw new SafeError('APPROVAL_UNAVAILABLE', { reason: query ? 'query_approval_unavailable' : 'sql_approval_unavailable' });
     const deadline = AbortSignal.timeout(sqlApprovalTimeoutMs);
     const signal = AbortSignal.any([callerSignal, deadline]);
     const engine = this.registry.get(sourceId).config.engine;
@@ -179,16 +222,17 @@ export class Dispatcher {
     const bound = engine === 'sqlite' ? plan.mysqlSql : native;
     const sql = query ? undefined : bound ? bound.text : postgres ? previewPostgresSql(postgres.text, postgres.placeholderOffsets, postgres.params) :
       previewMysqlSql(plan.mysqlSql!.text, plan.mysqlSql!.placeholderOffsets, plan.mysqlSql!.params);
-    const details = JSON.stringify(query ? {
+    const details = approvalPreview(query ? {
       sourceId, database, tool: plan.tool, target: plan.target, fields: plan.fields, orderBy: plan.orderBy, limit: plan.limit, ...query,
       ...(query.engine === 'redis' && { key: formatRedisReadKey(plan.redisKey!), ...(query.command === 'GET' && { bytes: plan.bytes }) }),
-    } : { sourceId, database, ...(postgres || native ? { schema: plan.schema } : {}), sql, ...(bound && { params: bound.params }) }, null, 2)
-      .replace(/[\p{Bidi_Control}\u2028\u2029]/gu, char => '\\u' + char.charCodeAt(0).toString(16).padStart(4, '0'));
+    } : { sourceId, database, ...(postgres || native ? { schema: plan.schema } : {}), sql, ...(bound && { params: bound.params }) },
+    () => ({ sourceId, database, ...readSummary(plan) }));
     const dialect = query ? query.engine : engine === 'sqlite' ? 'SQLite' : engine === 'mariadb' ? 'MariaDB' : 'MySQL';
-    const message = '请核对以下 ' + (native?.engine ?? (postgres ? 'PostgreSQL' : dialect)) + ' 只读查询预览并决定是否执行。\n' + details;
+    const scope = sessionRead ? '允许本次及本会话在此数据源、此库的后续原生只读查询和预估计划？' : '仅允许本次只读请求？';
+    const message = (native?.engine ?? (postgres ? 'PostgreSQL' : dialect)) + ' · ' + scope + '\n' + details;
     let decision;
     try {
-      decision = await raceWithAbort(requestApproval(message, signal, sqlApprovalTimeoutMs, query ? 'native_read' : 'mysql_sql'), signal);
+      decision = await raceWithAbort(requestApproval(message, signal, sqlApprovalTimeoutMs, query ? 'native_read' : 'mysql_sql', sessionRead), signal);
       signal.throwIfAborted();
     } catch {
       callerSignal.throwIfAborted();
@@ -196,7 +240,12 @@ export class Dispatcher {
       throw new SafeError('APPROVAL_UNAVAILABLE', { reason: query ? 'query_approval_unavailable' : 'sql_approval_unavailable' });
     }
     if (decision === 'cancel') throw new SafeError('REQUEST_CANCELLED');
-    if (decision !== 'accept') throw new SafeError('APPROVAL_DENIED', { reason: query ? 'query_approval_denied' : 'sql_approval_denied' });
+    const grantSession = sessionRead && decision === 'accept_session';
+    if (!grantSession && decision !== 'accept') throw new SafeError('APPROVAL_DENIED', { reason: query ? 'query_approval_denied' : 'sql_approval_denied' });
+    await this.configReload?.recheck();
+    callerSignal.throwIfAborted();
+    if (grantSession && this.configReload?.error) throw new SafeError('REQUEST_CANCELLED');
+    return grantSession;
   }
 
   async call(name: string, args: unknown, callerSignal?: AbortSignal, requestApproval?: RequestApproval,
@@ -283,6 +332,9 @@ export class Dispatcher {
       const requireSelection = async () => {
         await this.requireSelectedSource(source.config.id, authorized, requestSelection);
         authorized.throwIfAborted();
+        const databaseScoped = name !== 'ping' && name !== 'list_databases';
+        if (this.readApproval && (this.readApproval.sourceId !== source.config.id ||
+            (databaseScoped && this.readApproval.database !== (input.database ?? source.config.database)))) this.clearReadApproval();
       };
       if (tool.requiresWrite) {
         if (Buffer.byteLength(jsonSafe(input)) > source.config.budgets.maxRequestBytes) {
@@ -309,12 +361,12 @@ export class Dispatcher {
         ...(plan.batch ? [input.tables, input.include] : [])]) : undefined;
       if (listScope && typeof input.cursor === 'string') plan.position = this.cursors(source).decode(listScope, input.cursor);
       await requireSelection();
+      let admission = authorized;
       if (plan.mysqlSql || plan.postgresSql || plan.relationalSql || plan.nativeQuery) {
-        await this.approveQuery(sourceId, plan.database ?? source.config.database, plan, authorized, requestApproval);
-        await this.configReload?.recheck();
-        authorized.throwIfAborted();
+        const grant = await this.approveQuery(sourceId, plan.database ?? source.config.database, plan, authorized, requestApproval);
+        if (grant) admission = AbortSignal.any([authorized, grant]);
       }
-      const lease = await this.registry.acquire(sourceId, authorized, source, name === 'ping');
+      const lease = await this.registry.acquire(sourceId, admission, source, name === 'ping');
       const probed = name === 'ping' && lease.freshlyConnected;
       releaseConnection = lease.release;
       const { connection } = lease;
@@ -412,6 +464,7 @@ export class Dispatcher {
       const execute = async () => {
         if (!probed && this.configReload) await recheckGrant(this.configReload);
         check();
+        admission.throwIfAborted();
         let prepared: ReadPage | undefined;
         const read = (readPage: () => Promise<ReadPage>) => {
           // Only the caller filling a cache entry needs a worker. All sections
@@ -456,7 +509,8 @@ export class Dispatcher {
       };
       // Keep the lease through the final permission check. Normal idle eviction
       // must not invalidate a completed query while another source waits.
-      const operation = lease.run(execute, signal);
+      // A source switch cancels admission, not a query already running on the adapter.
+      const operation = lease.run(execute, admission === authorized ? signal : AbortSignal.any([signal, admission]));
       let page: ReadPage;
       try { page = await raceWithAbort(operation, signal); }
       catch (error) {

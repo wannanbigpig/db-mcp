@@ -146,6 +146,53 @@ test('new reads reject unsupported syntax and require a fresh approval before co
   } finally { await registry.close(); }
 });
 
+test('read confirmations keep long filters and bound parameters compact and complete', async t => {
+  const registry = new SourceRegistry(config([...raw, { id: 'file', engine: 'sqlite', filename: '/tmp/unused.sqlite',
+    access: { rawSql: true } }]), async () => assert.fail('Declined query connected'));
+  t.after(() => registry.close());
+  const dispatcher = new Dispatcher(registry);
+  const ids = Array.from({ length: 48 }, (_, i) => i);
+  const filter = { id: { $in: ids } };
+  const query = { bool: { filter: [{ terms: { id: ids } }] } };
+  const sql = 'SELECT id FROM reports WHERE id IN (' + ids.map(() => '?').join(', ') + ')';
+  for (const [tool, args, field, expected] of [
+    ['mongodb_find_raw', { sourceId: 'docs', collection: 'reports', filter }, 'filter', filter],
+    ['es_query_dsl', { sourceId: 'search', index: 'reports', query }, 'query', query],
+    ['mysql_select_raw_sql', { sourceId: 'file', sql, params: ids }, 'params', ids],
+  ] as const) {
+    let preview = '';
+    const result = await dispatcher.call(tool, args, undefined, async message => { preview = message; return 'decline'; });
+    assert.equal(JSON.parse(result.content[0].text).error.code, 'APPROVAL_DENIED', tool);
+    assert.deepEqual(JSON.parse(preview.slice(preview.indexOf('\n') + 1))[field], expected);
+    assert.ok(preview.split('\n').length <= 15, tool + ' lines: ' + preview.split('\n').length);
+  }
+});
+
+test('MongoDB approval keeps each aggregation stage on one line without losing query details', async () => {
+  const registry = new SourceRegistry(config(raw), async () => { throw new Error('Unexpected connection'); });
+  const dispatcher = new Dispatcher(registry);
+  const pipeline = [
+    { $match: { _id: { $gte: { $oid: '6b24e03a0000000000000000' }, $lt: { $oid: '6b24e2240000000000000000' } },
+      start_time: { $gte: '2026-12-18 15:27:00', $lt: '2026-12-18 15:30:00' }, label: 'a\n    b\u2028\u202e' } },
+    { $group: { _id: '$route', n: { $sum: 1 }, s: { $sum: '$duration' }, avg: { $avg: '$duration' }, max: { $max: '$duration' } } },
+    { $sort: { n: -1, _id: 1 } },
+    { $group: { _id: null, requests: { $sum: '$n' }, seconds: { $sum: '$s' }, topRoute: { $first: '$_id' }, topMax: { $first: '$max' } } },
+  ];
+  let preview = '';
+  try {
+    const result = await dispatcher.call('mongodb_aggregate', { sourceId: 'docs', collection: 'reports', limit: 200, pipeline },
+      undefined, async message => { preview = message; return 'decline'; });
+    assert.equal(JSON.parse(result.content[0].text).error.code, 'APPROVAL_DENIED');
+    assert.doesNotMatch(preview, /[\u2028\u202e]/u);
+    assert.deepEqual(JSON.parse(preview.slice(preview.indexOf('\n') + 1)), {
+      sourceId: 'docs', database: 'sales', tool: 'mongodb_aggregate', target: 'reports', limit: 200, engine: 'mongodb', pipeline,
+    });
+    const lines = preview.split('\n');
+    assert.ok(lines.length <= 12 + pipeline.length, 'Preview lines: ' + lines.length);
+    assert.equal(lines.filter(line => /"\$(match|group|sort)"/.test(line)).length, pipeline.length);
+  } finally { await registry.close(); }
+});
+
 test('Oracle tunnel requires a non-ambiguous certificate DN, direct TCPS keeps hostname verification', () => {
   const tunnel = { ...oracle, ssh: { host: 'jump' } };
   for (const sslServerCertDN of [undefined, '', 'O=Company', 'CN=a,CN=b', 'CN=a=b', 'CN=a)']) {

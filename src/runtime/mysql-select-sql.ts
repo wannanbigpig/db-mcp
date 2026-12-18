@@ -71,6 +71,7 @@ function tokenize(sql: string): SqlToken[] {
 class SelectParser {
   private readonly tokens: SqlToken[];
   private readonly databases = new Set<string>();
+  readonly tables = new Set<string>();
   private position = 0;
   private readonly placeholderOffsets: MysqlSqlPlaceholder[] = [];
 
@@ -218,10 +219,12 @@ class SelectParser {
       return;
     }
     const token = this.identifier();
+    let table = token;
     if (this.take('.')) {
-      this.identifier();
+      table = this.identifier();
       this.recordDatabase(token);
     }
+    this.tables.add(this.sql.slice(token.start, table.end));
     this.alias();
     while (this.take('USE') || this.take('FORCE') || this.take('IGNORE')) {
       if (!this.take('INDEX')) this.expect('KEY');
@@ -448,7 +451,8 @@ class SelectParser {
 }
 
 export function parseMysqlSelectSql(sql: string, paramCount: number, rowLimit: number) {
-  const { limit, semicolon, databases, placeholderOffsets } = new SelectParser(sql).parse(paramCount);
+  const parser = new SelectParser(sql);
+  const { limit, semicolon, databases, placeholderOffsets } = parser.parse(paramCount);
   const end = semicolon?.start ?? sql.length;
   let text = sql.slice(0, end);
   if (!limit) {
@@ -456,14 +460,15 @@ export function parseMysqlSelectSql(sql: string, paramCount: number, rowLimit: n
   } else if (BigInt(limit.text) > BigInt(rowLimit)) {
     text = sql.slice(0, limit.start) + rowLimit + sql.slice(limit.end, end);
   }
-  return statement(text, databases, placeholderOffsets);
+  return { ...statement(text, databases, placeholderOffsets), tables: [...parser.tables] };
 }
 
 export function compileMysqlExplain(sql: string, paramCount: number, format?: unknown, engine: 'mysql' | 'mariadb' | 'sqlite' = 'mysql') {
   const { body, prefix } = splitExplain(engine, sql, format);
-  const { semicolon, databases, placeholderOffsets } = new SelectParser(body, engine).parse(paramCount);
+  const parser = new SelectParser(body, engine);
+  const { semicolon, databases, placeholderOffsets } = parser.parse(paramCount);
   // Return only the prefixed statement. Changing a SELECT's LIMIT can change its plan.
-  return statement(body.slice(0, semicolon?.start), databases, placeholderOffsets, prefix);
+  return { ...statement(body.slice(0, semicolon?.start), databases, placeholderOffsets, prefix), tables: [...parser.tables] };
 }
 
 function statement(text: string, databases: string[], placeholderOffsets: MysqlSqlPlaceholder[], prefix = '') {

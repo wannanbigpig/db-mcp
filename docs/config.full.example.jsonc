@@ -55,7 +55,7 @@
         "readScope": "allowlist", // 可选值 database、allowlist。省略时按是否填写范围名单推断。
         "tables": ["reports"], // MySQL 表或视图名单。allowlist 要有表。
         "columns": { "reports": ["id", "title", "version"] }, // 可选。已允许表没有对应条目时，读取允许全部列。
-        "rawSql": false, // 默认关闭。只读源可按 CONFIGURATION.md 启用 mysql_select_raw_sql，每次执行都需表单确认。
+        "rawSql": false, // 默认关闭。只读源可按 CONFIGURATION.md 启用 mysql_select_raw_sql，同一会话同源同库首次确认，切源、换库或配置变化后重新确认，跨库 SQL 逐次确认。
         "allowedTools": [ // 可选。只保留所需工具。list_databases 要求 databaseScope 为 visible。
           "ping", // 实际检查连接，不需要业务表的读取权限。
           "list_databases",

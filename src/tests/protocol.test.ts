@@ -78,7 +78,7 @@ for (const scenario of ['explicit', 'omitted-access', 'database-scope'] as const
   } finally { await client.close(); await transport.close(); await rm(dir, { recursive: true }); }
 });
 
-test('real stdio requires the SQL approval checkbox and shows the query with values on every call', { timeout: 15000 }, async () => {
+test('real stdio requires the session checkbox and reuses approval only until configuration changes', { timeout: 15000 }, async () => {
   const dir = await mkdtemp(path.join(tmpdir(), 'db-mcp-sql-approval-'));
   const filename = path.join(dir, 'config.json');
   const config = { version: 4, instance: { name: 'sql-approval', environment: 'test' }, sources: [{
@@ -95,7 +95,8 @@ test('real stdio requires the SQL approval checkbox and shows the query with val
   client.setRequestHandler(ElicitRequestSchema, async ({ params }) => {
     assert.equal(params.mode, 'form');
     if (params.mode !== 'form') throw new Error('Expected a form');
-    assert.deepEqual(params.requestedSchema.properties.approved, { type: 'boolean', title: '同意执行本次 SQL 查询' });
+    assert.deepEqual(params.requestedSchema.properties.approved, { type: 'boolean', title: '允许本会话在此数据源和库内执行原生只读查询及预估计划' });
+    assert.match(params.message, /本会话/);
     assert.deepEqual(JSON.parse(params.message.slice(params.message.indexOf('\n') + 1)), {
       sourceId: 'reports', database: 'test',
       sql: "SELECT '?' AS `?`, id FROM reports WHERE name = 'O''Neil?' AND active = TRUE LIMIT 2",
@@ -113,6 +114,14 @@ test('real stdio requires the SQL approval checkbox and shows the query with val
       assert.equal(code, approved === true ? 'SOURCE_UNAVAILABLE' : 'APPROVAL_DENIED');
     }
     assert.equal(confirmations, 3);
+    approved = false;
+    const retry = () => client.callTool({ name: 'mysql_select_raw_sql', arguments: args })
+      .then(result => JSON.parse((result.content as Array<{ text: string }>)[0].text).error.code);
+    assert.equal(await retry(), 'SOURCE_UNAVAILABLE');
+    assert.equal(confirmations, 3);
+    await writeFile(filename, JSON.stringify({ ...config, sources: [{ ...config.sources[0], purpose: 'changed' }] }));
+    assert.equal(await retry(), 'APPROVAL_DENIED');
+    assert.equal(confirmations, 4);
   } finally { await client.close(); await transport.close(); await rm(dir, { recursive: true }); }
 });
 

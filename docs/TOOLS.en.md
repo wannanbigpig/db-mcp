@@ -46,7 +46,7 @@ MySQL, MariaDB, SQLite, PostgreSQL, Oracle and ClickHouse share the tools below,
 | `list_foreign_keys` | Complete relationships with all columns authorized on both ends. Unavailable on ClickHouse |
 | `select_rows` | Pass `table` and optionally `columns`, `where`, `orderBy` and `limit`. A `null` equality filter means `IS NULL` |
 | `mysql_explain` | Structured and native plans for MySQL, MariaDB, SQLite and PostgreSQL. Native plans only for ClickHouse |
-| `mysql_select_raw_sql` | One read-only `SELECT` on any of the six SQL engines. Disabled by default and requires approval on every call |
+| `mysql_select_raw_sql` | One read-only `SELECT` on any of the six SQL engines. Disabled by default. Uses session approval |
 
 ### Read structure and comments together
 
@@ -113,7 +113,7 @@ Structured MySQL queries use [`EXPLAIN FORMAT=TRADITIONAL`](https://dev.mysql.co
 
 ### Native SQL estimated plans
 
-Use a [read-only MCP source](CONFIGURATION.en.md#native-sql) with both `mysql_explain` and `mysql_select_raw_sql` in `enabledTools`. Supply one supported `SELECT` with or without an `EXPLAIN` prefix. Each request needs approval of the full preview. The tool rejects `EXPLAIN ANALYZE`, writes and multiple statements. Oracle [EXPLAIN PLAN](https://docs.oracle.com/en/database/oracle/oracle-database/19/sqlrf/EXPLAIN-PLAN.html) stores plan rows in a table, so this tool excludes Oracle.
+Use a [read-only MCP source](CONFIGURATION.en.md#native-sql) with both `mysql_explain` and `mysql_select_raw_sql` in `enabledTools`. Supply one supported `SELECT` with or without an `EXPLAIN` prefix. Native plans share approval with native SQL. The tool rejects `EXPLAIN ANALYZE`, writes and multiple statements. Oracle [EXPLAIN PLAN](https://docs.oracle.com/en/database/oracle/oracle-database/19/sqlrf/EXPLAIN-PLAN.html) stores plan rows in a table, so this tool excludes Oracle.
 
 | Engine | `format` values, default first | Example prefix |
 | --- | --- | --- |
@@ -163,11 +163,11 @@ This `mysql_select_raw_sql` example joins and aggregates across MySQL databases.
 
 All six SQL engines accept a single read-only query with subqueries, `UNION`, `CASE` and selected built-in functions. MySQL, MariaDB, SQLite and PostgreSQL also support `WITH`. MySQL supports `EXISTS`, derived tables, JSON extraction, date arithmetic, window ordering and index selection. Nested references undergo the same authorization checks. The parser rejects writes, multiple statements, comments, optimizer hints, unknown functions, locking reads and `INTO`.
 
-Each call requires a separate MCP form to review the source, target database, SQL, parameter values and effective row limit. MySQL previews show substituted values and execution uses `?` bindings. The query stops if the client lacks form support, the user declines or cancels, or approval takes longer than 60 seconds. Every retry requires fresh approval, independent of source selection.
+Approve the first request within 60 seconds. The grant covers native reads and plans within the same MCP session, source and database. Changing source, database or configuration ends the grant. Cross-database SQL needs approval each time. Long requests show a summary. See [session approval](CONFIGURATION.en.md#native-sql).
 
 ## Native reads for Redis, MongoDB and Elasticsearch
 
-Enable `access.rawQuery` on a dedicated database-scope reader without `writes`. Each call requires approval before execution. Source row, byte, timeout and masking settings still apply. Examples below follow the order of the table.
+Enable `access.rawQuery` on a dedicated database-scope reader without `writes`. Native reads use the same [session approval rules](CONFIGURATION.en.md#native-sql). Source row, byte, timeout and masking settings still apply. Examples below follow the order of the table.
 
 | Tool | Accepted input |
 | --- | --- |
@@ -260,7 +260,7 @@ Enable writes only on a development or test stdio instance with a dedicated acco
 | `es_prepare_write` | One document. For updates and deletes, supply `_seq_no` and `_primary_term` as `ifSeqNo` and `ifPrimaryTerm` |
 
 1. Each preview records a new `operationId` in the journal, valid for 60 seconds by default. Business data stays unchanged. Commit approval is separate.
-2. Call `commit_write` with `sourceId` and `operationId`. By default, one approval covers the full list of changes for that operation ID. Concurrent commits of the same ID share the decision and outcome.
+2. Call `commit_write` with `sourceId` and `operationId`. By default, approval covers the entire operation ID. Long requests omit SQL and show the target, conditions and values for each change. If needed, review multiple pages within the original preview deadline. Writes start only after approval on the final page. Concurrent commits of the same ID share the decision and outcome.
 3. Call `operation_status` for durable status. An `unknown_outcome` blocks new writes on that source even after removing and re-adding the same ID. Never retry with a new ID. Replacing or removing a source invalidates its previews. Sent operations are never replayed automatically.
 
 An allowlist can only narrow permissions. Allowing `*_prepare_write` includes the corresponding commit and status workflow when all write requirements are met. Do not add `commit_write` or `operation_status` separately to a source allowlist.

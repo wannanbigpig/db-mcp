@@ -74,7 +74,7 @@ test('native MySQL SELECT accepts a joined grouped query and binds only its plac
     'GROUP BY c.`地区` HAVING COUNT(*) > ? ORDER BY revenue DESC;',
   ].join('\n');
   assert.deepEqual(parseMysqlSelectSql(sql, 3, 20), {
-    text: sql.slice(0, -1) + ' LIMIT 20', databases: [],
+    text: sql.slice(0, -1) + ' LIMIT 20', databases: [], tables: ['`customers`', 'orders'],
     placeholderOffsets: [sql.indexOf('?,'), sql.indexOf('? OR'), sql.indexOf('? ORDER')].map(offset => ({ offset })),
   });
   assert.equal(parseMysqlSelectSql("select 'O''Brien', `name``suffix` from users;", 0, 3).text,
@@ -89,6 +89,7 @@ test('native MySQL SELECT reports explicit schemas in both relations and column 
     'JOIN Orders.orders ON Orders.orders.customer_id = `Warehouse-East`.customers.id JOIN Counted.table_name ON Counted.table_name.id = Orders.orders.id';
   assert.deepEqual(parseMysqlSelectSql(sql, 0, 20), {
     text: sql + ' LIMIT 20', databases: ['Warehouse-East', 'Orders', 'Counted'], placeholderOffsets: [],
+    tables: ['`Warehouse-East`.customers', 'Orders.orders', 'Counted.table_name'],
   });
   assert.deepEqual(parseMysqlSelectSql('SELECT id FROM `Office``East`.customers', 0, 20).databases, ['Office`East']);
   assert.deepEqual(parseMysqlSelectSql('SELECT Office.customers.id FROM customers', 0, 20).databases, ['Office']);

@@ -408,15 +408,16 @@ test('isolated MySQL and PostgreSQL: shared relational tools, native approvals, 
         }
       });
 
-      await t.test('the existing native SQL tool prompts on each execution and preserves native privileges on both engines', async () => {
+      await t.test('native SQL and plans share approval until switching sources and preserve native privileges', async () => {
         const cte = 'WITH selected AS (SELECT id, label FROM reports WHERE id IN (SELECT id FROM reports WHERE id = $1)) ' +
           'SELECT UPPER(label) AS title FROM selected';
         const inputPg = { sourceId: 'pg_raw', schema: 'public', sql: cte, params: [1] };
         assert.deepEqual((await call('mysql_select_raw_sql', inputPg)).rows, [{ title: "O'NEIL" }]);
+        const count = approvals.length;
         const plan = await call('mysql_explain', { ...inputPg, sql: 'EXPLAIN (VERBOSE, FORMAT JSON) ' + cte });
         assert.ok(JSON.parse(String(plan.rows[0]['QUERY PLAN']))[0].Plan);
         assert.match(approvals.at(-1)!.sql, /id = 1/);
-        assert.doesNotMatch(approvals.at(-1)!.sql, /LIMIT/i);
+        assert.equal(approvals.length, count);
         for (const [format, signature] of [['TEXT', /cost=/], ['YAML', /Plan:/], ['XML', /<explain\b/]] as const) {
           const { rows } = await call('mysql_explain', { ...inputPg, format });
           assert.match(String(rows[0]['QUERY PLAN']), signature, format);
@@ -437,8 +438,8 @@ test('isolated MySQL and PostgreSQL: shared relational tools, native approvals, 
           for (let index = 0; index < 2; index++) {
             assert.deepEqual((await call('mysql_select_raw_sql', input)).rows, [{ id: 1, label: "O'Neil" }]);
           }
-          assert.equal(approvals.length, previous + 3);
-          assert.deepEqual(approvals.slice(previous).map(item => item.sourceId), [sourceId, sourceId, sourceId]);
+          assert.equal(approvals.length, previous + 2);
+          assert.deepEqual(approvals.slice(previous).map(item => item.sourceId), [sourceId, sourceId]);
           for (const item of approvals.slice(previous)) assert.ok(item.sql.includes("'O''Neil'"), item.sql);
           await call('mysql_select_raw_sql', { ...sourceArgs, sql: unauthorizedSql }, 'SOURCE_UNAVAILABLE');
         }

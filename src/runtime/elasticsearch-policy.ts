@@ -49,10 +49,10 @@ const elasticTool = (name: string, description: string, schema: z.ZodObject): To
   ({ name, description, engine: ['elasticsearch'], schema });
 
 export const elasticDefinitions: ToolDefinition[] = [
-  elasticTool('es_query_dsl', '逐次确认具体索引上的 Query DSL。支持单层 bool、match_all、term、terms、ids、prefix、match、match_phrase、exists、range 和排序。',
+  elasticTool('es_query_dsl', '具体索引上的 Query DSL。同一会话内复用同源同库的只读授权。支持单层 bool、match_all、term、terms、ids、prefix、match、match_phrase、exists、range 和排序。',
     z.object({ sourceId, index, query: dsl, fields, limit,
       orderBy: z.array(z.object({ field, direction: z.enum(['asc', 'desc']) }).strict()).max(8).optional() }).strict()),
-  elasticTool('es_select_raw_sql', '逐次确认单索引 Elasticsearch SQL SELECT。index 必须与 FROM 一致，使用 ? 占位符。',
+  elasticTool('es_select_raw_sql', '单索引 Elasticsearch SQL SELECT。同一会话内复用同源同库的只读授权。index 必须与 FROM 一致，使用 ? 占位符。',
     z.object({ sourceId, index, sql: z.string().min(1).max(8192), params: z.array(scalar).max(128).optional(), limit }).strict()),
   elasticTool('es_describe_index', '分页列出 Elasticsearch 索引中获授权的映射字段、类型和多字段。',
     z.object({ sourceId, index, limit, refresh: z.boolean().optional(), cursor: z.string().min(1).max(128).optional() }).strict()),

@@ -46,7 +46,7 @@ MySQL、MariaDB、SQLite、PostgreSQL、Oracle 和 ClickHouse 共用下列工具
 | `list_foreign_keys` | 除 ClickHouse 外，列出源表和引用表两端的列都获授权的完整外键 |
 | `select_rows` | 传 `table`，可选 `columns`、`where`、`orderBy` 和 `limit`。等值过滤中的 `null` 表示 `IS NULL` |
 | `mysql_explain` | MySQL、MariaDB、SQLite、PostgreSQL 支持结构化和原生查询计划。ClickHouse 仅支持原生查询计划 |
-| `mysql_select_raw_sql` | 六种 SQL 源共用的单条只读 `SELECT`，默认关闭，每次调用都须确认 |
+| `mysql_select_raw_sql` | 六种 SQL 源共用的单条只读 `SELECT`，默认关闭，同源同库复用会话授权 |
 
 ### 一次读取结构和注释
 
@@ -113,7 +113,7 @@ MySQL 和 MariaDB 保留旧工具名和原有返回格式。白名单按实际�
 
 ### 原生 SQL 预估计划
 
-在[MCP 只读源](CONFIGURATION.md#共用原生只读查询)上，确认 `enabledTools` 同时包含 `mysql_explain` 和 `mysql_select_raw_sql`。传入单条受支持的 `SELECT`，也可以粘贴带 `EXPLAIN` 的语句。每次都要确认完整预览。拒绝 `EXPLAIN ANALYZE`、写语句和多语句。Oracle 的 [EXPLAIN PLAN](https://docs.oracle.com/en/database/oracle/oracle-database/19/sqlrf/EXPLAIN-PLAN.html) 会将计划写入表，因此未开放。
+在[MCP 只读源](CONFIGURATION.md#共用原生只读查询)上，确认 `enabledTools` 同时包含 `mysql_explain` 和 `mysql_select_raw_sql`。传入单条受支持的 `SELECT`，也可以粘贴带 `EXPLAIN` 的语句。与原生 SQL 共用会话授权。拒绝 `EXPLAIN ANALYZE`、写语句和多语句。Oracle 的 [EXPLAIN PLAN](https://docs.oracle.com/en/database/oracle/oracle-database/19/sqlrf/EXPLAIN-PLAN.html) 会将计划写入表，因此未开放。
 
 | 引擎 | `format` 可选值，首项为默认值 | 可直接粘贴的前缀示例 |
 | --- | --- | --- |
@@ -163,11 +163,11 @@ MySQL 和 MariaDB 保留旧工具名和原有返回格式。白名单按实际�
 
 六种 SQL 引擎支持单条只读查询，包括子查询、`UNION`、`CASE` 和常用内置函数。MySQL、MariaDB、SQLite 和 PostgreSQL 还支持 `WITH`。MySQL 可用 `EXISTS`、派生表、JSON 提取、时间运算、窗口排序和索引选择。嵌套引用同样检查授权。写语句、多语句、注释、优化器提示、未知函数、锁定读和 `INTO` 会被拒绝。
 
-每次执行前都需在独立的 MCP 表单中核对源、目标库、SQL、绑定值及实际行数上限。MySQL 预览展示代入参数后的 SQL，执行仍使用 `?` 绑定。客户端不支持表单、拒绝、取消或 60 秒内未同意时，查询不执行。重试需再次确认，选源确认不能代替本次审批。
+首次请求须在 60 秒内通过 MCP 表单确认。后续原生只读请求在同一会话、同源同库内复用授权。切源、换库或配置变化后重新确认，跨库 SQL 逐次确认。长请求只展示摘要。选源和写入审批独立，详见[会话授权规则](CONFIGURATION.md#共用原生只读查询)。
 
 ## 原生只读查询
 
-以下五个工具使用 `access.rawQuery`。仅在专用只读源设置 `"access": {"rawQuery": true, "readScope": "database"}`，省略 `writes`。服务校验参数、展示实际目标和查询并请求确认。客户端不支持确认或用户拒绝时不执行。返回结果仍受行数、字节、超时和脱敏配置限制。
+以下五个工具使用 `access.rawQuery`。仅在专用只读源设置 `"access": {"rawQuery": true, "readScope": "database"}`，省略 `writes`。服务逐次校验参数，同源同库复用本会话的只读授权。返回结果仍受行数、字节、超时和脱敏配置限制。
 
 | 工具 | 参数范围 |
 | --- | --- |
@@ -262,7 +262,7 @@ MySQL 和 MariaDB 保留旧工具名和原有返回格式。白名单按实际�
 | `es_prepare_write` | 一个文档，更新和删除需将读取的 `_seq_no` 和 `_primary_term` 分别填入 `ifSeqNo` 和 `ifPrimaryTerm` |
 
 1. 每次预览在日志中登记一个新 `operationId`，默认 60 秒有效。预览不修改业务数据，提交所需的审批另行执行。
-2. 用 `sourceId` 和 `operationId` 调用 `commit_write`。默认每个操作 ID 确认一次，批量时展示整批明细。并发提交同一 ID 共用确认与执行结果。
+2. 用 `sourceId` 和 `operationId` 调用 `commit_write`。默认按操作 ID 批准。长请求省略 SQL，保留目标、逐项条件和写入值。放不下一页时分多页核对，共用预览有效期。只有最后一页批准后才开始写入。并发提交同一 ID 共用确认与执行结果。
 3. 用 `operation_status` 查询持久状态。`unknown_outcome` 会阻止该源的新写入，即使删除再添加同一 ID 也不会解除。不要换 ID 重试。替换或移除源会使旧预览失效，已发送的操作不会自动重放。
 
 工具名单只能收窄已有权限。允许 `*_prepare_write` 会在写入条件满足时同时允许对应的提交和状态查询。`commit_write` 和 `operation_status` 不单独写进源的名单。

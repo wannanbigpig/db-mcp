@@ -169,9 +169,13 @@ test('isolated SQLite file through real stdio MCP', { skip: !supported || !proce
       ] }));
     let selected: unknown, approved = true;
     const approvals: Row[] = [];
+    let reviewPage: ((message: string, title?: string) => boolean) | undefined;
     client.setRequestHandler(ElicitRequestSchema, async ({ params }) => {
       if (params.mode !== 'form') throw new Error('Expected a form');
       if (Object.hasOwn(params.requestedSchema.properties, 'approved')) {
+        if (reviewPage) return { action: 'accept', content: {
+          approved: reviewPage(params.message, params.requestedSchema.properties.approved.title),
+        } };
         approvals.push(JSON.parse(params.message.slice(params.message.indexOf('\n') + 1)));
         return { action: 'accept', content: { approved } };
       }
@@ -248,11 +252,13 @@ test('isolated SQLite file through real stdio MCP', { skip: !supported || !proce
       approved = true;
       assert.deepEqual((await call('mysql_select_raw_sql', native)).rows, [{ id: 1 }]);
       assert.ok(JSON.stringify(approvals.at(-1)).includes('Neil'));
+      const approvedCount = approvals.length;
       const search = await call('mysql_explain', { ...native, sql: 'EXPLAIN QUERY PLAN SELECT * FROM main.items WHERE id=?', params: [1] });
       assert.match(String(search.rows[0].detail), /SEARCH/);
       const bytecode = await call('mysql_explain', { ...native, format: 'BYTECODE' });
       assert.equal(bytecode.rows[0].opcode, 'Init');
       assert.equal(bytecode.truncated, true);
+      assert.equal(approvals.length, approvedCount);
       await call('mysql_explain', { ...native, sql: 'EXPLAIN ANALYZE ' + native.sql }, 'INVALID_ARGUMENT');
       assert.deepEqual((await call('select_rows', { sourceId, table: 'secrets' })).rows,
         [{ n: '9007199254740993', binary: { base64: '/wA=' } }]);
@@ -297,6 +303,38 @@ test('isolated SQLite file through real stdio MCP', { skip: !supported || !proce
       assert.ok(operationId);
       return { sourceId: args.sourceId, operationId };
     };
+    await t.test('paged write reviews require an explicit final approval before any SQLite insert', async () => {
+      const items = Array.from({ length: 16 }, (_, i) =>
+        ({ action: 'insert', key: { id: 1000 + i }, values: { label: '订单-' + i } }));
+      const count = () => db.prepare('SELECT count(*) AS n FROM items WHERE id BETWEEN 1000 AND 1015').get()?.n;
+      try {
+        for (const allow of [false, true]) {
+          const args = await prepare({ sourceId: 'writer', table: 'items', items });
+          const titles: string[] = [];
+          reviewPage = (message, title) => {
+            assert.equal(count(), 0);
+            assert.ok(message.includes(String(args.operationId)));
+            titles.push(title!);
+            if (!allow && titles.length === 2) return false;
+            return true;
+          };
+          const result = await call('commit_write', args);
+          assert.equal(titles[0], '已核对本页，继续查看（尚未批准）');
+          if (allow) {
+            assert.equal(titles.at(-1), '批准本次写入');
+            assert.equal(result.completed, items.length);
+            assert.equal(count(), items.length);
+          } else {
+            assert.equal(titles.length, 2);
+            assert.equal(result.code, 'APPROVAL_DENIED');
+            assert.equal(count(), 0);
+          }
+        }
+      } finally {
+        reviewPage = undefined;
+        db.exec('DELETE FROM items WHERE id BETWEEN 1000 AND 1015');
+      }
+    });
     await t.test('approved CRUD, repeat commit, no change, version conflict, metadata drift and rollback', async () => {
       const insert = { ...item, action: 'insert', values: { label: 'test-label' } };
       await call('mysql_prepare_write', { ...insert, sourceId: 'scoped' }, 'SCOPE_DENIED');

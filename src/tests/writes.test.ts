@@ -11,6 +11,7 @@ import { OperationJournal } from '../runtime/journal.js';
 import { authorizeWrite } from '../runtime/write-policy.js';
 import { SourceRegistry } from '../runtime/sources.js';
 import { Operations } from '../runtime/operations.js';
+import { writeApprovalPages } from '../runtime/approval-preview.js';
 import { Dispatcher } from '../runtime/dispatcher.js';
 import type { WriteAdapter, WriteOutcome } from '../runtime/write-policy.js';
 import { RedisReadAdapter, validateMongoURI } from '../runtime/adapters.js';
@@ -383,6 +384,7 @@ test('batch preview validates all conditions and grants before I/O, then shares 
   const args = { sourceId: 'mysql', operationId: preview.operationId };
   const commit = async () => JSON.parse((await f.dispatcher.call('commit_write', args, undefined, async message => {
     approvals++;
+    assert.ok(message.split('\n').length <= 8 + batchArgs.items.length, 'Batch lines: ' + message.split('\n').length);
     const approval = JSON.parse(message.slice(message.indexOf('\n') + 1));
     assert.deepEqual(approval.items.map((item: { params: unknown[] }) => item.params),
       batchArgs.items.map(item => [item.values.name, 1, item.key.id, 0]));
@@ -394,6 +396,115 @@ test('batch preview validates all conditions and grants before I/O, then shares 
   assert.deepEqual([a.batchSize, a.completed, a.directAffected, approvals, writes], [3, 3, 2, 1, 3]);
   assert.deepEqual(await commit(), a);
   assert.doesNotMatch(await readFile(path.join(f.dir, 'operations.json'), 'utf8'), /batch-private|UPDATE items/);
+});
+
+test('long batch reviews identify every change, use one deadline and require final approval before DML', async t => {
+  let writes = 0;
+  const f = await fixture({
+    preview: async () => ({ condition: 'match', fingerprint: 'ok', mysqlStatement: { sql: 'UPDATE items SET name=?', params: ['private'] } }),
+    write: async () => { writes++; return { state: 'success' }; },
+  }, 5000, undefined, true);
+  t.after(f.cleanup);
+  const items = Array.from({ length: 100 }, (_, id) => ({ ...batchArgs.items[0], key: { tenant: 1, id } }));
+  const { operationId } = JSON.parse((await f.dispatcher.call('mysql_prepare_write', { ...batchArgs, items })).content[0].text);
+  const pages: string[] = [];
+  const deadlines = new Set<AbortSignal>();
+  const args = { sourceId: 'mysql', operationId };
+  const commit = () => f.dispatcher.call('commit_write', args, undefined, async (message, signal, _timeout, kind) => {
+    assert.equal(writes, 0);
+    deadlines.add(signal);
+    pages.push(message);
+    return kind === 'write_review' ? 'accept' : 'decline';
+  });
+  const [reply, duplicate] = await Promise.all([commit(), commit()]);
+  assert.deepEqual(reply, duplicate);
+  assert.ok(pages.length > 1 && pages.length <= 10);
+  assert.equal(deadlines.size, 1);
+  for (const page of pages) {
+    assert.match(page, /100 项.*更新 100/);
+    assert.match(page, /不会回滚/);
+    assert.match(page, /"version" = 0（有变更时 \+1）/);
+    assert.match(page, /主键 → 写入值/);
+    assert.ok(page.includes(operationId) && page.includes('items'));
+    assert.ok(page.split('\n').length <= 21);
+  }
+  assert.match(pages[0], /尚未批准/);
+  assert.match(pages.at(-1)!, /批准全部/);
+  const text = pages.join('\n');
+  for (const item of items) {
+    assert.ok(text.includes(JSON.stringify(item.key)));
+    assert.ok(text.includes(JSON.stringify(item.values)));
+  }
+  assert.equal(JSON.parse(reply.content[0].text).code, 'APPROVAL_DENIED');
+  assert.equal(writes, 0);
+});
+
+test('mixed versions and actions stay attached to the right document on compact write pages', () => {
+  const base = { engine: 'mongodb', tool: 'mongodb_prepare_write', target: 'reports', sourceId: 'docs',
+    database: 'sales', versionColumn: 'revision' } as const;
+  const plans = Array.from({ length: 20 }, (_, i) => ({
+    ...base, key: { _id: 'order-' + i }, expectedVersion: i,
+    ...(i % 2 ? { action: 'delete' as const } : { action: 'update' as const, values: { total: i * 10 } }),
+  }));
+  const pages = writeApprovalPages('op', plans, plans, true);
+  const entries = pages.join('\n').split(/#\d+ /).slice(1);
+  assert.equal(entries.length, plans.length);
+  for (const [i, entry] of entries.entries()) {
+    assert.ok(entry.startsWith(i % 2 ? '删除' : '更新'));
+    assert.ok(entry.includes(JSON.stringify(plans[i].key)));
+    assert.ok(entry.includes('"revision" = ' + i));
+    if (i % 2 === 0) assert.ok(entry.includes(JSON.stringify({ total: i * 10 })));
+  }
+});
+
+test('write pages retain Redis conditions, distinct keys, full index names and Elasticsearch concurrency tokens', () => {
+  const redis = { engine: 'redis', tool: 'redis_prepare_write', sourceId: 'cache', database: 0,
+    action: 'delete', expectedValue: 'previous', expectedTtl: { mode: 'persistent' } } as const;
+  const batch = (prefix: string) => {
+    const plans = Array.from({ length: 100 }, (_, i) => ({ ...redis, target: prefix + i }));
+    return writeApprovalPages('op', plans, plans, true).join('\n');
+  };
+  const orders = batch('orders:');
+  assert.notEqual(orders, batch('draft:'));
+  for (let i = 0; i < 100; i++) assert.ok(orders.includes('"orders:' + i + '"'));
+  const replace = { ...redis, action: 'replace', target: '订单'.repeat(100) + '末尾',
+    expectedTtl: { mode: 'expiring', minMs: 50, maxMs: 500 }, value: 'new\n#2\u202e', ttl: { mode: 'expire', seconds: 60 } } as const;
+  const elastic = { engine: 'elasticsearch', sourceId: 'search', tool: 'es_prepare_write', target: 'a'.repeat(120) + 'tail',
+    id: 'doc1', action: 'update', ifSeqNo: 0, ifPrimaryTerm: 3, values: { title: 'changed' } } as const;
+  for (const change of [replace, elastic]) {
+    const pages = writeApprovalPages('op', [change], [change], false);
+    for (const line of pages.join('\n').split('\n')) assert.ok(line.replace(/[^\x00-\x7f]/g, 'xx').length <= 60);
+    const text = pages.join('\n').replaceAll('\n  ↳ ', '');
+    assert.ok(text.includes(change.target));
+    if (change.engine === 'redis') {
+      assert.ok(text.includes('旧值 "previous"') && text.includes(JSON.stringify(change.expectedTtl)));
+      assert.ok(text.includes('新值 "new\\n#2\\u202e"') && text.includes(JSON.stringify(change.ttl)));
+    } else {
+      assert.ok(text.includes('ID "doc1"') && text.includes('ifSeqNo 0 · ifPrimaryTerm 3'));
+      assert.ok(text.includes(JSON.stringify(change.values)));
+    }
+  }
+});
+
+test('a later review page cannot use a read grant, extend expiry or commit after cancellation', async t => {
+  const f = await fixture({
+    preview: async () => ({ condition: 'match', fingerprint: 'ok', mysqlStatement: { sql: 'UPDATE items SET name=?', params: ['private'] } }),
+    write: async () => assert.fail('unexpected write'),
+  }, 5000, { maxPrepared: 10, maxOperations: 100, previewTtlMs: 1000 }, true);
+  t.after(f.cleanup);
+  const items = Array.from({ length: 16 }, (_, id) => ({ ...batchArgs.items[0], key: { tenant: 1, id } }));
+  for (const [decision, code] of [['accept_session', 'APPROVAL_DENIED'], ['cancel', 'REQUEST_CANCELLED'], ['accept', 'PREVIEW_EXPIRED']] as const) {
+    const { operationId } = JSON.parse((await f.dispatcher.call('mysql_prepare_write', { ...batchArgs, items })).content[0].text);
+    let pages = 0;
+    const result = await f.dispatcher.call('commit_write', { sourceId: 'mysql', operationId }, undefined, async () => {
+      if (++pages === 1) return 'accept';
+      if (decision === 'accept') await new Promise(resolve => setTimeout(resolve, 1050));
+      return decision;
+    });
+    assert.equal(pages, 2);
+    assert.equal(JSON.parse(result.content[0].text).code, code);
+    assert.equal(f.operations.status('mysql', operationId).state, 'not_started');
+  }
 });
 
 test('a batch stops at the first conflict and remembers exactly the confirmed prefix on restart', async t => {

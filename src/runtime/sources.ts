@@ -137,6 +137,7 @@ function sameOrder(before: readonly { id: string }[] = [], after: readonly { id:
 export class SourceRegistry {
   private sources: Map<string, SourceEntry>;
   private roster = {};
+  private configLifetime = new AbortController();
   private readonly retiringSources = new Map<string, Promise<void>>();
   private readonly tlsSecretEnv = new Set<string>();
   private unsupportedSources: ReadonlyMap<string, UnsupportedSource>;
@@ -166,6 +167,7 @@ export class SourceRegistry {
   }
 
   get config(): V2Config { return this.snapshot; }
+  get configSignal(): AbortSignal { return this.configLifetime.signal; }
   get rosterVersion(): object { return this.roster; }
 
   replaceSources(config: V2Config, changed: ReadonlySet<string>): void {
@@ -196,6 +198,8 @@ export class SourceRegistry {
     if (changed.size || !sameOrder(this.snapshot.sources, sources) ||
         !sameOrder(this.snapshot.unsupportedSources, config.unsupportedSources)) this.roster = {};
     this.snapshot = Object.freeze({ ...config, sources });
+    const previousConfig = this.configLifetime;
+    this.configLifetime = new AbortController();
     this.sources = next;
     this.unsupportedSources = new Map(config.unsupportedSources?.map(source => [source.id, source]));
     // Existing SSH builders share this set. Previously used secrets may still
@@ -208,6 +212,8 @@ export class SourceRegistry {
       for (const [id, entry] of previous) {
         if (next.get(id) !== entry) this.revoke(entry, new SafeError('SCOPE_DENIED'));
       }
+      // Even a change that keeps the connection ends session approvals for queued reads.
+      previousConfig.abort(new SafeError('REQUEST_CANCELLED'));
       for (const entry of reschedule) this.updateIdle(entry);
     } finally {
       this.replacing = false;

@@ -1,4 +1,5 @@
 import { raceWithAbort } from '../utils/async.js';
+import { writeApprovalPages } from './approval-preview.js';
 import { SourceRegistry, type RegisteredSource, type SourceConnection } from './sources.js';
 import { OperationJournal, type JournalOutcome, type OperationRecord } from './journal.js';
 import { authorizeWrite, mongoInitialVersion, mongoVersionIncrement, type MysqlStatement, type WritePlan } from './write-policy.js';
@@ -7,7 +8,7 @@ import { SafeError, safeError } from './errors.js';
 import { WriteIdentities } from './write-identities.js';
 
 export type RequestApproval = (message: string, signal: AbortSignal, timeoutMs: number,
-  kind?: 'mysql_sql' | 'native_read') => Promise<'accept' | 'decline' | 'cancel'>;
+  kind?: 'mysql_sql' | 'native_read' | 'write_review', sessionRead?: boolean) => Promise<'accept' | 'accept_session' | 'decline' | 'cancel'>;
 
 function usesSqlStatement(engine: WritePlan['engine']): boolean {
   return engine === 'mysql' || engine === 'mariadb' || engine === 'sqlite' ||
@@ -302,23 +303,26 @@ export class Operations {
           const deadline = AbortSignal.timeout(remaining);
           const signal = AbortSignal.any([controller.signal, deadline]);
           const changes = plans.map((plan, i) => approvalDetail(plan, context.items[i].mysqlStatement));
-          const prompt = batch ? `请核对全部 ${changes.length} 项写入。按顺序执行，失败即停，已成功项不会回滚。\n` :
-            '请核对以下变更并决定是否批准本次数据库写入。\n';
-          const message = prompt + JSON.stringify({ operationId, ...(batch ? { sourceId, items: changes } : changes[0]) }, null, 2);
-          let decision;
-          try {
-            const approval = Promise.resolve().then(() => {
-              signal.throwIfAborted();
-              return requestApproval(message, signal, remaining);
-            });
-            decision = await raceWithAbort(approval, signal);
-          } catch {
-            if (controller.signal.aborted) throw new SafeError(cancellationCode());
-            throw new SafeError(deadline.aborted || record!.expiresAt <= Date.now() ? 'PREVIEW_EXPIRED' : 'APPROVAL_UNAVAILABLE');
+          const pages = writeApprovalPages(operationId, plans, changes, batch);
+          for (const [index, message] of pages.entries()) {
+            const kind = index + 1 < pages.length ? 'write_review' : undefined;
+            let decision;
+            try {
+              const approval = Promise.resolve().then(() => {
+                signal.throwIfAborted();
+                const timeout = record!.expiresAt - Date.now();
+                if (timeout <= 0) throw new SafeError('PREVIEW_EXPIRED');
+                return requestApproval(message, signal, timeout, kind);
+              });
+              decision = await raceWithAbort(approval, signal);
+            } catch {
+              if (controller.signal.aborted) throw new SafeError(cancellationCode());
+              throw new SafeError(deadline.aborted || record!.expiresAt <= Date.now() ? 'PREVIEW_EXPIRED' : 'APPROVAL_UNAVAILABLE');
+            }
+            if (deadline.aborted || record!.expiresAt <= Date.now()) throw new SafeError('PREVIEW_EXPIRED');
+            if (decision !== 'accept') throw new SafeError(decision === 'cancel' ? 'REQUEST_CANCELLED' : 'APPROVAL_DENIED');
+            if (this.refresh) await this.refresh();
           }
-          if (record!.expiresAt <= Date.now()) throw new SafeError('PREVIEW_EXPIRED');
-          if (decision !== 'accept') throw new SafeError(decision === 'cancel' ? 'REQUEST_CANCELLED' : 'APPROVAL_DENIED');
-          if (this.refresh) await this.refresh();
         }
         checkWriteAdmission();
         if (record!.expiresAt <= Date.now()) throw new SafeError('PREVIEW_EXPIRED');

@@ -383,7 +383,7 @@ test('isolated Oracle exposes bounded read-only tools', { skip: !image, timeout:
     for (let index = 0; index < 2; index++) {
       assert.deepEqual((await call(tool, input)).rows, [{ ID: '1', LABEL: "O'Neil", AMOUNT: preciseDecimal }]);
     }
-    assert.equal(approvals.length, 3);
+    assert.equal(approvals.length, 2);
     for (const item of approvals) {
       assert.equal(item.sourceId, 'raw');
       assert.equal(item.database, database);

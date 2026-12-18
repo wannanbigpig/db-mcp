@@ -6,7 +6,7 @@
 </p>
 
 <p align="center">
-  <a href="https://www.npmjs.com/package/@wannanbigpig/db-mcp/v/4.4.1"><img alt="npm 4.4.1" src="https://img.shields.io/badge/npm-4.4.1-CB3837?style=flat-square"></a>
+  <a href="https://www.npmjs.com/package/@wannanbigpig/db-mcp/v/4.5.0"><img alt="npm 4.5.0" src="https://img.shields.io/badge/npm-4.5.0-CB3837?style=flat-square"></a>
   <a href="https://nodejs.org/"><img alt="Node.js 22+" src="https://img.shields.io/badge/node-%3E%3D22-417E38?style=flat-square"></a>
   <a href="LICENSE"><img alt="MIT" src="https://img.shields.io/badge/license-MIT-1F6F8B?style=flat-square"></a>
 </p>
@@ -52,18 +52,18 @@
 在 macOS 或 Linux 终端运行向导，选择数据库，填写连接信息，指定可读取的范围。
 
 ```bash
-npx --yes @wannanbigpig/db-mcp@4.4.1 --setup
+npx --yes @wannanbigpig/db-mcp@4.5.0 --setup
 ```
 
 向导会显示两个文件的绝对路径。`config.json` 存放数据源配置，`client.json` 提供启动参数。使用 Windows 或配置多个数据源时，请参照[手动配置](docs/CONFIGURATION.md#配置文件)。
 
 <details>
-<summary>遇到 <code>ETARGET</code>，找不到 4.4.1？</summary>
+<summary>遇到 <code>ETARGET</code>，找不到 4.5.0？</summary>
 
 如果所用的 npm 镜像尚未同步，可为本次命令指定 npm 官方源。
 
 ```bash
-npx --yes --registry=https://registry.npmjs.org @wannanbigpig/db-mcp@4.4.1 --setup
+npx --yes --registry=https://registry.npmjs.org @wannanbigpig/db-mcp@4.5.0 --setup
 ```
 
 如果 AI 应用也使用该镜像，在第 2 步的 `args` 数组中把 `"--registry=https://registry.npmjs.org"` 加到 `"--yes"` 后面。无需修改全局 npm 配置。
@@ -77,7 +77,7 @@ npx --yes --registry=https://registry.npmjs.org @wannanbigpig/db-mcp@4.4.1 --set
 ```toml
 [mcp_servers.db-mcp]
 command = "npx"
-args = ["--yes", "@wannanbigpig/db-mcp@4.4.1", "--config", "/absolute/path/db-mcp/config.json"]
+args = ["--yes", "@wannanbigpig/db-mcp@4.5.0", "--config", "/absolute/path/db-mcp/config.json"]
 ```
 
 **Claude Desktop、Cursor 等支持 `mcpServers` 的应用**　将 `client.json` 中的 `db-mcp` 条目合并到已有的 `mcpServers`，保留其他服务。也可以复制[完整 JSON 示例](docs/CONFIGURATION.md#接入客户端)。
@@ -96,7 +96,7 @@ args = ["--yes", "@wannanbigpig/db-mcp@4.4.1", "--config", "/absolute/path/db-mc
 - **多源与权限**　一份配置管理多个数据源，可按源设置[读取范围和工具白名单](docs/CONFIGURATION.md#默认库切库和可读范围)。[热更新](docs/CONFIGURATION.md#热更新与撤权)数据源、权限、密码或证书文件时，其他源可继续使用。
 - **共用查询工具**　六种 SQL 数据库通过 `list_tables` 找表、`describe_table` 查结构和注释、`list_indexes` 看索引、`select_rows` 查数据。保留[原有 MySQL 工具](docs/TOOLS.md#结构化查询与兼容工具)。
 - **专用查询工具**　查看 [Redis 键类型、值片段和内存占用](docs/TOOLS.md#redis)，查询 [MongoDB 集合、文档和索引](docs/TOOLS.md#mongodb)，或在 [Elasticsearch](docs/TOOLS.md#elasticsearch) 中查看映射、搜索文档和计数。
-- **原生只读查询**　六种 SQL 数据库共用 `mysql_select_raw_sql`。五种引擎支持通过 [`mysql_explain`](docs/TOOLS.md#原生-sql-预估计划) 查看原生查询的预估计划。数据查询默认返回最多 100 条。还支持[受限 Redis 命令、MongoDB 查询和 Elasticsearch SQL / DSL](docs/TOOLS.md#原生只读查询)。原生查询默认关闭，启用后每次执行均需确认。
+- **原生只读查询**　六种 SQL 数据库共用 `mysql_select_raw_sql`。五种引擎支持通过 [`mysql_explain`](docs/TOOLS.md#原生-sql-预估计划) 查看原生查询的预估计划。数据查询默认返回最多 100 条。还支持[受限 Redis 命令、MongoDB 查询和 Elasticsearch SQL / DSL](docs/TOOLS.md#原生只读查询)。原生查询默认关闭。启用后，同一 MCP 会话内对同一数据源和库只需首次确认，跨库 SQL 另行确认。
 
 ### 常用场景
 

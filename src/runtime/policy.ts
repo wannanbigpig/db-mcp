@@ -21,7 +21,7 @@ export type ReadPlan = {
     | { engine: 'mongodb'; pipeline?: Record<string, unknown>[]; filter?: Record<string, unknown>;
         projection?: Record<string, number>; sort?: Record<string, 1 | -1> }
     | { engine: 'elasticsearch'; query?: Record<string, unknown>; sql?: ReturnType<typeof compileElasticSelect> };
-  mysqlSql?: { text: string; placeholderOffsets: MysqlSqlPlaceholder[]; params: MysqlSqlValue[] };
+  mysqlSql?: { text: string; placeholderOffsets: MysqlSqlPlaceholder[]; params: MysqlSqlValue[]; databases: string[]; tables: string[] };
   relationalSql?: NativeSelect;
   postgresSql?: { text: string; placeholderOffsets: PostgresSqlPlaceholder[]; relations: PostgresSqlRelation[]; params: PostgresSqlValue[] };
 };
@@ -98,14 +98,14 @@ export function authorize(source: SourceConfig, tool: string, args: Record<strin
   if (tool === 'mysql_select_raw_sql' || nativeExplain) {
     if (source.engine !== 'mysql' && source.engine !== 'mariadb' && source.engine !== 'sqlite') throw new SafeError('SCOPE_DENIED');
     const params = (args.params ?? []) as NonNullable<ReadPlan['mysqlSql']>['params'];
-    const { text, databases, placeholderOffsets } = nativeExplain
+    const statement = nativeExplain
       ? compileMysqlExplain(args.sql as string, params.length, args.format, source.engine)
       : parseMysqlSelectSql(args.sql as string, params.length, plan.limit);
-    for (const referenced of databases) {
+    for (const referenced of statement.databases) {
       if (!mysqlDatabasePattern.test(referenced)) throw new SafeError('INVALID_ARGUMENT', { reason: 'unsupported_sql', path: '$.sql' });
       resolveDatabase(source, referenced, '$.sql');
     }
-    return { ...plan, mysqlSql: { text, placeholderOffsets, params } };
+    return { ...plan, mysqlSql: { ...statement, params } };
   }
   if (source.engine !== 'redis') {
     if (tool === 'mongodb_list_collections' || tool === 'mysql_list_tables' || tool === 'list_tables') return plan;

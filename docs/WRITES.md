@@ -151,7 +151,7 @@ ACL SETUSER db_mcp_writer resetkeys resetchannels -@all ~dev:* +ping +info|serve
 ## 操作协议
 
 1. 调用[对应的写入预览工具](TOOLS.md#受控写入)。多库源可传 `database` 选库，省略时使用默认库。SQLite 使用 `main`，Elasticsearch 传 `index`。只有条件匹配才产生服务端 UUID `operationId`，默认 60 秒有效；返回目标数量及状态摘要，不保存参数正文到磁盘。
-2. 调用 `commit_write`，参数为 `{sourceId,operationId}`。在 `require_approval` 模式，客户端展示目标和变更。MySQL、MariaDB、SQLite、PostgreSQL、Oracle 和 ClickHouse 展示参数化 SQL 及绑定值，MongoDB、Redis 和 Elasticsearch 展示动作与条件。MongoDB 还展示实际版本字段和版本变化：新增设为 0，更新有字段值变化时加一。用户须在当前预览有效期内明确批准。拒绝、取消、过期或客户端不支持确认时，返回 `not_started`。批准后才启动写入计时并重新校验条件和元数据。并发提交同一 ID 共用一次确认和提交结果。
+2. 调用 `commit_write`，参数为 `{sourceId,operationId}`。在 `require_approval` 模式，客户端展示目标和变更。短请求展示参数化 SQL 及绑定值，或非 SQL 引擎的动作与条件。长请求省略原生语句，按执行顺序展示每项动作、主键或 ID、版本条件和写入值。Redis 展示键、原值和新值及各自的 TTL 条件，Elasticsearch 展示并发控制参数。MongoDB 新增版本设为 0，更新有字段值变化时加一。放不下一页时分多页核对，前几页仅继续查看，末页批准整笔操作。所有页面共用原预览有效期，核对时间不足时可拆小批次。只读授权不适用于写入。任何一页未勾选、拒绝、取消、过期或客户端不支持确认时，返回 `not_started`。批准后才启动写入计时并重新校验条件和元数据。并发提交同一 ID 共用核对流程和提交结果。
 3. 检查返回 `state`，不能只看 MCP isError。目标不存在为 `TARGET_NOT_FOUND`，条件冲突为 `VERSION_CONFLICT`，数据库明确拒绝且确认未生效为 `WRITE_REJECTED`。排队超时返回 `not_started / REQUEST_CANCELLED`，队列满返回 `not_started / BUDGET_EXCEEDED`。提交可能为 `not_started`、`success`、`failed` 或 `unknown_outcome`，单笔写入的直接影响数量为 0 或 1。单笔无变化返回 `success` 和 `effect: no_change`。
 4. 查询 `operation_status`。超时先保守报告 unknown；同一进程晚到的明确确认可以修正为 success/failed，并清除过时错误码；最终持久化已故障时也在内存中如实报告确认结果并标注 journalDegraded，重启只信任磁盘记录。重复 commit 只返回已有状态。重启后不会靠读回猜测修正未知，更不会恢复执行。**存在 unknown 的 source 拒绝新的预览/提交**，不能换 ID 盲目重试；读取/状态查询保留，`server_runtime_status.writeBlockedSources` 给出受阻 ID。晚到确认若持久成功可解除该 source 的阻断，磁盘未知仍需管理员核查。
 
@@ -178,7 +178,7 @@ Redis 示例：
 
 原有 `*_prepare_write` 工具可接收 [1–100 个 items](TOOLS.md#批量写入)。每一项都须具备对应动作的权限。更新和删除逐项检查完整键及版本、Redis 旧值和 TTL 或 Elasticsearch 并发标记。权限不足、缺少条件或预览时条件不匹配会拒绝整批。预览阶段不修改业务数据。
 
-整批占一个预览和一个操作日志名额，默认在一次审批中列出所有变更。预览逐项检查权限，返回条件冲突前也会复查配置。过期的未提交预览会释放内存中的参数。提交按顺序独立执行，共用提交时限和并发名额。每项发送前复查权限和条件，**已经成功的项不会随下一项失败而回滚**。运行中撤权会停止后续发送，已发出的请求仍按实际结果记录。只修改空闲和探测时间会保留当前预览和提交。SQLite 的预览和提交各复用一个子进程，每项单独打开文件和事务。100 项是数量上限，慢库或高延迟连接可分成更小的批次。
+整批占一个预览和一个操作日志名额，默认末页审批覆盖整批变更。预览逐项检查权限，返回条件冲突前也会复查配置。过期的未提交预览会释放内存中的参数。提交按顺序独立执行，共用提交时限和并发名额。每项发送前复查权限和条件，**已经成功的项不会随下一项失败而回滚**。运行中撤权会停止后续发送，已发出的请求仍按实际结果记录。只修改空闲和探测时间会保留当前预览和提交。SQLite 的预览和提交各复用一个子进程，每项单独打开文件和事务。100 项是数量上限，慢库或高延迟连接可分成更小的批次。
 
 | 字段 | 核对方法 |
 | --- | --- |

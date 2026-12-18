@@ -152,6 +152,125 @@ test('native mysql_explain approves the exact plan before connecting and budgets
   } finally { await registry.close(); }
 });
 
+test('session grants share a first prompt, isolate sessions and reject reuse across databases, sources or configuration', async t => {
+  const profile = input('mysql', { rawSql: true });
+  const base = { ...profile.sources[0], databaseScope: 'visible', excludeDatabases: ['blocked'] };
+  const registry = new SourceRegistry(parseV2Config({ ...profile, sources: [base, { ...base, id: 'peer' }] }),
+    async () => ({ async connect() {}, async close() {}, async *read() { yield { ok: true }; } }));
+  t.after(() => registry.close());
+  const api = new Dispatcher(registry);
+  const args = { sourceId: 'mysql', sql: 'SELECT id FROM reports' };
+  const tool = 'mysql_select_raw_sql';
+  const prompts: boolean[] = [];
+  const run = async (extra = {}, app = api, name = tool) => {
+    const result = await app.call(name, { ...args, ...extra }, undefined, async (_message, _signal, _timeout, _kind, session) => {
+      prompts.push(!!session);
+      return session ? 'accept_session' : 'accept';
+    }, async () => 'mysql');
+    assert.ok(!result.isError, result.content[0].text);
+  };
+  await Promise.all([run(), run({ sql: 'SELECT 1' })]);
+  await run({}, api, 'mysql_explain');
+  assert.deepEqual(prompts, [true]);
+  for (const sql of ['UPDATE reports SET id=1', 'SELECT * FROM blocked.items']) {
+    assert.ok((await api.call(tool, { ...args, sql })).isError);
+  }
+  await run({ sql: 'SELECT * FROM other.items' });
+  await run({ sql: 'SELECT * FROM other.items' });
+  assert.deepEqual(prompts.splice(0), [true, false, false]);
+  await run({ database: 'other' });
+  for (const name of ['ping', 'list_databases']) {
+    const reply = await api.call(name, { sourceId: 'mysql' }, undefined, undefined, async () => 'mysql');
+    assert.ok(!reply.isError, reply.content[0].text);
+    await run({ database: 'other' });
+    assert.deepEqual(prompts, [true], name);
+  }
+  await run();
+  await run({}, new Dispatcher(registry));
+  await api.call('select_source', {}, undefined, undefined, async () => 'peer');
+  await run();
+  registry.replaceSources(registry.config, new Set(['mysql']));
+  await run();
+  assert.deepEqual(prompts, [true, true, true, true, true]);
+});
+
+for (const change of ['source', 'database', 'config']) test('queued session read stops on change of ' + change, async t => {
+  const profile = input('mysql', { rawSql: true });
+  const base = { ...profile.sources[0], databaseScope: 'visible', budgets: { maxConcurrent: 1 } };
+  const reads: string[] = [];
+  let release!: () => void;
+  const held = new Promise<void>(resolve => { release = resolve; });
+  const registry = new SourceRegistry(parseV2Config({ ...profile, sources: [base, { ...base, id: 'peer' }] }),
+    async () => ({ async connect() {}, async close() {}, async *read(plan) {
+      reads.push(plan.mysqlSql!.text);
+      if (reads.length === 1) await held;
+      yield { ok: true };
+    } }));
+  t.after(async () => { release(); await registry.close(); });
+  const api = new Dispatcher(registry);
+  let prompts = 0;
+  const read = (id: number, database = 'reporting') => api.call('mysql_select_raw_sql',
+    { sourceId: 'mysql', sql: 'SELECT ' + id, database }, undefined,
+    async () => { prompts++; return database === 'reporting' ? 'accept_session' : 'decline'; }, async () => 'mysql');
+  const running = read(1);
+  const queued = read(2);
+  for (let i = 0; i < 100 && !registry.globalLimiter.snapshot().queued; i++) await new Promise(resolve => setImmediate(resolve));
+  assert.equal(registry.globalLimiter.snapshot().queued, 1);
+  assert.equal(prompts, 1);
+  if (change === 'source') await api.call('select_source', {}, undefined, undefined, async () => 'peer');
+  if (change === 'database') await read(3, 'other');
+  if (change === 'config') registry.replaceSources(registry.config, new Set(['peer']));
+  const waiting = registry.globalLimiter.snapshot().queued;
+  release();
+  assert.ok(!(await running).isError);
+  assert.equal(JSON.parse((await queued).content[0].text).error?.code, 'REQUEST_CANCELLED');
+  assert.equal(waiting, 0);
+  assert.deepEqual(reads, ['SELECT 1 LIMIT 100']);
+  assert.ok(!(await read(4)).isError);
+  assert.equal(prompts, change === 'database' ? 3 : 2);
+});
+
+test('a declined or stale first form cannot authorize concurrent or subsequent reads', async t => {
+  const registry = new SourceRegistry(parseV2Config(input('mysql', { rawSql: true })), async () => assert.fail('Unexpected connection'));
+  t.after(() => registry.close());
+  const api = new Dispatcher(registry);
+  const args = { sourceId: 'mysql', sql: 'SELECT 1' };
+  let prompts = 0;
+  const run = async (changeConfig = false) => {
+    const reply = await api.call('mysql_select_raw_sql', args, undefined, async () => {
+      prompts++;
+      if (!changeConfig) return 'decline';
+      registry.replaceSources(registry.config, new Set());
+      return 'accept_session';
+    });
+    return JSON.parse(reply.content[0].text).error.code;
+  };
+  assert.deepEqual(await Promise.all([run(), run()]), ['APPROVAL_DENIED', 'APPROVAL_DENIED']);
+  assert.equal(prompts, 1);
+  assert.equal(await run(true), 'REQUEST_CANCELLED');
+  assert.equal(await run(), 'APPROVAL_DENIED');
+  assert.equal(prompts, 3);
+});
+
+test('long SQL approval describes the operation and tables without altering the actual bound query', async t => {
+  const param = 'x'.repeat(3000);
+  const sql = 'SELECT id FROM reports WHERE name = ?';
+  const plans: ReadPlan[] = [];
+  const registry = new SourceRegistry(parseV2Config(input('mysql', { rawSql: true })), async () => ({
+    async connect() {}, async close() {}, async *read(plan) { plans.push(plan); yield { id: 1 }; },
+  }));
+  t.after(() => registry.close());
+  let preview = '';
+  const result = await new Dispatcher(registry).call('mysql_select_raw_sql', { sourceId: 'mysql', sql, params: [param] },
+    undefined, async message => { preview = message; return 'accept_session'; });
+  assert.ok(!result.isError);
+  assert.match(preview, /仅展示摘要/);
+  assert.match(preview, /reports/);
+  assert.ok(preview.length < 512);
+  assert.deepEqual(plans[0].mysqlSql?.params, [param]);
+  assert.equal(plans[0].mysqlSql?.text, sql + ' LIMIT 100');
+});
+
 test('native MySQL reads never connect after approval expires even if the client accepts', async t => {
   const config = parseV2Config(input('mysql', { rawSql: true }));
   const registry = new SourceRegistry(config, async () => assert.fail('Expired approval must not connect'));
