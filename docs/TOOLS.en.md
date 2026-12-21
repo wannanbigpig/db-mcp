@@ -149,6 +149,8 @@ Use a read-only MCP source with `access.rawSql: true`, `access.readScope: "datab
 | Oracle | `:1` |
 | ClickHouse | `{p1:String}` |
 
+On MySQL, MariaDB, PostgreSQL and ClickHouse, run `SELECT VERSION() AS version` with `mysql_select_raw_sql` to read the database server version. No table or `params` are required.
+
 This `mysql_select_raw_sql` example joins and aggregates across MySQL databases. The optional `database` selects the database for unqualified table names. The default applies when omitted. Each referenced database must be authorized and outside `excludeDatabases`. Pass `params` in placeholder order and use `AS` for distinct output names.
 
 ```json

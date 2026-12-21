@@ -149,6 +149,8 @@ MySQL 和 MariaDB 保留旧工具名和原有返回格式。白名单按实际�
 | Oracle | `:1` |
 | ClickHouse | `{p1:String}` |
 
+在 MySQL、MariaDB、PostgreSQL 和 ClickHouse 上，可用 `mysql_select_raw_sql` 执行 `SELECT VERSION() AS version` 读取数据库服务端版本，无需指定表或传入 `params`。
+
 以下 `mysql_select_raw_sql` 示例在 MySQL 上跨库关联并汇总。`database` 指定未限定表名所用的库，省略时使用默认库。多库查询中的每个库都须获原生授权且不能被 `excludeDatabases` 排除。按占位符顺序传 `params`，用 `AS` 区分同名结果列。
 
 ```json

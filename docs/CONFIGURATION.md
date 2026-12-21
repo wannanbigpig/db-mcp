@@ -18,7 +18,7 @@
 使用 Node.js 22 或更高版本及 npm。在 macOS 或 Linux 的交互终端运行以下命令。Windows 请使用[手写配置](#配置文件)和环境变量引用。
 
 ```bash
-npx --yes @wannanbigpig/db-mcp@4.5.0 --setup
+npx --yes @wannanbigpig/db-mcp@4.5.1 --setup
 ```
 
 1. 选择[数据库类型](#按数据库选配置)。SQLite 只需提供已有文件的绝对路径和读取范围。网络数据库还需填写主机、端口、账号等信息。
@@ -69,14 +69,14 @@ npx --yes @wannanbigpig/db-mcp@4.5.0 --setup
 在保存 `config.json` 的目录运行以下命令。macOS/Linux 上若配置内含密码或完整 URI，先执行 `chmod 600 config.json`。
 
 ```bash
-npx --yes @wannanbigpig/db-mcp@4.5.0 --config "$PWD/config.json" --check
+npx --yes @wannanbigpig/db-mcp@4.5.1 --config "$PWD/config.json" --check
 ```
 
 配置路径必须是绝对路径。也可用 `DB_MCP_CONFIG` 指定，同时设置时两者必须一致。使用 `env:` 引用时，检查命令和客户端启动的 MCP 进程都需要能读取对应变量。
 
 - 成功时，stderr 输出 `CONFIG_VALID` 及各源的有效工具、读写模式、读取范围和连接方式。失败时，按脱敏字段路径、数据源下标或原因码[定位问题](#预算和故障提示)。
 - `--check` 校验配置、凭据引用、MongoDB URI 和证书材料，不创建 SSH 或数据库连接，也不验证 SQLite 文件可用性、实际握手、数据库权限或日志目录可写性。请继续执行[连接检查](#选源和连接检查)。
-- 运行 `npx --yes @wannanbigpig/db-mcp@4.5.0 --print-config-schema` 可导出 JSON Schema。编辑器提示不能覆盖所有跨字段条件，保存后仍需检查。
+- 运行 `npx --yes @wannanbigpig/db-mcp@4.5.1 --print-config-schema` 可导出 JSON Schema。编辑器提示不能覆盖所有跨字段条件，保存后仍需检查。
 
 ## 接入客户端
 
@@ -89,7 +89,7 @@ npx --yes @wannanbigpig/db-mcp@4.5.0 --config "$PWD/config.json" --check
   "mcpServers": {
     "db-mcp": {
       "command": "npx",
-      "args": ["--yes", "@wannanbigpig/db-mcp@4.5.0", "--config", "/absolute/path/db-mcp/config.json"]
+      "args": ["--yes", "@wannanbigpig/db-mcp@4.5.1", "--config", "/absolute/path/db-mcp/config.json"]
     }
   }
 }
@@ -100,7 +100,7 @@ npx --yes @wannanbigpig/db-mcp@4.5.0 --config "$PWD/config.json" --check
 ```toml
 [mcp_servers.db-mcp]
 command = "npx"
-args = ["--yes", "@wannanbigpig/db-mcp@4.5.0", "--config", "/absolute/path/db-mcp/config.json"]
+args = ["--yes", "@wannanbigpig/db-mcp@4.5.1", "--config", "/absolute/path/db-mcp/config.json"]
 ```
 
 在图形界面配置 stdio 时，命令填 `npx`，四个参数逐项添加。找不到命令时使用 `command -v npx` 返回的绝对路径。[从源码运行](DEVELOPMENT.md)时，命令改为 `node`，参数改为 `["/absolute/path/db-mcp/dist/index.js", "--config", "/absolute/path/db-mcp/config.json"]`。从 npm 升级时更新客户端固定的包版本并重启 MCP。
@@ -161,7 +161,7 @@ args = ["--yes", "@wannanbigpig/db-mcp@4.5.0", "--config", "/absolute/path/db-mc
 
 ## 可选的数据源设置
 
-本节设置从 4.3.0 开始支持。使用 `npx --yes @wannanbigpig/db-mcp@4.5.0 --config /absolute/path/config.json --check` 校验配置。现有 v4 配置无需改动，省略以下选项时保持原行为。
+本节设置从 4.3.0 开始支持。使用 `npx --yes @wannanbigpig/db-mcp@4.5.1 --config /absolute/path/config.json --check` 校验配置。现有 v4 配置无需改动，省略以下选项时保持原行为。
 
 下面的片段可以合并到单个 `sources[]` 对象中，与 `engine` 同级。按需保留选项。Redis 请去掉 `schemaCache`。
 
@@ -642,7 +642,7 @@ MySQL 遵循[会话授权规则](#共用原生只读查询)。首次确认需在
 ```bash
 umask 077
 node -p "require('node:crypto').randomBytes(32).toString('base64url')" > /absolute/private/db-mcp.token
-npx --yes @wannanbigpig/db-mcp@4.5.0 --config /absolute/private/config.json \
+npx --yes @wannanbigpig/db-mcp@4.5.1 --config /absolute/private/config.json \
   --http-port 8765 --http-token-ref file:/absolute/private/db-mcp.token
 ```
 

@@ -100,7 +100,7 @@ export function authorize(source: SourceConfig, tool: string, args: Record<strin
     const params = (args.params ?? []) as NonNullable<ReadPlan['mysqlSql']>['params'];
     const statement = nativeExplain
       ? compileMysqlExplain(args.sql as string, params.length, args.format, source.engine)
-      : parseMysqlSelectSql(args.sql as string, params.length, plan.limit);
+      : parseMysqlSelectSql(args.sql as string, params.length, plan.limit, source.engine);
     for (const referenced of statement.databases) {
       if (!mysqlDatabasePattern.test(referenced)) throw new SafeError('INVALID_ARGUMENT', { reason: 'unsupported_sql', path: '$.sql' });
       resolveDatabase(source, referenced, '$.sql');

@@ -19,12 +19,13 @@ const ch = { ...source, id: 'ch', engine: 'clickhouse', writes: { actions: ['ins
 const config = (sources: object[], writer = false, environment = 'test') => parseV2Config({ version: 4,
   instance: { name: 'test', environment, ...(writer && { journal: { directory: '/fixture' } }) }, sources });
 
+const sqlSources = [
+  ...['mysql', 'mariadb'].map(engine => ({ ...source, id: engine, engine })),
+  { id: 'sqlite', engine: 'sqlite', filename: '/tmp/report.db' },
+  { ...pg, writes: undefined }, { ...ch, writes: undefined }, oracle,
+].map(item => ({ ...item, access: { rawSql: true } }));
+
 test('unbounded queries default to 100 across engines, preserving lower caps, overrides and metadata paging', () => {
-  const sqlSources = [
-    ...['mysql', 'mariadb'].map(engine => ({ ...source, id: engine, engine })),
-    { id: 'sqlite', engine: 'sqlite', filename: '/tmp/report.db' },
-    { ...pg, writes: undefined }, { ...ch, writes: undefined }, oracle,
-  ].map(item => ({ ...item, access: { rawSql: true } }));
   for (const item of config(sqlSources).sources) {
     assert.equal(authorize(item, 'select_rows', { table: 'reports' }).limit, 100);
     assert.equal(authorize(item, 'select_rows', { table: 'reports', limit: 150 }).limit, 150);
@@ -44,6 +45,29 @@ test('unbounded queries default to 100 across engines, preserving lower caps, ov
   for (const tool of ['es_search', 'es_query_dsl', 'es_aggregate', 'es_select_raw_sql']) {
     assert.equal(authorize(search, tool, { index: 'reports', sql: 'SELECT * FROM reports' }).limit, 100);
   }
+});
+
+test('native VERSION() reads use the engine built-in and keep the normal SQL restrictions', () => {
+  const tool = 'mysql_select_raw_sql';
+  for (const item of config(sqlSources).sources) {
+    const read = (sql: string) => authorize(item, tool, { sql, limit: 2 });
+    if (item.engine === 'sqlite' || item.engine === 'oracle') {
+      assert.throws(() => read('SELECT VERSION() FROM reports'), { code: 'INVALID_ARGUMENT' });
+      continue;
+    }
+    const plan = read('SELECT VERSION()');
+    const query = (plan.mysqlSql ?? plan.postgresSql ?? plan.relationalSql)!;
+    assert.equal(query.text, item.engine === 'postgres' ? 'SELECT pg_catalog.version() LIMIT 2' :
+      item.engine === 'clickhouse' ? 'SELECT version ( ) LIMIT 2' : 'SELECT VERSION() LIMIT 2');
+    assert.deepEqual('tables' in query ? query.tables : query.relations, []);
+    read('SELECT version() AS version LIMIT 1;');
+    for (const sql of ['SELECT VERSION(1)', 'SELECT other.VERSION()', 'SELECT VERSION(); SELECT 1', 'SELECT unknown_fn()']) {
+      assert.throws(() => read(sql), { code: 'INVALID_ARGUMENT' }, sql);
+    }
+    if (item.engine === 'clickhouse') assert.throws(() => read('SELECT 1'), { code: 'INVALID_ARGUMENT' });
+  }
+  const [disabled] = config([{ ...source, id: 'mysql', engine: 'mysql' }]).sources;
+  assert.throws(() => authorize(disabled, tool, { sql: 'SELECT VERSION()' }), { code: 'SCOPE_DENIED' });
 });
 
 test('native plan formats stay dialect-specific, preserve SQL row counts and exclude executing plans', () => {

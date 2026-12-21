@@ -3,6 +3,7 @@ import { splitExplain } from './explain.js';
 
 export type MysqlSqlValue = string | number | boolean | null;
 export type MysqlSqlPlaceholder = { offset: number; avoidOrdinal?: true };
+type Engine = 'mysql' | 'mariadb' | 'sqlite';
 
 type SqlToken = {
   kind: 'word' | 'identifier' | 'string' | 'number' | 'symbol';
@@ -75,7 +76,7 @@ class SelectParser {
   private position = 0;
   private readonly placeholderOffsets: MysqlSqlPlaceholder[] = [];
 
-  constructor(private readonly sql: string, private readonly planEngine?: 'mysql' | 'mariadb' | 'sqlite') {
+  constructor(private readonly sql: string, private readonly engine: Engine, private readonly explain = false) {
     this.tokens = tokenize(sql);
   }
 
@@ -109,7 +110,7 @@ class SelectParser {
     }
     this.order();
     const limit = this.take('LIMIT') ? this.limit() : undefined;
-    const lockingPlan = this.planEngine === 'mysql' || this.planEngine === 'mariadb';
+    const lockingPlan = this.explain && this.engine !== 'sqlite';
     if (lockingPlan && this.take('FOR')) {
       if (!this.take('SHARE')) this.expect('UPDATE');
       if (this.take('OF')) this.list(() => this.identifier());
@@ -375,6 +376,10 @@ class SelectParser {
     const open = this.take('(');
     if (open) {
       if (name.kind !== 'word' || name.end !== open.start) unsupportedSql();
+      if (name.text === 'VERSION' && this.engine !== 'sqlite') {
+        this.expect(')');
+        return;
+      }
       if (name.text === 'CAST') {
         this.expression();
         this.expect('AS');
@@ -434,7 +439,7 @@ class SelectParser {
   }
 
   private limitNumber(): SqlToken {
-    if (this.planEngine && this.current?.text === '?') {
+    if (this.explain && this.current?.text === '?') {
       const placeholder = this.expect('?');
       this.placeholderOffsets.push({ offset: placeholder.start });
       return placeholder;
@@ -450,8 +455,8 @@ class SelectParser {
   }
 }
 
-export function parseMysqlSelectSql(sql: string, paramCount: number, rowLimit: number) {
-  const parser = new SelectParser(sql);
+export function parseMysqlSelectSql(sql: string, paramCount: number, rowLimit: number, engine: Engine = 'mysql') {
+  const parser = new SelectParser(sql, engine);
   const { limit, semicolon, databases, placeholderOffsets } = parser.parse(paramCount);
   const end = semicolon?.start ?? sql.length;
   let text = sql.slice(0, end);
@@ -463,9 +468,9 @@ export function parseMysqlSelectSql(sql: string, paramCount: number, rowLimit: n
   return { ...statement(text, databases, placeholderOffsets), tables: [...parser.tables] };
 }
 
-export function compileMysqlExplain(sql: string, paramCount: number, format?: unknown, engine: 'mysql' | 'mariadb' | 'sqlite' = 'mysql') {
+export function compileMysqlExplain(sql: string, paramCount: number, format?: unknown, engine: Engine = 'mysql') {
   const { body, prefix } = splitExplain(engine, sql, format);
-  const parser = new SelectParser(body, engine);
+  const parser = new SelectParser(body, engine, true);
   const { semicolon, databases, placeholderOffsets } = parser.parse(paramCount);
   // Return only the prefixed statement. Changing a SELECT's LIMIT can change its plan.
   return { ...statement(body.slice(0, semicolon?.start), databases, placeholderOffsets, prefix), tables: [...parser.tables] };

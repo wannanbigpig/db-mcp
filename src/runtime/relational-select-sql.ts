@@ -90,6 +90,13 @@ class SelectParser {
   private selectBlock(): void {
     this.expect('SELECT');
     if (!this.take('DISTINCT')) this.take('ALL');
+    // Only the standalone version query can omit FROM on ClickHouse.
+    if (this.dialect === 'clickhouse' && this.take('VERSION')) {
+      this.expect('(');
+      this.expect(')');
+      this.alias();
+      return;
+    }
     this.list(() => this.projection());
     if (this.take('FROM')) {
       this.relation();
@@ -351,6 +358,11 @@ class SelectParser {
       this.columnQualifiers.add(this.name(token));
       this.identifier();
     } else if (this.take('(')) {
+      if (this.dialect === 'postgres' && token.text === 'VERSION') {
+        this.expect(')');
+        this.edits.push({ start: token.start, end: token.end, text: 'pg_catalog.version' });
+        return;
+      }
       if (token.kind !== 'word' || !readFunctions.has(token.text)) unsupported();
       if (this.dialect !== 'elasticsearch' && !(this.dialect === 'postgres' && ['COALESCE', 'NULLIF'].includes(token.text))) {
         this.edits.push({ start: token.start, end: token.end, text: 'pg_catalog.' + token.text.toLowerCase() });
@@ -437,6 +449,7 @@ export function compileNativeSelect(engine: NativeDialect, sql: string, params: 
       return '$' + number;
     }
     if (engine === 'clickhouse' && token.text === '(' && input[index - 1]?.text === 'COUNT' && input[index + 1]?.text === ')') return '( *';
+    if (engine === 'clickhouse' && token.text === 'VERSION' && input[index + 1]?.text === '(') return 'VERSION';
     if (token.kind === 'string' || token.kind === 'number' || token.kind === 'symbol') return raw;
     if (token.kind === 'word' && (keywords.has(token.text) || token.text === 'NEXT' ||
         (readFunctions.has(token.text) && input[index + 1]?.text === '('))) return token.text;
@@ -482,6 +495,10 @@ export function compileNativeSelect(engine: NativeDialect, sql: string, params: 
   for (let i = 0; i < body.length; i++) {
     const token = body[i];
     if (token.text === 'ONLY') continue;
+    if (engine === 'clickhouse' && token.text === 'VERSION') {
+      output.push('version');
+      continue;
+    }
     if (token.text === 'PG_CATALOG' && body[i + 1]?.text === '.' && readFunctions.has(body[i + 2]?.text)) {
       const fn = body[i + 2].text;
       output.push(engine === 'clickhouse' ? fn.toLowerCase() : fn);
