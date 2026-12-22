@@ -71,6 +71,7 @@ test('native mysql_explain requires both tools, checks nested references and nev
     { rawSql: true, allowedTools: ['mysql_select_raw_sql'] }]) {
     const source = parseV2Config(input('mysql', access)).sources[0];
     assert.throws(() => authorize(source, 'mysql_explain', { sql }), { code: 'SCOPE_DENIED' });
+    assert.throws(() => authorize(source, 'mysql_explain', { sql: 'EXPLAIN ANALYZE SELECT 1' }), { code: 'SCOPE_DENIED' });
   }
   const profile = input('mysql', { rawSql: true });
   const raw = profile.sources[0];
@@ -79,6 +80,9 @@ test('native mysql_explain requires both tools, checks nested references and nev
   const maria = parseV2Config({ ...profile, sources: [{ ...raw, engine: 'mariadb' }] }).sources[0];
   assert.equal(authorize(maria, 'mysql_explain', { sql }).mysqlSql?.text, 'EXPLAIN FORMAT=TRADITIONAL ' + sql);
   assert.throws(() => authorize(maria, 'mysql_explain', { sql, format: 'TREE' }), { code: 'INVALID_ARGUMENT' });
+  assert.throws(() => authorize(excluded, 'mysql_explain', { sql: 'EXPLAIN ANALYZE SELECT * FROM archive.events' }), {
+    code: 'SCOPE_DENIED', details: { reason: 'database_denied', path: '$.sql' },
+  });
   assert.throws(() => authorize(excluded, 'mysql_explain', { sql }), {
     code: 'SCOPE_DENIED', details: { reason: 'database_denied', path: '$.sql' },
   });
@@ -122,7 +126,7 @@ test('native mysql_explain approves the exact plan before connecting and budgets
     const sql = "SELECT a.id FROM reports a JOIN events m ON m.id=a.id WHERE a.name=? LIMIT 50 FOR UPDATE SKIP LOCKED";
     const args = { sourceId: 'mysql', sql, params: ["O'Neil"] };
     for (const extra of [{ table: 'reports' }, { schema: 'public' }, { columns: ['id'] }, { where: {} }, { limit: 1 },
-      { orderBy: [] }, { analyze: true }, { format: 'ANALYZE' }, { params: [] }, { sql: 'EXPLAIN ANALYZE SELECT ?' },
+      { orderBy: [] }, { analyze: true }, { format: 'ANALYZE' }, { params: [] }, { sql: 'EXPLAIN ANALYZE SELECT ? FOR UPDATE' },
       { sql: 'SELECT ?; SELECT 1' }, { sql: 'SELECT custom_fn(?)' }, { sql: 'SELECT ? INTO @out' }]) {
       const denied = await dispatcher.call(tool, { ...args, ...extra });
       assert.equal(JSON.parse(denied.content[0].text).error.code, 'INVALID_ARGUMENT', JSON.stringify(extra));
@@ -150,6 +154,53 @@ test('native mysql_explain approves the exact plan before connecting and budgets
     assert.equal(plans[0].mysqlSql?.text, 'EXPLAIN FORMAT=TRADITIONAL ' + sql);
     assert.deepEqual(plans[0].mysqlSql?.params, args.params);
   } finally { await registry.close(); }
+});
+
+test('EXPLAIN ANALYZE needs independent consent before execution, even for concurrent calls with a session grant', async t => {
+  const executed: string[] = [];
+  const registry = new SourceRegistry(parseV2Config(input('mysql', { rawSql: true })), async () => ({
+    async connect() {}, async close() {},
+    async *read(plan) { executed.push(plan.mysqlSql!.text); yield { EXPLAIN: 'plan' }; },
+  }));
+  t.after(() => registry.close());
+  const api = new Dispatcher(registry);
+  const sql = 'EXPLAIN ANALYZE SELECT id FROM reports WHERE name = ?';
+  const value = "O'Neil" + 'x'.repeat(1800);
+  const args = { sourceId: 'mysql', sql, params: [value] };
+  const decisions: string[] = [];
+  const run = async (answer: 'accept' | 'accept_session' | 'decline' | 'cancel') => {
+    const result = await api.call('mysql_explain', args, undefined, async (message, _, timeout, kind, session) => {
+      assert.equal(session, false);
+      assert.equal(kind, 'mysql_analyze');
+      assert.equal(timeout, 60_000);
+      assert.match(message, /实际执行/);
+      assert.deepEqual(JSON.parse(message.slice(message.indexOf('\n') + 1)), {
+        sourceId: 'mysql', database: 'reporting', sql: sql.replace('?', "'O''Neil" + 'x'.repeat(1800) + "'"),
+      });
+      decisions.push(answer);
+      return answer;
+    });
+    return JSON.parse(result.content[0].text).error?.code;
+  };
+  const missing = await api.call('mysql_explain', args);
+  assert.equal(JSON.parse(missing.content[0].text).error.code, 'APPROVAL_UNAVAILABLE');
+  assert.equal(await run('decline'), 'APPROVAL_DENIED');
+  assert.equal(await run('cancel'), 'REQUEST_CANCELLED');
+  assert.equal(await run('accept_session'), 'APPROVAL_DENIED');
+  assert.equal(registry.get('mysql').status, 'disconnected');
+  assert.equal(await run('accept'), undefined);
+  let ordinaryPrompts = 0;
+  const estimate = () => api.call('mysql_explain', { sourceId: 'mysql', sql: 'SELECT 1' }, undefined, async () => {
+    ordinaryPrompts++;
+    return 'accept_session';
+  });
+  assert.ok(!(await estimate()).isError);
+  assert.equal(ordinaryPrompts, 1);
+  assert.deepEqual(await Promise.all([run('accept'), run('decline')]), [undefined, 'APPROVAL_DENIED']);
+  assert.ok(!(await estimate()).isError);
+  assert.equal(ordinaryPrompts, 1);
+  assert.equal(decisions.length, 6);
+  assert.deepEqual(executed, [sql, 'EXPLAIN FORMAT=TRADITIONAL SELECT 1', sql, 'EXPLAIN FORMAT=TRADITIONAL SELECT 1']);
 });
 
 test('session grants share a first prompt, isolate sessions and reject reuse across databases, sources or configuration', async t => {
@@ -271,23 +322,26 @@ test('long SQL approval describes the operation and tables without altering the 
   assert.equal(plans[0].mysqlSql?.text, sql + ' LIMIT 100');
 });
 
-test('native MySQL reads never connect after approval expires even if the client accepts', async t => {
+test('native MySQL reads and EXPLAIN ANALYZE never connect after approval expires even if the client accepts', async t => {
   const config = parseV2Config(input('mysql', { rawSql: true }));
   const registry = new SourceRegistry(config, async () => assert.fail('Expired approval must not connect'));
-  const expired = new AbortController();
+  let expired: AbortController;
   t.mock.method(AbortSignal, 'timeout', (ms: number) => {
     assert.equal(ms, 60_000);
     return expired.signal;
   });
   try {
-    const result = await new Dispatcher(registry).call('mysql_select_raw_sql', { sourceId: 'mysql', sql: 'SELECT 1' }, undefined, async () => {
-      expired.abort();
-      return 'accept';
-    });
-    const { error } = JSON.parse(result.content[0].text);
-    assert.equal(error.code, 'REQUEST_CANCELLED');
-    assert.equal(error.details.reason, 'sql_approval_timeout');
-    assert.equal(registry.get('mysql').status, 'disconnected');
+    for (const [tool, sql] of [['mysql_select_raw_sql', 'SELECT 1'], ['mysql_explain', 'EXPLAIN ANALYZE SELECT 1']]) {
+      expired = new AbortController();
+      const result = await new Dispatcher(registry).call(tool, { sourceId: 'mysql', sql }, undefined, async () => {
+        expired.abort();
+        return 'accept';
+      });
+      const { error } = JSON.parse(result.content[0].text);
+      assert.equal(error.code, 'REQUEST_CANCELLED');
+      assert.equal(error.details.reason, 'sql_approval_timeout');
+      assert.equal(registry.get('mysql').status, 'disconnected');
+    }
   } finally { await registry.close(); }
 });
 

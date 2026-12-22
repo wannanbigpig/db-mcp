@@ -139,11 +139,11 @@ export const definitions: ToolDefinition[] = [
   { name: 'mysql_describe_table', engine: mysqlEngines, description: '分页读取授权表/视图的授权列元数据。', schema: z.object({ ...mysqlReadSource, table: name, limit, cursor, refresh }).strict() },
   { name: 'mysql_list_indexes', engine: mysqlEngines, description: '分页读取授权表的索引列、顺序、唯一性和索引类型。设有列名单时，仅返回所有列均获授权的索引。',
     schema: z.object({ ...mysqlTable, limit, cursor, refresh }).strict() },
-  { name: 'mysql_explain', engine: [...writableSqlEngines, 'postgres', 'clickhouse'], description: '查看预估计划。table 和 sql 二选一。MySQL、MariaDB、SQLite、PostgreSQL 支持结构化查询。上述引擎及 ClickHouse 开放原生 SQL 后可传 SELECT 或 EXPLAIN，与原生查询共用会话授权，禁止 ANALYZE。',
+  { name: 'mysql_explain', engine: [...writableSqlEngines, 'postgres', 'clickhouse'], description: 'table 和 sql 二选一。MySQL、MariaDB、SQLite、PostgreSQL 支持结构化预估计划。上述引擎及 ClickHouse 开放原生 SQL 后可传 SELECT 或 EXPLAIN 查看预估计划，与原生查询共用会话授权。仅 MySQL 支持 EXPLAIN ANALYZE SELECT，每次都须用户确认后才实际执行只读查询。',
     schema: mysqlSelect.extend({ schema, table: name.optional().describe('结构化查询从 list_tables 选择 BASE TABLE。'),
       columns: z.array(name).min(1).max(128).optional().describe('被分析查询的授权列，可先调用 describe_table。'),
       limit: limit.describe('结构化查询的 LIMIT，受数据源 maxRows 限制。'),
-      sql: z.string().min(1).max(8192).optional().describe('单条查询，可带 EXPLAIN 前缀。保留原 LIMIT。MySQL 支持 FOR UPDATE SKIP LOCKED。'),
+      sql: z.string().min(1).max(8192).optional().describe('单条查询，可带 EXPLAIN 前缀。保留原 LIMIT。MySQL 预估计划支持 FOR UPDATE SKIP LOCKED。EXPLAIN ANALYZE 仅支持非锁定 SELECT 和 TREE 格式。'),
       params: z.array(scalar).max(128).optional().describe('占位符同 mysql_select_raw_sql，按方言使用 ?、$1 或 {p1:String}。'),
       format: z.enum([...explainFormats, ...explainFormats.map(name => name.toLowerCase())]).optional().describe('MySQL 用 TRADITIONAL、JSON、TREE，MariaDB 用 TRADITIONAL、JSON，PostgreSQL 用 TEXT、JSON、XML、YAML，SQLite 用 QUERY PLAN、BYTECODE，ClickHouse 用 PLAN、PIPELINE、AST、SYNTAX、ESTIMATE。'),
     }).superRefine((args, ctx) => {

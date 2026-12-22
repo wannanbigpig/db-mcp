@@ -21,7 +21,7 @@ export type ReadPlan = {
     | { engine: 'mongodb'; pipeline?: Record<string, unknown>[]; filter?: Record<string, unknown>;
         projection?: Record<string, number>; sort?: Record<string, 1 | -1> }
     | { engine: 'elasticsearch'; query?: Record<string, unknown>; sql?: ReturnType<typeof compileElasticSelect> };
-  mysqlSql?: { text: string; placeholderOffsets: MysqlSqlPlaceholder[]; params: MysqlSqlValue[]; databases: string[]; tables: string[] };
+  mysqlSql?: { text: string; placeholderOffsets: MysqlSqlPlaceholder[]; params: MysqlSqlValue[]; databases: string[]; tables: string[]; analyze?: true };
   relationalSql?: NativeSelect;
   postgresSql?: { text: string; placeholderOffsets: PostgresSqlPlaceholder[]; relations: PostgresSqlRelation[]; params: PostgresSqlValue[] };
 };

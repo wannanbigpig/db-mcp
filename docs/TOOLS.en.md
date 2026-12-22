@@ -114,7 +114,7 @@ Structured MySQL queries use [`EXPLAIN FORMAT=TRADITIONAL`](https://dev.mysql.co
 
 ### Native SQL estimated plans
 
-Use a [read-only MCP source](CONFIGURATION.en.md#native-sql) with both `mysql_explain` and `mysql_select_raw_sql` in `enabledTools`. Supply one supported `SELECT` with or without an `EXPLAIN` prefix. Native plans share approval with native SQL. The tool rejects `EXPLAIN ANALYZE`, writes and multiple statements. Oracle [EXPLAIN PLAN](https://docs.oracle.com/en/database/oracle/oracle-database/19/sqlrf/EXPLAIN-PLAN.html) stores plan rows in a table, so this tool excludes Oracle.
+Use a [read-only MCP source](CONFIGURATION.en.md#native-sql) with both `mysql_explain` and `mysql_select_raw_sql` in `enabledTools`. Supply one supported `SELECT` with or without an `EXPLAIN` prefix. Estimated plans share approval with native SQL. The tool rejects writes and multiple statements. Oracle [EXPLAIN PLAN](https://docs.oracle.com/en/database/oracle/oracle-database/19/sqlrf/EXPLAIN-PLAN.html) stores plan rows in a table, so this tool excludes Oracle.
 
 | Engine | `format` values, default first | Example prefix |
 | --- | --- | --- |
@@ -137,7 +137,23 @@ This example uses MySQL.
 
 - The same placeholders and `database` and `schema` rules apply as for native SQL below. Omit `table`, `columns`, `where`, `orderBy` and the tool's `limit` argument. If you supply a format in both places, the values must agree.
 - The tool preserves the original SQL `LIMIT` or its absence. Check `truncated` for row and byte limits on the plan itself. MySQL returns `JSON` and `TREE` plans in `rows[0].EXPLAIN`.
-- MySQL and MariaDB allow `FOR UPDATE SKIP LOCKED` in plans. Regular reads still reject locking clauses. Syntax and format availability depend on the database version.
+- MySQL and MariaDB allow `FOR UPDATE SKIP LOCKED` in estimated plans. Regular reads still reject locking clauses. Syntax and format availability depend on the database version.
+
+### MySQL actual execution plans
+
+Only MySQL supports [`EXPLAIN ANALYZE`](https://dev.mysql.com/doc/refman/8.0/en/explain.html#explain-analyze) in `mysql_explain.sql`. Enable both tools required for native estimates. MySQL 8.0.18 and later return a `TREE` plan. From 8.0.21, you can explicitly specify `FORMAT=TREE` or pass `"format": "TREE"`.
+
+```json
+{
+  "sourceId": "reports-sql",
+  "sql": "EXPLAIN ANALYZE SELECT id FROM tasks WHERE status = ? LIMIT 20",
+  "params": ["pending"]
+}
+```
+
+**The user must check the box for each call**, including repeated and concurrent requests. The form shows the source, database and full SQL with parameter values. An unchecked box, refusal, cancellation, 60-second timeout or missing form support prevents execution. Approval grants no access to later requests.
+
+After approval, MySQL runs one non-locking `SELECT` in a read-only transaction. The tool preserves the original `LIMIT` or its absence. Large queries can consume significant resources. Inspect `rows[0].EXPLAIN` for actual timing and row counts. Use plain `EXPLAIN` for estimates.
 
 ### Native read-only SQL
 
@@ -166,7 +182,7 @@ This `mysql_select_raw_sql` example joins and aggregates across MySQL databases.
 
 All six SQL engines accept a single read-only query with subqueries, `UNION`, `CASE` and selected built-in functions. MySQL, MariaDB, SQLite and PostgreSQL also support `WITH`. MySQL supports `EXISTS`, derived tables, JSON extraction, date arithmetic, window ordering and index selection. Nested references undergo the same authorization checks. The parser rejects writes, multiple statements, comments, optimizer hints, unknown functions, locking reads and `INTO`.
 
-Approve the first request within 60 seconds. The grant covers native reads and plans within the same MCP session, source and database. Changing source, database or configuration ends the grant. Cross-database SQL needs approval each time. Long requests show a summary. See [session approval](CONFIGURATION.en.md#native-sql).
+Approve the first request within 60 seconds. The grant covers native reads and estimated plans within the same MCP session, source and database. Changing source, database or configuration ends the grant. Cross-database SQL needs approval each time. Long requests show a summary. See [session approval](CONFIGURATION.en.md#native-sql).
 
 ## Native reads for Redis, MongoDB and Elasticsearch
 

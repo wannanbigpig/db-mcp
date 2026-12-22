@@ -8,7 +8,7 @@ import { SafeError, safeError } from './errors.js';
 import { WriteIdentities } from './write-identities.js';
 
 export type RequestApproval = (message: string, signal: AbortSignal, timeoutMs: number,
-  kind?: 'mysql_sql' | 'native_read' | 'write_review', sessionRead?: boolean) => Promise<'accept' | 'accept_session' | 'decline' | 'cancel'>;
+  kind?: 'mysql_sql' | 'mysql_analyze' | 'native_read' | 'write_review', sessionRead?: boolean) => Promise<'accept' | 'accept_session' | 'decline' | 'cancel'>;
 
 function usesSqlStatement(engine: WritePlan['engine']): boolean {
   return engine === 'mysql' || engine === 'mariadb' || engine === 'sqlite' ||

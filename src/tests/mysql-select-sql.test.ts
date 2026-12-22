@@ -49,9 +49,31 @@ test('plans preserve bound LIMIT and OFFSET values and support common reporting 
   assert.throws(() => parseMysqlSelectSql(sql, 3, 100), { code: 'INVALID_ARGUMENT' });
 });
 
-test('native EXPLAIN accepts only an estimated plan for one supported SELECT', () => {
+test('only MySQL EXPLAIN ANALYZE accepts a single non-locking SELECT and TREE output', () => {
+  const sql = 'SELECT id FROM sales.orders WHERE state = ? LIMIT ?';
+  const plan = compileMysqlExplain('  explain\n AnAlYzE format = tree ' + sql + ';', 2, 'tree');
+  assert.equal(plan.text, 'EXPLAIN ANALYZE FORMAT=TREE ' + sql);
+  assert.deepEqual(plan.databases, ['sales']);
+  assert.equal(previewMysqlSql(plan.text, plan.placeholderOffsets, ['paid', 500]),
+    "EXPLAIN ANALYZE FORMAT=TREE SELECT id FROM sales.orders WHERE state = 'paid' LIMIT 500");
+  const simple = 'EXPLAIN ANALYZE SELECT 1';
+  assert.equal(compileMysqlExplain(simple, 0).text, simple);
+  assert.equal(compileMysqlExplain(simple, 0, 'TREE').text, 'EXPLAIN ANALYZE FORMAT=TREE SELECT 1');
+  for (const engine of ['mariadb', 'sqlite'] as const) {
+    assert.throws(() => compileMysqlExplain(simple, 0, undefined, engine), { code: 'INVALID_ARGUMENT' });
+  }
+  assert.throws(() => parseMysqlSelectSql(simple, 0, 10), { code: 'INVALID_ARGUMENT' });
+  assert.throws(() => compileMysqlExplain(simple, 0, 'JSON'), { code: 'INVALID_ARGUMENT' });
+  for (const body of ['FORMAT=TRADITIONAL SELECT 1', 'FORMAT=JSON SELECT 1', 'UPDATE t SET id=1', 'DELETE FROM t',
+    'SELECT 1; SELECT 2', 'SELECT id INTO @id FROM t', 'SELECT * FROM t FOR UPDATE SKIP LOCKED',
+    'SELECT * FROM t LOCK IN SHARE MODE', 'SELECT 1 WHERE EXISTS (SELECT id FROM t FOR SHARE)']) {
+    assert.throws(() => compileMysqlExplain('EXPLAIN ANALYZE ' + body, 0), { code: 'INVALID_ARGUMENT' }, body);
+  }
+});
+
+test('native EXPLAIN requires one supported SELECT', () => {
   for (const sql of [
-    'EXPLAIN EXPLAIN SELECT 1', 'EXPLAIN ANALYZE SELECT 1', 'ANALYZE TABLE t', 'UPDATE t SET id=1', 'SELECT 1; SELECT 2',
+    'EXPLAIN EXPLAIN SELECT 1', 'DESC ANALYZE SELECT 1', 'ANALYZE TABLE t', 'UPDATE t SET id=1', 'SELECT 1; SELECT 2',
     'EXPLAIN FOR CONNECTION 1', 'EXPLAIN FORMAT=JSON INTO @v SELECT 1', 'WITH t AS (DELETE FROM a) SELECT * FROM t',
     'SELECT /* report */ id FROM t', 'SELECT id INTO output FROM t', 'SELECT id FROM t FOR UPDATE SKIP',
     'SELECT id FROM t WHERE EXISTS (DELETE FROM t)', 'SELECT id FROM t WHERE id IN (SELECT custom_fn(id) FROM t)',

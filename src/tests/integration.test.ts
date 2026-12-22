@@ -19,6 +19,7 @@ import { definitions } from '../runtime/tool-catalog.js';
 import { sshFixture } from './helpers/ssh.js';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js';
+import { ElicitRequestSchema } from '@modelcontextprotocol/sdk/types.js';
 import { fixtureSourceSelection, sourceSelectionCapabilities } from './helpers/source-selection.js';
 
 const exec = promisify(execFile);
@@ -745,11 +746,12 @@ test('isolated real databases: TLS, native read-only grants, scopes, bounded dat
           for (const sql of [
             "INSERT INTO native_sql_groups VALUES (3, 'new')", "UPDATE native_sql_groups SET label = 'changed'",
             'DELETE FROM native_sql_groups', 'SELECT 1; DELETE FROM native_sql_groups',
-            'EXPLAIN ANALYZE SELECT id FROM native_sql_groups',
+            'EXPLAIN ANALYZE DELETE FROM native_sql_groups', 'EXPLAIN ANALYZE SELECT id FROM native_sql_groups FOR UPDATE',
           ]) {
             for (const name of [tool, 'mysql_explain']) await run(name, { sourceId, sql }, 'INVALID_ARGUMENT', 'unsupported_sql');
           }
           await run(tool, { sourceId, sql: 'SELECT id FROM native_sql_groups FOR UPDATE' }, 'INVALID_ARGUMENT', 'unsupported_sql');
+          await run(tool, { sourceId, sql: 'EXPLAIN ANALYZE SELECT id FROM native_sql_groups' }, 'INVALID_ARGUMENT', 'unsupported_sql');
           assert.equal(approvals.length, beforeWrites);
           for (const name of [tool, 'mysql_explain']) {
             const input = { sourceId, sql: 'SELECT id FROM native_sql_groups' };
@@ -924,14 +926,16 @@ test('isolated real databases: TLS, native read-only grants, scopes, bounded dat
           await assert.rejects(mr.db('test').collection('hidden').findOne({}), (error: any) => error.code === 13);
         } finally { await mr.close(); }
       });
-      await t.test('application read-only mode denies writes even when the same native identities can perform CRUD', async () => {
+      await t.test('application read-only mode denies writes even when the same native identities can perform CRUD', async t => {
         // Independent identities/fixtures keep the native read-only-grant assertions intact.
         await mysqlAdmin!.query('CREATE TABLE test.app_ro_reports (id INT PRIMARY KEY, name VARCHAR(128))');
         await mysqlAdmin!.query("CREATE USER 'app_writer'@'%' IDENTIFIED BY ?", [secret]);
         await mysqlAdmin!.query("GRANT SELECT, INSERT, UPDATE, DELETE ON test.app_ro_reports TO 'app_writer'@'%'");
-        await redisAdmin!.sendCommand(['ACL', 'SETUSER', 'app_writer', 'on', '>' + secret, '~app_ro:*', '-@all', '+ping', '+get', '+getrange', '+type', '+set', '+del']);
+        await redisAdmin!.sendCommand(['ACL', 'SETUSER', 'app_writer', 'on', '>' + secret, '~app_ro:*', '-@all',
+          '+ping', '+get', '+getrange', '+type', '+set', '+del', '+incr', '+expire', '+ttl']);
         await db.createCollection('app_ro_reports');
-        await db.command({ createRole: 'mcp_app_writer', privileges: [{ resource: { db: 'test', collection: 'app_ro_reports' }, actions: ['find', 'insert', 'update', 'remove'] }], roles: [] });
+        await db.command({ createRole: 'mcp_app_writer', privileges: ['app_ro_reports', 'app_ro_output'].map(collection =>
+          ({ resource: { db: 'test', collection }, actions: ['find', 'insert', 'update', 'remove'] })), roles: [] });
         await db.command({ createUser: 'app_writer', pwd: secret, roles: ['mcp_app_writer'] });
         process.env[envNames[4]] = `mongodb://app_writer:${secret}@localhost:${mongoPort}/test?authSource=test`;
         const controlSql = await mysql.createConnection({ host: 'localhost', port: mysqlPort, user: 'app_writer', password: secret, database: 'test', ssl: { ca, rejectUnauthorized: true, verifyIdentity: true } });
@@ -960,12 +964,12 @@ test('isolated real databases: TLS, native read-only grants, scopes, bounded dat
             assert.deepEqual(await collection.find({}).sort({ _id: 1 }).toArray(), [{ _id: 'one', name: 'baseline' }]);
           };
           await assertNativeBaseline();
+          const input = { version: 4, instance: { name: 'application-ro', environment: 'test' }, sources: [
+            { ...base, id: 'mysql_ro', engine: 'mysql', host: 'localhost', port: mysqlPort, database: 'test', username: 'app_writer', passwordRef: 'env:' + envNames[0], access: { tables: ['app_ro_reports'], columns: { app_ro_reports: ['id', 'name'] } } },
+            { ...base, id: 'redis_ro', engine: 'redis', host: 'localhost', port: redisPort, username: 'app_writer', passwordRef: 'env:' + envNames[1], access: { keyPrefixes: ['app_ro:'] } },
+            { ...base, id: 'mongo_ro', engine: 'mongodb', database: 'test', connectionStringRef: 'env:' + envNames[4], access: { collections: ['app_ro_reports'], fields: { app_ro_reports: ['_id', 'name'] } } },
+          ] };
           for (const singleDatabase of [false, true]) {
-            const input = { version: 4, instance: { name: 'application-ro', environment: 'test' }, sources: [
-              { ...base, id: 'mysql_ro', engine: 'mysql', host: 'localhost', port: mysqlPort, database: 'test', username: 'app_writer', passwordRef: 'env:' + envNames[0], access: { tables: ['app_ro_reports'], columns: { app_ro_reports: ['id', 'name'] } } },
-              { ...base, id: 'redis_ro', engine: 'redis', host: 'localhost', port: redisPort, username: 'app_writer', passwordRef: 'env:' + envNames[1], access: { keyPrefixes: ['app_ro:'] } },
-              { ...base, id: 'mongo_ro', engine: 'mongodb', database: 'test', connectionStringRef: 'env:' + envNames[4], access: { collections: ['app_ro_reports'], fields: { app_ro_reports: ['_id', 'name'] } } },
-            ] };
             const scoped = parseV2Config({ ...input, sources: input.sources.map(source =>
               singleDatabase ? { ...source, databaseScope: 'default' } : source) });
             assert.equal(scoped.instance.journal, undefined); assert.ok(scoped.sources.every(source => !source.writes));
@@ -1006,6 +1010,141 @@ test('isolated real databases: TLS, native read-only grants, scopes, bounded dat
               }
               await assertNativeBaseline();
             } finally { await target.close(); }
+          }
+
+          // A numeric key and a distinct output document make every attempted mutation observable.
+          const key = 'app_ro:counter';
+          await controlRedis.set(key, '12');
+          assert.equal(await controlRedis.incr(key), 13);
+          assert.equal(await controlRedis.expire(key, 600), true);
+          assert.equal(await controlRedis.del(key), 1);
+          await controlRedis.set(key, '10');
+          const output = controlMongo.db('test').collection<{ _id: string; name: string }>('app_ro_output');
+          const preserved = { _id: 'one', name: 'preserved' };
+          const stages = [{ $out: output.collectionName }, { $merge: output.collectionName }];
+          await output.insertOne(preserved);
+          for (const stage of stages) {
+            await collection.aggregate([stage]).toArray();
+            assert.deepEqual(await output.find().toArray(), [{ _id: 'one', name: 'baseline' }]);
+            await output.replaceOne({ _id: 'one' }, preserved);
+          }
+          const keyCount = await redisAdmin!.dbSize();
+          const listCollections = async () => (await db.listCollections({}, { nameOnly: true }).toArray()).map(item => item.name).sort();
+          const collectionNames = await listCollections();
+          const assertUnchanged = async () => {
+            await assertNativeBaseline();
+            assert.equal(await redisAdmin!.dbSize(), keyCount);
+            assert.equal(await controlRedis.get(key), '10');
+            assert.equal(await controlRedis.ttl(key), -1);
+            assert.deepEqual(await listCollections(), collectionNames);
+            assert.deepEqual(await output.find().toArray(), [preserved]);
+          };
+          await assertUnchanged();
+
+          const filename = path.join(dir, 'native-ro.json');
+          const sources = input.sources.map(source => ({ ...source, databaseScope: 'default',
+            access: { readScope: 'database', ...(source.engine === 'mysql' ? { rawSql: true } : { rawQuery: true }) } }));
+          await writeFile(filename, JSON.stringify({ ...input, sources }), { mode: 0o600 });
+          const transport = new StdioClientTransport({
+            command: process.execPath, args: [path.resolve('dist/index.js'), '--config', filename],
+            env: Object.fromEntries([0, 1, 4].map(i => [envNames[i], process.env[envNames[i]]!])), stderr: 'pipe',
+          });
+          transport.stderr?.on('data', () => {});
+          const client = new Client({ name: 'db-mcp-native-ro-test', version: '1.0.0' }, { capabilities: sourceSelectionCapabilities });
+          let sourceId: string;
+          const approvals: string[] = [];
+          const analysisPrompts: string[] = [];
+          let approveAnalysis: boolean | undefined;
+          client.setRequestHandler(ElicitRequestSchema, async ({ params }) => {
+            assert.equal(params.mode, 'form');
+            const properties = params.requestedSchema.properties;
+            if (properties.sourceId) return { action: 'accept', content: { sourceId } };
+            assert.ok(properties.approved);
+            if (params.message.includes('EXPLAIN ANALYZE')) {
+              assert.match(properties.approved.title!, /仅允许本次 EXPLAIN ANALYZE/);
+              analysisPrompts.push(JSON.parse(params.message.slice(params.message.indexOf('\n') + 1)).sql);
+              return { action: 'accept', content: approveAnalysis === undefined ? {} : { approved: approveAnalysis } };
+            }
+            approvals.push(sourceId);
+            return { action: 'accept', content: { approved: true } };
+          });
+          try {
+            await client.connect(transport);
+            const call = async (name: string, args: Record<string, unknown>, deny = false) => {
+              const result = await client.callTool({ name, arguments: args });
+              if (deny) await assertUnchanged();
+              const body = JSON.parse((result.content as Array<{ text: string }>)[0].text);
+              assert.equal(result.isError, deny ? true : undefined, name);
+              if (deny) assert.equal(body.error.code, 'INVALID_ARGUMENT');
+              return body;
+            };
+            assert.equal((await call('server_runtime_status', {})).tier, 'read_only');
+            const deny = async (tool: string, operation: string, args: Record<string, unknown>) => {
+              await t.test(`${tool} rejects ${operation} after read approval`, async () => {
+                await call(tool, { sourceId, ...args }, true);
+              });
+            };
+            for (const source of sources) {
+              sourceId = source.id;
+              assert.equal((await call('select_source', { switchSource: true })).sourceId, sourceId);
+              const read = async () => {
+                if (source.engine === 'mysql') {
+                  const query = { sourceId, sql: 'SELECT id, name FROM app_ro_reports WHERE id = ?', params: [1] };
+                  assert.deepEqual((await call('mysql_select_raw_sql', query)).rows, [{ id: 1, name: 'baseline' }]);
+                  assert.ok((await call('mysql_explain', query)).rows.length);
+                } else if (source.engine === 'redis') {
+                  const get = await call('redis_read_command', { sourceId, key, command: 'GET' });
+                  assert.equal(get.rows[0].value, Buffer.from('10').toString('base64'));
+                  assert.equal((await call('redis_read_command', { sourceId, key, command: 'TTL' })).rows[0].result, -1);
+                } else {
+                  const target = { sourceId, collection: collection.collectionName };
+                  const expected = [{ _id: 'one', name: 'baseline' }];
+                  assert.deepEqual((await call('mongodb_find_raw', { ...target, filter: { name: 'baseline' } })).rows, expected);
+                  assert.deepEqual((await call('mongodb_aggregate', { ...target, pipeline: [{ $match: { name: 'baseline' } }] })).rows, expected);
+                }
+              };
+              await read();
+              assert.equal(approvals.at(-1), sourceId);
+              if (source.engine === 'mysql') {
+                const update = "UPDATE app_ro_reports SET name = 'changed' WHERE id = 1";
+                await deny('mysql_select_raw_sql', 'INSERT', { sql: "INSERT INTO app_ro_reports VALUES (2, 'new')" });
+                await deny('mysql_select_raw_sql', 'UPDATE', { sql: update });
+                await deny('mysql_select_raw_sql', 'DELETE', { sql: 'DELETE FROM app_ro_reports WHERE id = 1' });
+                await deny('mysql_explain', 'UPDATE', { sql: update });
+                await t.test('MySQL EXPLAIN ANALYZE requires a checked box every time and returns actual timing', async () => {
+                  const sql = 'EXPLAIN ANALYZE SELECT id FROM app_ro_reports WHERE id >= ?';
+                  for (approveAnalysis of [undefined, false, true, true, false]) {
+                    const result = await client.callTool({ name: 'mysql_explain', arguments: { sourceId, sql, params: [1] } });
+                    const body = JSON.parse((result.content as Array<{ text: string }>)[0].text);
+                    if (approveAnalysis) {
+                      assert.ok(!result.isError);
+                      assert.match(body.rows[0].EXPLAIN, /actual time=.*rows=1 loops=1/);
+                    } else {
+                      assert.equal(body.error.code, 'APPROVAL_DENIED');
+                    }
+                  }
+                  assert.deepEqual(analysisPrompts, Array(5).fill(sql.replace('?', '1')));
+                  await assertUnchanged();
+                });
+              } else if (source.engine === 'redis') {
+                await deny('redis_read_command', 'SET', { key, command: 'SET', argument: '12' });
+                await deny('redis_read_command', 'INCR', { key, command: 'INCR' });
+                await deny('redis_read_command', 'EXPIRE', { key, command: 'EXPIRE', argument: '600' });
+                await deny('redis_read_command', 'DEL', { key, command: 'DEL' });
+              } else {
+                for (const stage of stages) {
+                  await deny('mongodb_aggregate', Object.keys(stage)[0], { collection: collection.collectionName, pipeline: [stage] });
+                }
+                await deny('mongodb_find_raw', 'update field', { collection: collection.collectionName,
+                  filter: { name: 'baseline' }, update: { $set: { name: 'changed' } } });
+              }
+              await read();
+            }
+            assert.deepEqual(approvals, sources.map(source => source.id));
+          } finally {
+            await client.close(); await transport.close();
+            await controlRedis.del(key);
+            await db.dropCollection(output.collectionName);
           }
         } finally {
           await controlSql.end().catch(() => {});

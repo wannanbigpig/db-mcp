@@ -202,7 +202,8 @@ export class Dispatcher {
     if (!requestApproval) throw new SafeError('APPROVAL_UNAVAILABLE', { reason: plan.nativeQuery ? 'query_approval_unavailable' : 'sql_approval_unavailable' });
     const crossDatabase = plan.mysqlSql?.databases.some(name => name !== database);
     if (this.configReload?.error) this.clearReadApproval();
-    if (crossDatabase || this.configReload?.error) {
+    // ANALYZE executes the query. Never consume, share or create a session grant for it.
+    if (plan.mysqlSql?.analyze || crossDatabase || this.configReload?.error) {
       await this.promptQuery(sourceId, database, plan, callerSignal, requestApproval, false);
       return;
     }
@@ -235,6 +236,7 @@ export class Dispatcher {
   private async promptQuery(sourceId: string, database: string | number, plan: ReadPlan,
     callerSignal: AbortSignal, requestApproval: RequestApproval, sessionRead: boolean): Promise<boolean> {
     const query = plan.nativeQuery;
+    const analyze = plan.mysqlSql?.analyze;
     const deadline = AbortSignal.timeout(sqlApprovalTimeoutMs);
     const signal = AbortSignal.any([callerSignal, deadline]);
     const engine = this.registry.get(sourceId).config.engine;
@@ -247,13 +249,15 @@ export class Dispatcher {
       sourceId, database, tool: plan.tool, target: plan.target, fields: plan.fields, orderBy: plan.orderBy, limit: plan.limit, ...query,
       ...(query.engine === 'redis' && { key: formatRedisReadKey(plan.redisKey!), ...(query.command === 'GET' && { bytes: plan.bytes }) }),
     } : { sourceId, database, ...(postgres || native ? { schema: plan.schema } : {}), sql, ...(bound && { params: bound.params }) },
-    () => ({ sourceId, database, ...readSummary(plan) }));
+    analyze ? undefined : () => ({ sourceId, database, ...readSummary(plan) }));
     const dialect = query ? query.engine : engine === 'sqlite' ? 'SQLite' : engine === 'mariadb' ? 'MariaDB' : 'MySQL';
-    const scope = sessionRead ? '允许本次及本会话在此数据源、此库的后续原生只读查询和预估计划？' : '仅允许本次只读请求？';
+    const scope = analyze ? 'EXPLAIN ANALYZE 将实际执行下方只读查询，可能消耗较多资源。仅允许本次执行？' :
+      sessionRead ? '允许本次及本会话在此数据源、此库的后续原生只读查询和预估计划？' : '仅允许本次只读请求？';
     const message = (native?.engine ?? (postgres ? 'PostgreSQL' : dialect)) + ' · ' + scope + '\n' + details;
     let decision;
     try {
-      decision = await raceWithAbort(requestApproval(message, signal, sqlApprovalTimeoutMs, query ? 'native_read' : 'mysql_sql', sessionRead), signal);
+      const kind = analyze ? 'mysql_analyze' : query ? 'native_read' : 'mysql_sql';
+      decision = await raceWithAbort(requestApproval(message, signal, sqlApprovalTimeoutMs, kind, sessionRead), signal);
       signal.throwIfAborted();
     } catch {
       callerSignal.throwIfAborted();

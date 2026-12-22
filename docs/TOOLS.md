@@ -114,7 +114,7 @@ MySQL 和 MariaDB 保留旧工具名和原有返回格式。白名单按实际�
 
 ### 原生 SQL 预估计划
 
-在[MCP 只读源](CONFIGURATION.md#共用原生只读查询)上，确认 `enabledTools` 同时包含 `mysql_explain` 和 `mysql_select_raw_sql`。传入单条受支持的 `SELECT`，也可以粘贴带 `EXPLAIN` 的语句。与原生 SQL 共用会话授权。拒绝 `EXPLAIN ANALYZE`、写语句和多语句。Oracle 的 [EXPLAIN PLAN](https://docs.oracle.com/en/database/oracle/oracle-database/19/sqlrf/EXPLAIN-PLAN.html) 会将计划写入表，因此未开放。
+在[MCP 只读源](CONFIGURATION.md#共用原生只读查询)上，确认 `enabledTools` 同时包含 `mysql_explain` 和 `mysql_select_raw_sql`。传入单条受支持的 `SELECT`，也可以粘贴带 `EXPLAIN` 的语句。预估计划与原生 SQL 共用会话授权。拒绝写语句和多语句。Oracle 的 [EXPLAIN PLAN](https://docs.oracle.com/en/database/oracle/oracle-database/19/sqlrf/EXPLAIN-PLAN.html) 会将计划写入表，因此未开放。
 
 | 引擎 | `format` 可选值，首项为默认值 | 可直接粘贴的前缀示例 |
 | --- | --- | --- |
@@ -137,7 +137,23 @@ MySQL 和 MariaDB 保留旧工具名和原有返回格式。白名单按实际�
 
 - `params` 占位符和 `database`、`schema` 范围与下方原生查询一致。省略 `table`、`columns`、`where`、`orderBy` 和工具参数 `limit`。若前缀已指定格式，`format` 必须与其一致。
 - 保留 SQL 原有的 `LIMIT` 或不设限的状态。计划本身受行数和字节预算限制，请检查 `truncated`。MySQL 的 `JSON`、`TREE` 计划文本在 `rows[0].EXPLAIN`。
-- MySQL 和 MariaDB 可查看带 `FOR UPDATE SKIP LOCKED` 的查询计划。普通查询仍拒绝锁定读。具体语法和格式还须由数据库版本支持。
+- MySQL 和 MariaDB 可查看带 `FOR UPDATE SKIP LOCKED` 的预估计划。普通查询仍拒绝锁定读。具体语法和格式还须由数据库版本支持。
+
+### MySQL 实际执行计划
+
+仅 MySQL 支持在 `mysql_explain.sql` 传入 [`EXPLAIN ANALYZE`](https://dev.mysql.com/doc/refman/8.0/en/explain.html#explain-analyze)。需要与原生预估计划相同的两个工具权限。MySQL 8.0.18 起支持，输出格式为 `TREE`。8.0.21 起可显式指定 `FORMAT=TREE` 或传入 `"format": "TREE"`。
+
+```json
+{
+  "sourceId": "reports-sql",
+  "sql": "EXPLAIN ANALYZE SELECT id FROM tasks WHERE status = ? LIMIT 20",
+  "params": ["pending"]
+}
+```
+
+**每次都须用户单独勾选确认**，包括重复调用和并发请求。表单展示数据源、数据库和代入参数的完整 SQL。未勾选、拒绝、取消、60 秒超时或客户端不支持表单时均不执行。本次确认不会授予后续读取权限。
+
+确认后会在只读事务中实际执行单条非锁定 `SELECT`，保留原查询的 `LIMIT`，不会自动给无限制查询加上限。大查询可能消耗较多资源。请在 `rows[0].EXPLAIN` 查看实际耗时和行数。仅需估算时使用普通 `EXPLAIN`。
 
 ### 原生只读 SQL
 

@@ -13,8 +13,9 @@ function format(details: object): string {
 }
 
 // MCP clients choose their own wrapping and button layout. Reserve space for the controls.
-export function approvalPreview(details: object, summarize: () => object): string {
+export function approvalPreview(details: object, summarize?: () => object): string {
   const text = format(details);
+  if (!summarize) return text;
   const lines = text.split('\n').reduce((total, line) =>
     total + Math.ceil(line.replace(/[^\x00-\x7f]/g, 'xx').length / 64), 0);
   return lines <= 24 ? text : format({ notice: '内容较长，仅展示摘要，执行范围不变。', ...summarize() });

@@ -7,7 +7,7 @@
 </p>
 
 <p align="center">
-  <a href="https://www.npmjs.com/package/@wannanbigpig/db-mcp/v/4.6.0"><img alt="npm 4.6.0" src="https://img.shields.io/badge/npm-4.6.0-CB3837?style=flat-square"></a>
+  <a href="https://www.npmjs.com/package/@wannanbigpig/db-mcp/v/4.7.0"><img alt="npm 4.7.0" src="https://img.shields.io/badge/npm-4.7.0-CB3837?style=flat-square"></a>
   <a href="https://nodejs.org/"><img alt="Node.js 22+" src="https://img.shields.io/badge/node-%3E%3D22-417E38?style=flat-square"></a>
   <a href="LICENSE"><img alt="MIT" src="https://img.shields.io/badge/license-MIT-1F6F8B?style=flat-square"></a>
 </p>
@@ -53,18 +53,18 @@ You need Node.js 22+ and npm. We recommend Node.js 24+ for SQLite. If you alread
 Run the wizard in a macOS or Linux terminal. Choose a database, provide connection details and select what the app can read.
 
 ```bash
-npx --yes @wannanbigpig/db-mcp@4.6.0 --setup
+npx --yes @wannanbigpig/db-mcp@4.7.0 --setup
 ```
 
 The wizard prints two absolute paths. `config.json` holds the data source settings and `client.json` contains the launch command. For Windows, multiple sources or an alternative to the Chinese prompts, use [manual configuration](docs/CONFIGURATION.en.md#manual-configuration).
 
 <details>
-<summary>Getting <code>ETARGET</code> for 4.6.0?</summary>
+<summary>Getting <code>ETARGET</code> for 4.7.0?</summary>
 
 If your npm mirror has not synced this version, use the public npm registry for this command.
 
 ```bash
-npx --yes --registry=https://registry.npmjs.org @wannanbigpig/db-mcp@4.6.0 --setup
+npx --yes --registry=https://registry.npmjs.org @wannanbigpig/db-mcp@4.7.0 --setup
 ```
 
 If your AI app uses the same mirror, add `"--registry=https://registry.npmjs.org"` after `"--yes"` in the `args` array in step 2. This leaves your global npm settings unchanged.
@@ -78,7 +78,7 @@ If your AI app uses the same mirror, add `"--registry=https://registry.npmjs.org
 ```toml
 [mcp_servers.db-mcp]
 command = "npx"
-args = ["--yes", "@wannanbigpig/db-mcp@4.6.0", "--config", "/absolute/path/db-mcp/config.json"]
+args = ["--yes", "@wannanbigpig/db-mcp@4.7.0", "--config", "/absolute/path/db-mcp/config.json"]
 ```
 
 **Claude Desktop, Cursor and other apps that use `mcpServers`** — Copy the `db-mcp` entry from `client.json` into your existing `mcpServers` object. Keep your other servers. You can also use the [full JSON example](docs/CONFIGURATION.en.md#json-clients).
@@ -97,7 +97,7 @@ Restart the app or reload the MCP server and try this prompt.
 - **Multiple sources** — Set [read scopes and tool allowlists](docs/CONFIGURATION.en.md#databases-and-allowlists) per source. [Reload sources, grants, password files or certificates](docs/CONFIGURATION.en.md#reload-data-sources) while other sources remain available.
 - **Shared SQL tools** — Use `list_tables`, `describe_table`, `list_indexes` and `select_rows` across six SQL engines to inspect tables, comments and indexes and read rows. [Existing MySQL tools](docs/TOOLS.en.md#structured-queries-and-compatibility) still work.
 - **Engine-specific tools** — Check [Redis key types, value fragments and memory usage](docs/TOOLS.en.md#redis), explore [MongoDB collections, documents and indexes](docs/TOOLS.en.md#mongodb), or inspect mappings, search documents and count matches in [Elasticsearch](docs/TOOLS.en.md#elasticsearch).
-- **Native reads** — Six SQL engines share `mysql_select_raw_sql`. Five engines support [native plans](docs/TOOLS.en.md#native-sql-estimated-plans) with `mysql_explain`. Data queries default to at most 100 results. The server also supports [restricted Redis commands, MongoDB queries and Elasticsearch SQL / DSL](docs/TOOLS.en.md#native-reads-for-redis-mongodb-and-elasticsearch). Native reads are off by default. Approval covers the current MCP session, source and database. Cross-database SQL requires separate approval.
+- **Native reads** — Six SQL engines share `mysql_select_raw_sql`. Five engines support [native plans](docs/TOOLS.en.md#native-sql-estimated-plans) with `mysql_explain`. Data queries default to at most 100 results. The server also supports [restricted Redis commands, MongoDB queries and Elasticsearch SQL / DSL](docs/TOOLS.en.md#native-reads-for-redis-mongodb-and-elasticsearch). Native reads are off by default. Approval covers the current MCP session, source and database. Cross-database SQL requires separate approval. MySQL [`EXPLAIN ANALYZE`](docs/TOOLS.en.md#mysql-actual-execution-plans) runs the read-only query and requires explicit user approval every time.
 
 ### Common tasks
 

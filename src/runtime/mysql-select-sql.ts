@@ -76,7 +76,7 @@ class SelectParser {
   private position = 0;
   private readonly placeholderOffsets: MysqlSqlPlaceholder[] = [];
 
-  constructor(private readonly sql: string, private readonly engine: Engine, private readonly explain = false) {
+  constructor(private readonly sql: string, private readonly engine: Engine, private readonly explain?: 'estimate' | 'analyze') {
     this.tokens = tokenize(sql);
   }
 
@@ -110,7 +110,7 @@ class SelectParser {
     }
     this.order();
     const limit = this.take('LIMIT') ? this.limit() : undefined;
-    const lockingPlan = this.explain && this.engine !== 'sqlite';
+    const lockingPlan = this.explain === 'estimate' && this.engine !== 'sqlite';
     if (lockingPlan && this.take('FOR')) {
       if (!this.take('SHARE')) this.expect('UPDATE');
       if (this.take('OF')) this.list(() => this.identifier());
@@ -469,11 +469,12 @@ export function parseMysqlSelectSql(sql: string, paramCount: number, rowLimit: n
 }
 
 export function compileMysqlExplain(sql: string, paramCount: number, format?: unknown, engine: Engine = 'mysql') {
-  const { body, prefix } = splitExplain(engine, sql, format);
-  const parser = new SelectParser(body, engine, true);
+  const { body, prefix, analyze } = splitExplain(engine, sql, format);
+  const parser = new SelectParser(body, engine, analyze ? 'analyze' : 'estimate');
   const { semicolon, databases, placeholderOffsets } = parser.parse(paramCount);
   // Return only the prefixed statement. Changing a SELECT's LIMIT can change its plan.
-  return { ...statement(body.slice(0, semicolon?.start), databases, placeholderOffsets, prefix), tables: [...parser.tables] };
+  return { ...statement(body.slice(0, semicolon?.start), databases, placeholderOffsets, prefix),
+    tables: [...parser.tables], ...(analyze && { analyze }) };
 }
 
 function statement(text: string, databases: string[], placeholderOffsets: MysqlSqlPlaceholder[], prefix = '') {

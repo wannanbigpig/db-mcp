@@ -18,7 +18,7 @@ A single `config.json` describes one MCP server and its data sources. Start with
 Use Node.js 22 or later and npm. [SQLite](#sqlite) has additional Node.js version requirements. In an interactive macOS or Linux terminal, run the Chinese-language wizard.
 
 ```bash
-npx --yes @wannanbigpig/db-mcp@4.6.0 --setup
+npx --yes @wannanbigpig/db-mcp@4.7.0 --setup
 ```
 
 1. Select `1` MySQL, `2` Redis, `3` MongoDB, `4` PostgreSQL, `5` Oracle, `6` ClickHouse, `7` SQLite, `8` MariaDB or `9` Elasticsearch.
@@ -75,12 +75,12 @@ The file must be a regular file of at most 1 MiB. Unknown properties on supporte
 Run the check in the same environment as the MCP server, with all referenced variables available.
 
 ```bash
-npx --yes @wannanbigpig/db-mcp@4.6.0 --config /absolute/path/db-mcp/config.json --check
+npx --yes @wannanbigpig/db-mcp@4.7.0 --config /absolute/path/db-mcp/config.json --check
 ```
 
 `CONFIG_VALID` on stderr means that configuration, references, connection URI syntax and certificate/key pairing passed offline checks. The summary reports the effective tools, access and connection mode for each source. The check opens no database or SSH connection. It cannot confirm native grants, server TLS handshakes, the existence of a working SQLite database or the availability of a write journal.
 
-For editor completion, run `npx --yes @wannanbigpig/db-mcp@4.6.0 --print-config-schema`. The generated schema describes the input shape. Use `--check` for policies involving multiple fields and credential validation.
+For editor completion, run `npx --yes @wannanbigpig/db-mcp@4.7.0 --print-config-schema`. The generated schema describes the input shape. Use `--check` for policies involving multiple fields and credential validation.
 
 ## Connect an MCP client
 
@@ -93,7 +93,7 @@ The default transport is stdio. Merge only the `db-mcp` entry into the client's 
   "mcpServers": {
     "db-mcp": {
       "command": "npx",
-      "args": ["--yes", "@wannanbigpig/db-mcp@4.6.0", "--config", "/absolute/path/db-mcp/config.json"]
+      "args": ["--yes", "@wannanbigpig/db-mcp@4.7.0", "--config", "/absolute/path/db-mcp/config.json"]
     }
   }
 }
@@ -108,7 +108,7 @@ In `~/.codex/config.toml`, use the same executable and arguments. Include `env_v
 ```toml
 [mcp_servers.db-mcp]
 command = "npx"
-args = ["--yes", "@wannanbigpig/db-mcp@4.6.0", "--config", "/absolute/path/db-mcp/config.json"]
+args = ["--yes", "@wannanbigpig/db-mcp@4.7.0", "--config", "/absolute/path/db-mcp/config.json"]
 env_vars = ["DB_MCP_REPORTS_PASSWORD"]
 ```
 
@@ -353,7 +353,9 @@ For [native estimated plans](TOOLS.en.md#native-sql-estimated-plans) on MySQL, M
 
 The MCP source controls which operations are available. An account with write permissions or additional roles can use native reads and estimated plans. Its write permissions never enable writes on a read-only source. The database still enforces access to the requested objects. Use narrow grants because database scope can expose all readable tables.
 
-The first native read or estimated plan asks for approval in an MCP form. This covers subsequent native reads and plans in the same MCP session, source and database, including different queries, parameters and targets. Concurrent first requests share a prompt. Changing source, database or configuration ends the grant and cancels queued requests that rely on it. Calling `ping` or `list_databases` on the same source keeps the current database grant. Cross-database SQL always requires separate approval. The prompt summarizes oversized requests. Execution uses the full request. An unchecked box, refusal, cancellation, missing form or 60-second timeout stops the request without granting access.
+The first native read or estimated plan asks for approval in an MCP form. This covers subsequent native reads and estimated plans in the same MCP session, source and database, including different queries, parameters and targets. Concurrent first requests share a prompt. Changing source, database or configuration ends the grant and cancels queued requests that rely on it. Calling `ping` or `list_databases` on the same source keeps the current database grant. Cross-database SQL always requires separate approval. The prompt summarizes oversized requests. Execution uses the full request. An unchecked box, refusal, cancellation, missing form or 60-second timeout stops the request without granting access.
+
+MySQL [`EXPLAIN ANALYZE`](TOOLS.en.md#mysql-actual-execution-plans) requires the same tool permissions as a native estimate. It runs a non-locking read-only query. The form shows the full SQL and requires explicit user approval within 60 seconds for every call. Approval neither uses nor creates a session grant.
 
 | Database | Parameter example | Account and object requirements |
 | --- | --- | --- |
@@ -365,7 +367,7 @@ The first native read or estimated plan asks for approval in an MCP form. This c
 
 ## Optional source settings
 
-These settings are available in 4.3.0 and later. Validate with `npx --yes @wannanbigpig/db-mcp@4.6.0 --config /absolute/path/config.json --check`. Existing v4 configurations keep their original behavior when these settings are omitted.
+These settings are available in 4.3.0 and later. Validate with `npx --yes @wannanbigpig/db-mcp@4.7.0 --config /absolute/path/config.json --check`. Existing v4 configurations keep their original behavior when these settings are omitted.
 
 Merge the settings you need into a single `sources[]` entry alongside `engine`. Omit `schemaCache` for Redis.
 
@@ -498,7 +500,7 @@ For several sessions belonging to one local user, configure a single read-only S
 ```bash
 umask 077
 node -p "require('node:crypto').randomBytes(32).toString('base64url')" > /absolute/private/db-mcp.token
-npx --yes @wannanbigpig/db-mcp@4.6.0 --config /absolute/private/config.json \
+npx --yes @wannanbigpig/db-mcp@4.7.0 --config /absolute/private/config.json \
   --http-port 8765 --http-token-ref file:/absolute/private/db-mcp.token
 ```
 

@@ -15,7 +15,8 @@ const formats = {
 // Rebuild every prefix from fixed tokens. The dialect parser must still accept
 // the entire remaining query, including all database references and bindings.
 export function splitExplain(engine: ExplainEngine, sql: string, requested?: unknown) {
-  const head = (engine === 'mysql' || engine === 'mariadb' ? /^\s*(?:EXPLAIN|DESCRIBE|DESC)\b\s*/i : /^\s*EXPLAIN\b\s*/i).exec(sql);
+  const analyze = engine === 'mysql' && /^\s*EXPLAIN\s+ANALYZE\b\s*/i.exec(sql);
+  const head = analyze || (engine === 'mysql' || engine === 'mariadb' ? /^\s*(?:EXPLAIN|DESCRIBE|DESC)\b\s*/i : /^\s*EXPLAIN\b\s*/i).exec(sql);
   let body = head ? sql.slice(head[0].length) : sql;
   let inline: string | undefined;
   let verbose = false;
@@ -47,6 +48,13 @@ export function splitExplain(engine: ExplainEngine, sql: string, requested?: unk
     }
   }
   const chosen = typeof requested === 'string' ? requested.trim().toUpperCase() : requested;
+  if (analyze) {
+    if ((inline && inline !== 'TREE') || (chosen !== undefined && chosen !== 'TREE')) {
+      throw new SafeError('INVALID_ARGUMENT', { reason: 'invalid_value', path: '$.format' });
+    }
+    // MySQL 8.0.18–8.0.20 support ANALYZE only without an explicit format.
+    return { body, prefix: inline || chosen ? 'EXPLAIN ANALYZE FORMAT=TREE ' : 'EXPLAIN ANALYZE ', analyze: true as const };
+  }
   const format = formats[engine].find(name => name === (chosen === undefined ? inline ?? formats[engine][0] : chosen));
   if (!format || (inline && format !== inline)) throw new SafeError('INVALID_ARGUMENT', { reason: 'invalid_value', path: '$.format' });
   const prefix = engine === 'sqlite' ? (format === 'BYTECODE' ? 'EXPLAIN ' : 'EXPLAIN QUERY PLAN ') :
