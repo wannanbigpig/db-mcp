@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { once } from 'node:events';
-import { mkdtemp, rename, rm, writeFile } from 'node:fs/promises';
+import { chmod, mkdtemp, rename, rm, writeFile } from 'node:fs/promises';
 import { createServer } from 'node:net';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
@@ -343,6 +343,89 @@ for (const code of ['SOURCE_SELECTION_DECLINED', 'REQUEST_CANCELLED'] as const) 
     }
   });
 }
+
+for (const failure of [new SafeError('SOURCE_SELECTION_UNAVAILABLE'), new SafeError('SOURCE_SELECTION_DECLINED'),
+  new SafeError('REQUEST_CANCELLED', { reason: 'source_selection_cancelled' }), new SafeError('SOURCE_SELECTION_REQUIRED')]) {
+  test(`automatic source forms pause after ${failure.code} until an explicit choice`, async t => {
+    const registry = new SourceRegistry(parseV2Config({ version: 4, instance, sources: ['a', 'b'].map(cache) }),
+      async () => ({ async connect() {}, async close() {}, async *read() { yield { ok: true }; } }));
+    t.after(() => registry.close());
+    const api = new Dispatcher(registry);
+    let forms = 0;
+    const ping = async (sourceId: string) => parse(await api.call('ping', { sourceId }, undefined, undefined,
+      async () => { forms++; throw failure; }));
+    assert.equal((await ping('a')).error.code, failure.code);
+    assert.ok((await ping('a')).error);
+    assert.equal(forms, 1);
+    assert.equal(registry.connectionStatus().reserved, 0);
+    const choose = async (id: string) => parse(await api.call('select_source', { switchSource: true }, undefined, undefined, async () => id));
+    assert.equal((await choose('a')).sourceId, 'a');
+    assert.equal((await ping('b')).error.code, failure.code);
+    assert.ok((await ping('b')).error);
+    assert.deepEqual((await ping('a')).rows, [{ ok: true }]);
+    assert.equal(forms, 2);
+    assert.equal((await choose('b')).sourceId, 'b');
+    assert.deepEqual((await ping('b')).rows, [{ ok: true }]);
+  });
+}
+
+test('Codex stdio remembers only this thread’s confirmed source across restarts', { skip: !process.getuid }, async t => {
+  const dir = await mkdtemp(path.join(tmpdir(), 'db-mcp-thread-'));
+  const filename = path.join(dir, 'config.json');
+  const save = (port = 6379) => writeFile(filename, JSON.stringify({ version: 4, instance,
+    sources: [cache('a'), { ...cache('b'), port, access: { rawQuery: true } }] }));
+  await save();
+  const first = '01000000-0000-7000-8000-000000000001', other = '01000000-0000-7000-8000-000000000002';
+  let client: Client | undefined, forms = 0, choice = 'a';
+  t.after(async () => { await client?.close(); await rm(dir, { recursive: true, force: true }); });
+  const start = async (password = 'initial') => {
+    await client?.close();
+    client = new Client({ name: 'codex-mcp-client', version: '1' }, { capabilities: sourceSelectionCapabilities });
+    client.setRequestHandler(ElicitRequestSchema, async ({ params }) => {
+      if (params.mode === 'form' && params.requestedSchema.properties.approved) return { action: 'decline' };
+      forms++;
+      return { action: 'accept', content: { sourceId: choice } };
+    });
+    await client.connect(new StdioClientTransport({ command: process.execPath, args: [path.resolve('dist/index.js'), '--config', filename],
+      env: { HOME: dir, FIXTURE_PASSWORD: password }, stderr: 'ignore' }));
+  };
+  const call = async (threadId: string, name = 'list_sources', args = {}) =>
+    parse(await client!.callTool({ name, arguments: args, _meta: { threadId } }));
+  const readB = () => call(first, 'redis_read_command', { sourceId: 'b', command: 'TYPE', key: 'fixture' });
+  await start();
+  assert.equal((await call(first, 'select_source')).sourceId, 'a');
+  assert.equal((await call(first, 'select_source')).sourceId, 'a');
+  assert.equal(forms, 1);
+  assert.equal((await call(other)).selectedSourceId, undefined);
+  assert.equal((await call(other, 'select_source')).sourceId, 'a');
+  assert.equal(forms, 2);
+  choice = 'b';
+  assert.equal((await readB()).error.code, 'APPROVAL_DENIED');
+  assert.equal(forms, 3);
+  await start();
+  assert.equal((await readB()).error.code, 'APPROVAL_DENIED');
+  assert.equal((await call(first)).selectedSourceId, 'b');
+  assert.equal((await call(first, 'select_source')).sourceId, 'b');
+  assert.equal((await call(other)).selectedSourceId, 'a');
+  assert.equal(forms, 3);
+  assert.equal((await call(other, 'select_source', { switchSource: true })).sourceId, 'b');
+  assert.equal(forms, 4);
+  choice = 'a';
+  assert.equal((await call(other, 'select_source', { switchSource: true })).sourceId, 'a');
+  assert.equal(forms, 5);
+  await save(6380);
+  await start();
+  assert.equal((await call(first)).selectedSourceId, undefined);
+  assert.equal((await call(other)).selectedSourceId, 'a');
+  await start('rotated');
+  assert.equal((await call(other)).selectedSourceId, undefined);
+  await chmod(path.join(dir, '.db-mcp-selections'), 0o755);
+  await start();
+  assert.equal((await call(other)).selectedSourceId, undefined);
+  assert.equal((await call(other, 'select_source')).sourceId, 'a');
+  assert.equal((await call(other, 'select_source')).sourceId, 'a');
+  assert.equal(forms, 6);
+});
 
 test('stdio startup, tool refresh and source selection open no database or SSH sockets', { timeout: 10000 }, async () => {
   const dir = await mkdtemp(path.join(tmpdir(), 'db-mcp-lazy-stdio-'));

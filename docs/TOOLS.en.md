@@ -13,12 +13,13 @@ Table and document reads, aggregations and Redis scans default to **100** result
 | Tool | When to use it | Contacts the database |
 | --- | --- | --- |
 | `list_sources` | Inspect IDs, purposes, status, default databases, `readScope`, `enabledTools` and `maxRows`. Defaults to 50 sources per page | No |
-| `select_source` | Send `{}` to open a client form and confirm the source for this session | No |
+| `select_source` | Send `{}` to confirm the source or reuse the choice in an identified Codex thread. Send `{"switchSource":true}` to switch | No |
 | `server_runtime_status` | Send `{}` to check connection budgets, concurrency, queues and configuration reload status | No |
 | `ping` | Send only `sourceId` for a live, read-only check on any driver | Yes |
 | `list_databases` | Page through permitted database names or Redis database numbers on a multi-database source | Yes |
 
-- If the target is unclear, show the candidate IDs in chat before calling `select_source`. Multi-source sessions require a client with MCP forms for first use and source changes. Choosing a different source stops the original request. Check `list_sources.selectedSourceId` for the confirmed choice. For one source, pass its `sourceId` directly.
+- If the target is unclear, check `list_sources.selectedSourceId` first. If there is no selection, show the candidate IDs in chat before calling `select_source`. Multi-source sessions require MCP forms for first use and source changes. Choosing a different source stops the original request. For one source, pass its `sourceId` directly.
+- Stop the batch if the form times out, is declined or cancelled, or returns no valid ID. The previous selection remains available. When the user requests a retry, call `select_source` with `{"switchSource":true}` to reopen the form.
 - Multi-database MySQL, MariaDB, MongoDB and Redis sources accept `database`. Omit it to use the default. Other SQL sources use the configured database. Elasticsearch uses `index`.
 - Writable entries in `list_sources` include `writeActions` and `approvalMode`. If the form does not complete, check the error for candidate IDs and use `list_sources` to page through longer lists.
 - An explicit `access.allowedTools` list must include each tool you use, including `ping`. If a reload reports `configReloadError`, verify which permissions are still in effect.

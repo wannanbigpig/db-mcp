@@ -48,6 +48,12 @@ async function fingerprint(ref: string): Promise<string> {
   return signature(ref.slice(5)).catch(() => 'unavailable');
 }
 
+// Match the same source and credential changes that invalidate a live selection.
+export async function selectionFingerprint(source: SourceConfig): Promise<string> {
+  const credentials = await Promise.all(references(source).map(fingerprint));
+  return createHash('sha256').update(JSON.stringify([withoutTimers(source), credentials])).digest('hex');
+}
+
 export class ConfigReload {
   private lastSignature?: string;
   private pending?: Promise<void>;

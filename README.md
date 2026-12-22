@@ -6,7 +6,7 @@
 </p>
 
 <p align="center">
-  <a href="https://www.npmjs.com/package/@wannanbigpig/db-mcp/v/4.5.1"><img alt="npm 4.5.1" src="https://img.shields.io/badge/npm-4.5.1-CB3837?style=flat-square"></a>
+  <a href="https://www.npmjs.com/package/@wannanbigpig/db-mcp/v/4.6.0"><img alt="npm 4.6.0" src="https://img.shields.io/badge/npm-4.6.0-CB3837?style=flat-square"></a>
   <a href="https://nodejs.org/"><img alt="Node.js 22+" src="https://img.shields.io/badge/node-%3E%3D22-417E38?style=flat-square"></a>
   <a href="LICENSE"><img alt="MIT" src="https://img.shields.io/badge/license-MIT-1F6F8B?style=flat-square"></a>
 </p>
@@ -52,18 +52,18 @@
 在 macOS 或 Linux 终端运行向导，选择数据库，填写连接信息，指定可读取的范围。
 
 ```bash
-npx --yes @wannanbigpig/db-mcp@4.5.1 --setup
+npx --yes @wannanbigpig/db-mcp@4.6.0 --setup
 ```
 
 向导会显示两个文件的绝对路径。`config.json` 存放数据源配置，`client.json` 提供启动参数。使用 Windows 或配置多个数据源时，请参照[手动配置](docs/CONFIGURATION.md#配置文件)。
 
 <details>
-<summary>遇到 <code>ETARGET</code>，找不到 4.5.1？</summary>
+<summary>遇到 <code>ETARGET</code>，找不到 4.6.0？</summary>
 
 如果所用的 npm 镜像尚未同步，可为本次命令指定 npm 官方源。
 
 ```bash
-npx --yes --registry=https://registry.npmjs.org @wannanbigpig/db-mcp@4.5.1 --setup
+npx --yes --registry=https://registry.npmjs.org @wannanbigpig/db-mcp@4.6.0 --setup
 ```
 
 如果 AI 应用也使用该镜像，在第 2 步的 `args` 数组中把 `"--registry=https://registry.npmjs.org"` 加到 `"--yes"` 后面。无需修改全局 npm 配置。
@@ -77,7 +77,7 @@ npx --yes --registry=https://registry.npmjs.org @wannanbigpig/db-mcp@4.5.1 --set
 ```toml
 [mcp_servers.db-mcp]
 command = "npx"
-args = ["--yes", "@wannanbigpig/db-mcp@4.5.1", "--config", "/absolute/path/db-mcp/config.json"]
+args = ["--yes", "@wannanbigpig/db-mcp@4.6.0", "--config", "/absolute/path/db-mcp/config.json"]
 ```
 
 **Claude Desktop、Cursor 等支持 `mcpServers` 的应用**　将 `client.json` 中的 `db-mcp` 条目合并到已有的 `mcpServers`，保留其他服务。也可以复制[完整 JSON 示例](docs/CONFIGURATION.md#接入客户端)。

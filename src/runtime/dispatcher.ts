@@ -8,6 +8,7 @@ import { authorize, type ReadPlan } from './policy.js';
 import { clientErrorDetails, connectionError, readError, SafeError, safeError } from './errors.js';
 import { raceWithAbort } from '../utils/async.js';
 import type { ConfigReload } from './config-reload.js';
+import type { ConversationSelection } from './conversation-selection.js';
 import type { Operations, RequestApproval } from './operations.js';
 import { ListCursors, ListProgress, ListRow, ReadByteLimit, supportsPagination, type ListPosition } from './pagination.js';
 import { previewMysqlSql } from './mysql-select-sql.js';
@@ -59,6 +60,8 @@ function checkShape(value: unknown, depth = 0): void {
 export class Dispatcher {
   private readonly cursorSets = new WeakMap<object, ListCursors>();
   private selected?: { id: string; revoked: AbortSignal };
+  private restored?: Promise<void>;
+  private selectionPaused = false;
   private pendingSelection?: { owner: AbortSignal; result: Promise<string> };
   // One Dispatcher per MCP session. Never share a grant through the source registry.
   private readApproval?: { sourceId: string; database: string | number; revoke: AbortController; lifetime: AbortSignal; result: Promise<boolean> };
@@ -69,7 +72,7 @@ export class Dispatcher {
   }
 
   constructor(private readonly registry: SourceRegistry, private readonly audit: AuditSink = () => {}, private readonly fixedOperations?: Operations,
-    private readonly configReload?: ConfigReload) {}
+    private readonly configReload?: ConfigReload, private readonly conversation?: ConversationSelection) {}
 
   private get operations() { return this.configReload ? this.configReload.operations : this.fixedOperations; }
   private get selectedSourceId() { return this.selected?.revoked.aborted ? undefined : this.selected?.id; }
@@ -150,20 +153,37 @@ export class Dispatcher {
       const revoked = versions.get(id);
       if (!revoked || revoked.aborted) throw new SafeError('SOURCE_SELECTION_REQUIRED');
       if (this.readApproval?.sourceId !== id) this.clearReadApproval();
+      this.selectionPaused = false;
       this.selected = { id, revoked };
       return id;
     };
     if (choices.length === 1) return choose(choices[0].id);
     if (!choices.length) throw this.registry.unsupportedSourceError() ?? new SafeError('SOURCE_SELECTION_REQUIRED');
     if (!requestSelection) throw new SafeError('SOURCE_SELECTION_UNAVAILABLE');
-    const form = Promise.resolve().then(() => {
+    const form = Promise.resolve().then(async () => {
       signal.throwIfAborted();
-      return requestSelection(choices, signal);
+      const id = await requestSelection(choices, signal);
+      if (!versions.has(id)) throw new SafeError('SOURCE_SELECTION_REQUIRED');
+      return id;
     });
-    const result = raceWithAbort(form, signal).then(async selected => {
+    const result = raceWithAbort(form, signal).catch(error => {
+      // A serial batch must not reopen a dismissed or timed-out form for each row.
+      // Cancellation of the owner is handled separately by the waiting callers.
+      if (!signal.aborted && error instanceof SafeError &&
+          (error.code.startsWith('SOURCE_SELECTION_') || error.details?.reason === 'source_selection_cancelled')) {
+        this.selectionPaused = true;
+      }
+      throw error;
+    }).then(async selected => {
       await this.configReload?.recheck();
       signal.throwIfAborted();
-      return choose(selected);
+      const id = choose(selected);
+      if (this.conversation) {
+        await this.conversation.save(this.registry.get(id).config);
+        signal.throwIfAborted();
+        if (versions.get(id)?.aborted) throw new SafeError('SOURCE_SELECTION_REQUIRED');
+      }
+      return id;
     }).finally(() => { this.pendingSelection = undefined; });
     this.pendingSelection = { owner: signal, result };
     return result;
@@ -172,6 +192,7 @@ export class Dispatcher {
   private async requireSelectedSource(sourceId: string, signal: AbortSignal, requestSelection?: RequestSourceSelection): Promise<void> {
     // Both MCP transports supply a callback, including on clients without form support.
     if (!requestSelection || this.registry.sourceCount === 1 || (!this.pendingSelection && sourceId === this.selectedSourceId)) return;
+    if (this.selectionPaused && !this.pendingSelection) throw new SafeError('SOURCE_SELECTION_REQUIRED', { reason: 'source_selection_paused' });
     if (await this.selectSource(signal, requestSelection) !== sourceId) throw new SafeError('SOURCE_SELECTION_MISMATCH');
   }
 
@@ -265,6 +286,10 @@ export class Dispatcher {
     try {
       if (!tool) throw new SafeError('SCOPE_DENIED');
       if (this.configReload) await this.configReload.refresh();
+      if (this.conversation) {
+        this.restored ??= this.conversation.restore(this.registry).then(choice => { this.selected = choice; });
+        await this.restored;
+      }
       controller.signal.throwIfAborted();
       const operations = this.operations;
       const deniedWrite = tool.requiresWrite && !operations;
@@ -313,7 +338,9 @@ export class Dispatcher {
       }
       const input = parsed.data as Record<string, unknown>;
       if (name === 'select_source') {
-        sourceId = await this.selectSource(controller.signal, requestSelection);
+        // Legacy clients use an empty call to explicitly reopen the form.
+        const current = this.conversation && !this.pendingSelection && !input.switchSource && this.selectedSourceId;
+        sourceId = current || await this.selectSource(controller.signal, requestSelection);
         this.emit({ requestId, sourceId, tool: name, outcome: 'success', durationMs: Date.now() - started });
         return response({ sourceId });
       }

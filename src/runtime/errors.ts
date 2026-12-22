@@ -74,6 +74,7 @@ const detailedErrors = {
   queue_timeout: { message: '等待执行额度超时', nextAction: 'retry_read_later' },
   caller_cancelled: { message: '调用方已取消请求' },
   source_selection_cancelled: { message: '数据源选择已取消，本次请求未执行' },
+  source_selection_paused: { message: '上次未完成选源，已暂停自动弹窗。请停止批量请求，用户要求重试后再调用 select_source 切换数据源' },
   query_timeout: { message: '操作超过总时限', nextAction: 'narrow_query' },
   source_reconnecting: { message: '数据源正在连接或恢复，请通过 list_sources 查看状态', nextAction: 'check_source_status' },
   source_unavailable: { message: '数据源当前不可用，请通过 list_sources 查看状态', nextAction: 'check_source_status' },

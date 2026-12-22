@@ -13,12 +13,13 @@
 | 工具 | 何时使用 | 会访问数据库吗 |
 | --- | --- | --- |
 | `list_sources` | 查看源 ID、用途、状态、默认库、`readScope`、`enabledTools` 和 `maxRows`。默认每页 50 个 | 否 |
-| `select_source` | 传 `{}` 打开客户端表单，确认当前会话使用的源 | 否 |
+| `select_source` | 传 `{}` 确认数据源，已识别的 Codex 对话会复用原选择。传 `{"switchSource":true}` 主动切换 | 否 |
 | `server_runtime_status` | 传 `{}` 查看实例的连接额度、并发、排队和重载状态 | 否 |
 | `ping` | 仅传 `sourceId`，对任一驱动做只读连通性检查 | 是 |
 | `list_databases` | 分页列出多库源可选的库名或 Redis 库编号 | 是 |
 
-- 目标不明确时，先在对话中列出候选 ID，再调用 `select_source`。多源会话首次访问和切换数据源需要客户端支持 MCP 表单。若用户选择其他源，原请求停止。通过 `list_sources.selectedSourceId` 核对已选源。仅一个源时可直接传 `sourceId`。
+- 目标不明确时，先查看 `list_sources.selectedSourceId`。尚未选择时，在对话中列出候选 ID，再调用 `select_source`。多源首次访问和切换数据源需要 MCP 表单。若用户选择其他源，原请求停止。仅一个源时可直接传 `sourceId`。
+- 表单超时、被拒绝、取消或未返回有效 ID 时，停止批量请求。后续请求仍可使用原来已确认的源。用户要求重试时，调用 `select_source` 并传 `{"switchSource":true}` 重新打开表单。
 - MySQL、MariaDB、MongoDB 和 Redis 的多库源可传 `database`，省略时使用默认库。其他 SQL 源使用配置的库。Elasticsearch 使用 `index`。
 - 可写源的 `list_sources` 记录包含 `writeActions` 和 `approvalMode`。选源表单未完成时，查看错误中的候选 ID，名单较长时通过 `list_sources` 翻页。
 - `access.allowedTools` 进一步收窄权限。显式配置了名单时，需逐个加入要使用的工具，包括 `ping`。配置更新后如有 `configReloadError`，应先核对生效中的权限。
