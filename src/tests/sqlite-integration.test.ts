@@ -35,7 +35,7 @@ test('SQLite accepts only a configured local file, fixed main database and separ
   }
 });
 
-test('SQLite binds cursors and SQL approval to the same file across capacity eviction and idle reload',
+test('SQLite binds cursors and native reads to the same file across capacity eviction and idle reload',
   { skip: !supported, timeout: 30000 }, async t => {
     const directory = await mkdtemp(path.join(tmpdir(), 'db-mcp-sqlite-idle-'));
     t.after(() => rm(directory, { recursive: true, force: true }));
@@ -84,16 +84,13 @@ test('SQLite binds cursors and SQL approval to the same file across capacity evi
     await rename(filename + '.old', filename);
     assert.deepEqual(parse(await api.call('list_tables', { sourceId, cursor })).rows, [{ name: 'original', type: 'BASE TABLE' }]);
 
-    const result = await api.call('mysql_select_raw_sql', { sourceId, sql: 'SELECT id FROM items' }, undefined, async () => {
-      source.budgets.idleTimeoutMs = 1;
-      await save();
-      await reload.recheck();
-      for (let n = 0; n < 100 && registry.get(sourceId).status !== 'disconnected'; n++) await wait(5);
-      assert.equal(registry.get(sourceId).status, 'disconnected');
-      await swap();
-      return 'accept';
-    });
-    assertFileChanged(result);
+    source.budgets.idleTimeoutMs = 1;
+    await save();
+    await reload.recheck();
+    for (let n = 0; n < 100 && registry.get(sourceId).status !== 'disconnected'; n++) await wait(5);
+    assert.equal(registry.get(sourceId).status, 'disconnected');
+    await swap();
+    assertFileChanged(await api.call('mysql_select_raw_sql', { sourceId, sql: 'SELECT id FROM items' }));
 
     // Policy-only changes revoke access state but cannot adopt a different file.
     for (const change of [{ schemaCache: {} }, { schemaCache: { ttlMs: 1000 } },
@@ -167,7 +164,7 @@ test('isolated SQLite file through real stdio MCP', { skip: !supported || !proce
         { ...base, id: 'link', filename: link },
         { ...base, id: 'short', access: { rawSql: true }, budgets: { queryTimeoutMs: 500, maxConnections: 1 } },
       ] }));
-    let selected: unknown, approved = true;
+    let selected: unknown, approved = true, selections = 0;
     const approvals: Row[] = [];
     let reviewPage: ((message: string, title?: string) => boolean) | undefined;
     client.setRequestHandler(ElicitRequestSchema, async ({ params }) => {
@@ -179,6 +176,7 @@ test('isolated SQLite file through real stdio MCP', { skip: !supported || !proce
         approvals.push(JSON.parse(params.message.slice(params.message.indexOf('\n') + 1)));
         return { action: 'accept', content: { approved } };
       }
+      selections++;
       return { action: 'accept', content: { sourceId: String(selected) } };
     });
     await client.connect(new StdioClientTransport({ command: process.execPath,
@@ -245,14 +243,10 @@ test('isolated SQLite file through real stdio MCP', { skip: !supported || !proce
       await call('select_rows', { ...target, where: { internal: 'x' } }, 'SCOPE_DENIED');
     });
 
-    await t.test('raw approval and limits, high precision, binary values and cancellation', async () => {
-      const sourceId = 'raw', native = { sourceId, sql: 'SELECT id FROM main.items WHERE label = ?', params: ["O'Neil"] };
-      approved = false;
-      await call('mysql_select_raw_sql', native, 'APPROVAL_DENIED');
-      approved = true;
-      assert.deepEqual((await call('mysql_select_raw_sql', native)).rows, [{ id: 1 }]);
-      assert.ok(JSON.stringify(approvals.at(-1)).includes('Neil'));
+    await t.test('native reads without approval, limits, high precision, binary values and cancellation', async () => {
+      const sourceId = 'raw', native = { sourceId, database: 'main', sql: 'SELECT id FROM main.items WHERE label = ?', params: ["O'Neil"] };
       const approvedCount = approvals.length;
+      assert.deepEqual((await call('mysql_select_raw_sql', native)).rows, [{ id: 1 }]);
       const search = await call('mysql_explain', { ...native, sql: 'EXPLAIN QUERY PLAN SELECT * FROM main.items WHERE id=?', params: [1] });
       assert.match(String(search.rows[0].detail), /SEARCH/);
       const bytecode = await call('mysql_explain', { ...native, format: 'BYTECODE' });
@@ -303,6 +297,28 @@ test('isolated SQLite file through real stdio MCP', { skip: !supported || !proce
       assert.ok(operationId);
       return { sourceId: args.sourceId, operationId };
     };
+    await t.test('explicit source and database skip selection but each mutation still needs approval', async () => {
+      const before = selections;
+      const first = approvals.length;
+      const reader = { sourceId: 'raw', database: 'main', sql: 'SELECT label FROM items WHERE id = 1' };
+      const target = { sourceId: 'writer', database: 'main', table: 'items' };
+      approved = false;
+      try {
+        assert.deepEqual((await call('mysql_select_raw_sql', reader)).rows, [{ label: "O'Neil" }]);
+        for (const change of [
+          { action: 'insert', key: { id: 2 }, values: { label: 'denied' } },
+          { action: 'update', key: { id: 1 }, expectedVersion: 0, values: { label: 'denied' } },
+          { action: 'delete', key: { id: 1 }, expectedVersion: 0 },
+        ]) {
+          const operation = await prepare({ ...target, ...change });
+          assert.equal((await call('commit_write', operation)).code, 'APPROVAL_DENIED');
+        }
+        assert.deepEqual(approvals.slice(first).map(row => row.action), ['insert', 'update', 'delete']);
+        assert.equal(selections, before);
+        assert.deepEqual(db.prepare('SELECT id, label FROM items ORDER BY id').all().map(row => ({ ...row })),
+          [{ id: 1, label: "O'Neil" }]);
+      } finally { approved = true; }
+    });
     await t.test('paged write reviews require an explicit final approval before any SQLite insert', async () => {
       const items = Array.from({ length: 16 }, (_, i) =>
         ({ action: 'insert', key: { id: 1000 + i }, values: { label: '订单-' + i } }));

@@ -242,14 +242,13 @@ test('isolated Oracle exposes bounded read-only tools', { skip: !image, timeout:
     }
     transport = new StdioClientTransport({ command: process.execPath, args: [entry, '--config', filename], env, stderr: 'pipe' });
     let selected = 'reports';
-    let approved = false;
-    const approvals: Array<{ sourceId: string; database: string; sql: string; params: unknown[] }> = [];
+    let approvals = 0;
     client.setRequestHandler(ElicitRequestSchema, async ({ params }) => {
       assert.equal(params.mode, 'form');
       if (params.mode !== 'form') throw new Error('Expected elicitation form');
       if (Object.hasOwn(params.requestedSchema.properties, 'approved')) {
-        approvals.push(JSON.parse(params.message.slice(params.message.indexOf('\n') + 1)));
-        return { action: 'accept', content: { approved } };
+        approvals++;
+        return { action: 'decline' };
       }
       return { action: 'accept', content: { sourceId: selected } };
     });
@@ -378,20 +377,10 @@ test('isolated Oracle exposes bounded read-only tools', { skip: !image, timeout:
     const tool = 'mysql_select_raw_sql';
     const input = { sourceId: 'raw', database,
       sql: 'SELECT id, label, amount FROM reports WHERE label = :2 AND (id = :1 OR id = :1)', params: [true, "O'Neil"] };
-    await call(tool, input, 'APPROVAL_DENIED');
-    approved = true;
     for (let index = 0; index < 2; index++) {
       assert.deepEqual((await call(tool, input)).rows, [{ ID: '1', LABEL: "O'Neil", AMOUNT: preciseDecimal }]);
     }
-    assert.equal(approvals.length, 2);
-    for (const item of approvals) {
-      assert.equal(item.sourceId, 'raw');
-      assert.equal(item.database, database);
-      assert.match(item.sql, /"PG_REPORTING"\s*\.\s*"REPORTS"/);
-      assert.match(item.sql, /:1.*:2.*:3/);
-      assert.deepEqual(item.params, ["O'Neil", 1, 1]);
-      assert.match(item.sql, /FETCH FIRST 12 ROWS ONLY$/);
-    }
+    assert.equal(approvals, 0);
     assert.deepEqual((await call(tool, { sourceId: 'raw', sql: 'SELECT * FROM PG_REPORTING.SAMPLES ORDER BY ID' })).rows, samples);
     assert.deepEqual((await call(tool, { sourceId: 'raw',
       sql: 'SELECT LOWER(label) AS title FROM reports WHERE id IN (SELECT id FROM reports WHERE id=:1)', params: [1],
@@ -406,10 +395,9 @@ test('isolated Oracle exposes bounded read-only tools', { skip: !image, timeout:
     }
     const writer = await call(tool, { sourceId: 'writer', sql: 'SELECT ID FROM REPORTS WHERE ID = 1' });
     assert.deepEqual(writer.rows, [{ ID: '1' }]);
-    const previous = approvals.length;
     await call(tool, { sourceId: 'writer', sql: 'UPDATE REPORTS SET ID = 3' }, 'INVALID_ARGUMENT');
     await call(tool, { sourceId: 'raw', sql: 'SELECT report_format(LABEL) FROM REPORTS' }, 'INVALID_ARGUMENT');
-    assert.equal(approvals.length, previous);
+    assert.equal(approvals, 0);
     await t.test('Oracle masks structured and native results across idle health checks and reconnects', async () => {
       const sourceId = 'masked';
       const expected = [{ ID: '1', LABEL: '[REDACTED]' }];

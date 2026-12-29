@@ -13,12 +13,12 @@
 | 工具 | 何时使用 | 会访问数据库吗 |
 | --- | --- | --- |
 | `list_sources` | 查看源 ID、用途、状态、默认库、`readScope`、`enabledTools` 和 `maxRows`。默认每页 50 个 | 否 |
-| `select_source` | 传 `{}` 确认数据源，已识别的 Codex 对话会复用原选择。传 `{"switchSource":true}` 主动切换 | 否 |
+| `select_source` | 传 `{"sourceId":"orders"}` 直接选择或切换。传 `{}` 在已识别的 Codex 对话中复用选择，传 `{"switchSource":true}` 重新打开选源表单 | 否 |
 | `server_runtime_status` | 传 `{}` 查看实例的连接额度、并发、排队和重载状态 | 否 |
 | `ping` | 仅传 `sourceId`，对任一驱动做只读连通性检查 | 是 |
 | `list_databases` | 分页列出多库源可选的库名或 Redis 库编号 | 是 |
 
-- 目标不明确时，先查看 `list_sources.selectedSourceId`。尚未选择时，在对话中列出候选 ID，再调用 `select_source`。多源首次访问和切换数据源需要 MCP 表单。若用户选择其他源，原请求停止。仅一个源时可直接传 `sourceId`。
+- 对话已明确目标时，直接传 `sourceId` 和 `database`。使用默认库或工具不接收 `database` 时，可先用 `select_source` 指定 ID。非默认库每次都要传。目标不明确时，优先复用 `list_sources.selectedSourceId` 或唯一可用源。仍有多个候选时再调用 `select_source {}` 让用户选择。
 - 表单超时、被拒绝、取消或未返回有效 ID 时，停止批量请求。后续请求仍可使用原来已确认的源。用户要求重试时，调用 `select_source` 并传 `{"switchSource":true}` 重新打开表单。
 - MySQL、MariaDB、MongoDB 和 Redis 的多库源可传 `database`，省略时使用默认库。其他 SQL 源使用配置的库。Elasticsearch 使用 `index`。
 - 可写源的 `list_sources` 记录包含 `writeActions` 和 `approvalMode`。选源表单未完成时，查看错误中的候选 ID，名单较长时通过 `list_sources` 翻页。
@@ -47,7 +47,7 @@ MySQL、MariaDB、SQLite、PostgreSQL、Oracle 和 ClickHouse 共用下列工具
 | `list_foreign_keys` | 除 ClickHouse 外，列出源表和引用表两端的列都获授权的完整外键 |
 | `select_rows` | 传 `table`，可选 `columns`、`where`、`orderBy` 和 `limit`。等值过滤中的 `null` 表示 `IS NULL` |
 | `mysql_explain` | MySQL、MariaDB、SQLite、PostgreSQL 支持结构化和原生查询计划。ClickHouse 仅支持原生查询计划 |
-| `mysql_select_raw_sql` | 六种 SQL 源共用的单条只读 `SELECT`，默认关闭，同源同库复用会话授权 |
+| `mysql_select_raw_sql` | 六种 SQL 源共用的单条只读 `SELECT`，默认关闭，启用后无需确认 |
 
 ### 一次读取结构和注释
 
@@ -114,7 +114,7 @@ MySQL 和 MariaDB 保留旧工具名和原有返回格式。白名单按实际�
 
 ### 原生 SQL 预估计划
 
-在[MCP 只读源](CONFIGURATION.md#共用原生只读查询)上，确认 `enabledTools` 同时包含 `mysql_explain` 和 `mysql_select_raw_sql`。传入单条受支持的 `SELECT`，也可以粘贴带 `EXPLAIN` 的语句。预估计划与原生 SQL 共用会话授权。拒绝写语句和多语句。Oracle 的 [EXPLAIN PLAN](https://docs.oracle.com/en/database/oracle/oracle-database/19/sqlrf/EXPLAIN-PLAN.html) 会将计划写入表，因此未开放。
+在[MCP 只读源](CONFIGURATION.md#共用原生只读查询)上，确认 `enabledTools` 同时包含 `mysql_explain` 和 `mysql_select_raw_sql`。传入单条受支持的 `SELECT`，也可以粘贴带 `EXPLAIN` 的语句。拒绝写语句和多语句。Oracle 的 [EXPLAIN PLAN](https://docs.oracle.com/en/database/oracle/oracle-database/19/sqlrf/EXPLAIN-PLAN.html) 会将计划写入表，因此未开放。
 
 | 引擎 | `format` 可选值，首项为默认值 | 可直接粘贴的前缀示例 |
 | --- | --- | --- |
@@ -151,9 +151,7 @@ MySQL 和 MariaDB 保留旧工具名和原有返回格式。白名单按实际�
 }
 ```
 
-**每次都须用户单独勾选确认**，包括重复调用和并发请求。表单展示数据源、数据库和代入参数的完整 SQL。未勾选、拒绝、取消、60 秒超时或客户端不支持表单时均不执行。本次确认不会授予后续读取权限。
-
-确认后会在只读事务中实际执行单条非锁定 `SELECT`，保留原查询的 `LIMIT`，不会自动给无限制查询加上限。大查询可能消耗较多资源。请在 `rows[0].EXPLAIN` 查看实际耗时和行数。仅需估算时使用普通 `EXPLAIN`。
+MySQL 无需确认就会在只读事务中实际执行单条非锁定 `SELECT`，保留原查询的 `LIMIT`，不会自动给无限制查询加上限。大查询可能消耗较多资源。请在 `rows[0].EXPLAIN` 查看实际耗时和行数。仅需估算时使用普通 `EXPLAIN`。
 
 ### 原生只读 SQL
 
@@ -182,11 +180,11 @@ MySQL 和 MariaDB 保留旧工具名和原有返回格式。白名单按实际�
 
 六种 SQL 引擎支持单条只读查询，包括子查询、`UNION`、`CASE` 和常用内置函数。MySQL、MariaDB、SQLite 和 PostgreSQL 还支持 `WITH`。MySQL 可用 `EXISTS`、派生表、JSON 提取、时间运算、窗口排序和索引选择。嵌套引用同样检查授权。写语句、多语句、注释、优化器提示、未知函数、锁定读和 `INTO` 会被拒绝。
 
-首次请求须在 60 秒内通过 MCP 表单确认。后续原生只读请求在同一会话、同源同库内复用授权。切源、换库或配置变化后重新确认，跨库 SQL 逐次确认。长请求只展示摘要。选源和写入审批独立，详见[会话授权规则](CONFIGURATION.md#共用原生只读查询)。
+[授权范围内的原生查询](CONFIGURATION.md#共用原生只读查询)无需确认，包括跨库 SQL。写入审批独立执行。
 
 ## 原生只读查询
 
-以下五个工具使用 `access.rawQuery`。仅在专用只读源设置 `"access": {"rawQuery": true, "readScope": "database"}`，省略 `writes`。服务逐次校验参数，同源同库复用本会话的只读授权。返回结果仍受行数、字节、超时和脱敏配置限制。
+以下五个工具使用 `access.rawQuery`。仅在专用只读源设置 `"access": {"rawQuery": true, "readScope": "database"}`，省略 `writes`。服务逐次校验参数，授权范围内的读取无需确认。返回结果仍受行数、字节、超时和脱敏配置限制。
 
 | 工具 | 参数范围 |
 | --- | --- |

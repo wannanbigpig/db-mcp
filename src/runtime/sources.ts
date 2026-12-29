@@ -212,7 +212,7 @@ export class SourceRegistry {
       for (const [id, entry] of previous) {
         if (next.get(id) !== entry) this.revoke(entry, new SafeError('SCOPE_DENIED'));
       }
-      // Even a change that keeps the connection ends session approvals for queued reads.
+      // Even a change that keeps the connection cancels queued native reads.
       previousConfig.abort(new SafeError('REQUEST_CANCELLED'));
       for (const entry of reschedule) this.updateIdle(entry);
     } finally {

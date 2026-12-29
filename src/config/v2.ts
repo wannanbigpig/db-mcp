@@ -127,7 +127,7 @@ const mysql = z.object({
     excludeTables: z.record(mysqlDatabase, z.array(identifier).max(128)).optional() }).strict().optional(),
   access: readAccess({ tables: z.array(identifier).max(128).default([]),
     columns: z.record(z.string(), z.array(identifier).min(1).max(128)).default({}),
-    rawSql: z.boolean().default(false).describe('Enable user-approved read-only SQL on a dedicated reader.'), allowedTools: tools }).prefault({}),
+    rawSql: z.boolean().default(false).describe('Enable read-only SQL without confirmation on a dedicated reader.'), allowedTools: tools }).prefault({}),
 }).strict();
 const mariadb = mysql.extend({ engine: z.literal('mariadb') });
 const fixedDatabase = {
@@ -143,7 +143,7 @@ const sqlite = z.object({
     excludeTables: z.object({ main: z.array(identifier).max(128).optional() }).strict().optional(),
   }).strict().optional(),
 }).strict();
-const rawQuery = z.boolean().optional().describe('Opt into approved native reads on a dedicated database-scope reader.');
+const rawQuery = z.boolean().optional().describe('Enable native reads without confirmation on a dedicated database-scope reader.');
 const elasticIndex = z.string().regex(elasticIndexPattern);
 const elasticsearch = z.object({
   ...base, ...fixedDatabase, engine: z.literal('elasticsearch'), host: sshHost, port: integer(65535, 9200),

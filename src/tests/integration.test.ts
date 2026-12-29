@@ -130,18 +130,13 @@ test('isolated real databases: TLS, native read-only grants, scopes, bounded dat
         { ...base, id: 'redis', engine: 'redis', host: 'localhost', port: redisPort, username: 'reader', passwordRef: 'env:' + envNames[1], access: { keyPrefixes: ['tenant1:'], allowKeyspaceScan: true } },
         { ...base, id: 'mongo', engine: 'mongodb', database: 'test', connectionStringRef: 'env:' + envNames[2], access: { collections: ['reports'], fields: { reports: ['id', 'name'] } } },
       ] });
-      await t.test('approved native Redis reads and MongoDB queries over TLS', async () => {
+      await t.test('native Redis reads and MongoDB queries over TLS', async () => {
         const sources = config.sources.slice(1).map(source => ({ ...source, access: { rawQuery: true }, masking: {} }));
         const target = new SourceRegistry(parseV2Config({ ...config, sources }), createAdapterFactory());
         const dispatcher = new Dispatcher(target);
         let approvals = 0;
         const run = async (tool: string, args: object) => {
-          const reply = await dispatcher.call(tool, args, undefined, async (message, _, __, kind) => {
-            assert.equal(kind, 'native_read');
-            assert.ok(message.includes(tool));
-            approvals++;
-            return 'accept';
-          });
+          const reply = await dispatcher.call(tool, args, undefined, async () => { approvals++; return 'decline'; });
           assert.ok(!reply.isError, reply.content[0].text);
           return JSON.parse(reply.content[0].text).rows;
         };
@@ -162,7 +157,7 @@ test('isolated real databases: TLS, native read-only grants, scopes, bounded dat
             { $match: { $or: [{ id: 1 }, { id: 2 }] } }, { $group: { _id: null, total: { $sum: '$id' } } },
           ] });
           assert.deepEqual(grouped, [{ _id: null, total: { $numberInt: '3' } }]);
-          assert.equal(approvals, 8);
+          assert.equal(approvals, 0);
         } finally { await target.close(); }
       });
       await t.test('opt-in masking, concurrent catalog pages and read-only probes over TLS', async () => {
@@ -524,30 +519,29 @@ test('isolated real databases: TLS, native read-only grants, scopes, bounded dat
         const args = { sourceId: original.id, sql, params: ['fixture'] };
         try {
           const application = new Dispatcher(target);
-          const previews: string[] = [];
+          let prompts = 0;
           for (const format of ['TRADITIONAL', 'JSON', 'TREE']) {
-            const result = await application.call('mysql_explain', { ...args, format }, undefined, async message => {
-              previews.push(JSON.parse(message.slice(message.indexOf('\n') + 1)).sql);
-              return 'accept';
+            const result = await application.call('mysql_explain', { ...args, format }, undefined, async () => {
+              prompts++;
+              return 'decline';
             });
             assert.equal(result.isError, undefined, result.content[0].text);
             const { rows, truncated } = JSON.parse(result.content[0].text);
             assert.equal(truncated, false);
-            assert.equal(previews.at(-1), 'EXPLAIN FORMAT=' + format + ' ' + sql.replace('?', "'fixture'"));
             if (format === 'TRADITIONAL') assert.deepEqual(rows.map((row: { table: string }) => row.table).sort(), ['a', 'm']);
             if (format === 'JSON') assert.ok(JSON.parse(rows[0].EXPLAIN).query_block);
             if (format === 'TREE') assert.match(rows[0].EXPLAIN, /-> Limit: 1/);
           }
-          assert.equal(previews.length, 3);
+          assert.equal(prompts, 0);
           const denied = await application.call('mysql_select_raw_sql', args);
           assert.equal(JSON.parse(denied.content[0].text).error.details.reason, 'unsupported_sql');
           const read = await application.call('mysql_select_raw_sql',
-            { ...args, sql: sql.split(' FOR UPDATE')[0] }, undefined, async () => 'accept');
+            { ...args, sql: sql.split(' FOR UPDATE')[0] });
           assert.equal(JSON.parse(read.content[0].text).rows?.[0]?.attachment_id, 1, read.content[0].text);
           const pasted = await application.call('mysql_explain', {
             sourceId: original.id, sql: 'explain format=tree WITH candidates AS (SELECT seq, ROW_NUMBER() OVER ' +
               '(ORDER BY next_attempt) AS n FROM wecom_archive_attachments) SELECT seq FROM candidates WHERE n = 1',
-          }, undefined, async () => 'accept');
+          });
           assert.match(JSON.parse(pasted.content[0].text).rows[0].EXPLAIN, /row_number/i);
         } finally { await target.close(); }
       });
@@ -606,11 +600,8 @@ test('isolated real databases: TLS, native read-only grants, scopes, bounded dat
           const audit: string[] = [];
           const application = new Dispatcher(target, event => audit.push(JSON.stringify(event)));
           const tool = 'mysql_select_raw_sql';
-          const approvals: Array<{ message: string; kind?: string }> = [];
-          const approve = async (message: string, _signal: AbortSignal, _timeoutMs: number, kind?: string) => {
-            approvals.push({ message, kind });
-            return 'accept' as const;
-          };
+          let approvals = 0;
+          const approve = async () => { approvals++; return 'decline' as const; };
           const checkResult = (result: Awaited<ReturnType<Dispatcher['call']>>, code?: string, reason?: string) => {
             const { text } = result.content[0];
             for (const sensitive of [secret, privateValue, privateParameter]) assert.ok(!text.includes(sensitive));
@@ -622,14 +613,6 @@ test('isolated real databases: TLS, native read-only grants, scopes, bounded dat
           };
           const run = async (name: string, args: Record<string, unknown>, code?: string, reason?: string) =>
             checkResult(await application.call(name, args, undefined, approve), code, reason);
-          const checkApproval = (expected: { sourceId: string; database: string; sql: string }) => {
-            const approval = approvals.at(-1)!;
-            assert.equal(approval.kind, 'mysql_sql');
-            const separator = approval.message.indexOf('\n');
-            assert.ok(separator > 0);
-            assert.deepEqual(JSON.parse(approval.message.slice(separator + 1)), expected);
-          };
-
           assert.equal(dispatcher.tools().some(item => item.name === tool), false);
           assert.equal(application.tools().find(item => item.name === tool)?.annotations?.readOnlyHint, true);
           const { sources } = await run('list_sources', {});
@@ -637,35 +620,17 @@ test('isolated real databases: TLS, native read-only grants, scopes, bounded dat
           assert.equal(readerSource.databaseScope, 'visible');
           assert.ok(readerSource.enabledTools.includes(tool));
           assert.ok(!sources.find((source: { id: string }) => source.id === original.id).enabledTools.includes(tool));
-          assert.equal(approvals.length, 0);
 
           const sql = 'SELECT g.label AS group_label, COUNT(e.id) AS total FROM native_sql_groups AS g ' +
             'JOIN native_sql_entries AS e ON e.group_id = g.id WHERE e.state = ? GROUP BY g.label ORDER BY g.label';
           const groupedArgs = { sourceId: reader, sql, params: ['ready'], limit: 10 };
           assert.equal(target.get(reader).status, 'disconnected');
-          for (const [decision, code] of [
-            [undefined, 'APPROVAL_UNAVAILABLE'], ['decline', 'APPROVAL_DENIED'], ['cancel', 'REQUEST_CANCELLED'],
-          ] as const) {
-            let prompted = 0;
-            const requestApproval = decision === undefined ? undefined : async () => {
-              prompted++;
-              assert.equal(target.get(reader).status, 'disconnected');
-              return decision;
-            };
-            checkResult(await application.call(tool, groupedArgs, undefined, requestApproval), code);
-            assert.equal(prompted, decision ? 1 : 0);
-            assert.equal(target.get(reader).status, 'disconnected');
-          }
-
-          const previousApprovals = approvals.length;
           const grouped = await run(tool, groupedArgs);
           assert.deepEqual(grouped.rows, [{ group_label: 'first', total: '3' }]);
           assert.equal(grouped.truncated, true);
           assert.equal(grouped.reason, 'row_limit');
-          const groupedApprovalSql = sql.replace('e.state = ?', "e.state = 'ready'") + ' LIMIT 1';
-          checkApproval({ sourceId: reader, database: 'test', sql: groupedApprovalSql });
+          const expandedSql = sql.replace('e.state = ?', "e.state = 'ready'") + ' LIMIT 1';
           assert.deepEqual(await run(tool, groupedArgs), grouped);
-          assert.equal(approvals.length, previousApprovals + 2);
           const next = await run(tool, { sourceId: reader, sql: sql + ' LIMIT 1 OFFSET 1', params: ['ready'] });
           assert.deepEqual(next.rows, [{ group_label: 'second', total: '1' }]);
           assert.deepEqual((await run(tool, { sourceId: reader, sql, params: [privateParameter] })).rows, []);
@@ -673,13 +638,9 @@ test('isolated real databases: TLS, native read-only grants, scopes, bounded dat
           const literals = await run(tool, { sourceId: reader, sql: "SELECT '?' AS marker, ? AS bound_text, ? AS bound_order",
             params: ["it's ready?", 'done'] });
           assert.deepEqual(literals.rows, [{ marker: '?', bound_text: "it's ready?", bound_order: 'done' }]);
-          checkApproval({ sourceId: reader, database: 'test',
-            sql: "SELECT '?' AS marker, 'it''s ready?' AS bound_text, 'done' AS bound_order LIMIT 1" });
-
           const selectEntries = 'SELECT label FROM entries';
           const other = await run(tool, { sourceId: reader, database: 'native_sql_other', sql: selectEntries });
           assert.deepEqual(other.rows, [{ label: 'native_sql_other' }]);
-          checkApproval({ sourceId: reader, database: 'native_sql_other', sql: selectEntries + ' LIMIT 1' });
           const joined = await run(tool, { sourceId: reader,
             sql: 'SELECT g.label AS group_label, e.label AS other_label FROM test.native_sql_groups AS g ' +
               'JOIN native_sql_other.entries AS e ON e.id = g.id' });
@@ -701,17 +662,13 @@ test('isolated real databases: TLS, native read-only grants, scopes, bounded dat
             finally { await mysqlAdmin!.query('SET GLOBAL partial_revokes = ' + previousPartialRevokes); }
           }
 
-          const approvalCountBeforeExcluded = approvals.length;
           await run(tool, { sourceId: reader, database: 'native_sql_excluded', sql: selectEntries }, 'SCOPE_DENIED', 'database_denied');
           await run(tool, { sourceId: reader, sql: 'SELECT label FROM `native_sql_excluded`.entries' }, 'SCOPE_DENIED', 'database_denied');
-          assert.equal(approvals.length, approvalCountBeforeExcluded);
           await run(tool, { sourceId: reader, database: 'native_sql_ungranted', sql: selectEntries }, 'SCOPE_DENIED', 'database_denied');
 
-          const approvalCountBeforeOldRead = approvals.length;
           const oldRead = { sourceId: original.id, table: 'reports', columns: ['id', 'name'], where: { id: 1 } };
           assert.deepEqual(await run('mysql_select', oldRead), { rows: [{ id: 1, name: 'hello' }], truncated: false });
           await run(tool, { sourceId: original.id, sql: 'SELECT id FROM reports' }, 'SCOPE_DENIED');
-          assert.equal(approvals.length, approvalCountBeforeOldRead);
 
           for (const denied of [
             'SELECT id FROM native_sql_private_entries', 'SELECT private_value FROM native_sql_entries',
@@ -720,7 +677,6 @@ test('isolated real databases: TLS, native read-only grants, scopes, bounded dat
             const rejected = await run(tool, { sourceId: reader, sql: denied }, 'SOURCE_UNAVAILABLE', 'query_rejected');
             assert.ok(!JSON.stringify(rejected).includes(denied));
           }
-          const approvalCountBeforeInvalidSql = approvals.length;
           for (const invalid of [
             'UPDATE native_sql_entries SET state = state WHERE id = 0',
             'INSERT INTO native_sql_groups (id, label) SELECT id, label FROM native_sql_groups WHERE id = 0',
@@ -730,7 +686,6 @@ test('isolated real databases: TLS, native read-only grants, scopes, bounded dat
           ]) {
             await run(tool, { sourceId: reader, sql: invalid }, 'INVALID_ARGUMENT', 'unsupported_sql');
           }
-          assert.equal(approvals.length, approvalCountBeforeInvalidSql);
           await run(tool, { sourceId: reader, sql: 'SELECT id AS duplicate_label, id AS duplicate_label FROM native_sql_entries' },
             'INVALID_ARGUMENT', 'duplicate_result_columns');
           for (const { username: sourceId } of mixedAccounts) {
@@ -739,10 +694,8 @@ test('isolated real databases: TLS, native read-only grants, scopes, bounded dat
             const locking = query + ' LIMIT 1 FOR UPDATE SKIP LOCKED';
             const plan = await run('mysql_explain', { sourceId, sql: locking });
             assert.equal(plan.rows[0].table, 'native_sql_groups');
-            checkApproval({ sourceId, database: 'test', sql: 'EXPLAIN FORMAT=TRADITIONAL ' + locking });
           }
           const sourceId = 'native_sql_dml';
-          const beforeWrites = approvals.length;
           for (const sql of [
             "INSERT INTO native_sql_groups VALUES (3, 'new')", "UPDATE native_sql_groups SET label = 'changed'",
             'DELETE FROM native_sql_groups', 'SELECT 1; DELETE FROM native_sql_groups',
@@ -752,15 +705,15 @@ test('isolated real databases: TLS, native read-only grants, scopes, bounded dat
           }
           await run(tool, { sourceId, sql: 'SELECT id FROM native_sql_groups FOR UPDATE' }, 'INVALID_ARGUMENT', 'unsupported_sql');
           await run(tool, { sourceId, sql: 'EXPLAIN ANALYZE SELECT id FROM native_sql_groups' }, 'INVALID_ARGUMENT', 'unsupported_sql');
-          assert.equal(approvals.length, beforeWrites);
           for (const name of [tool, 'mysql_explain']) {
             const input = { sourceId, sql: 'SELECT id FROM native_sql_groups' };
-            checkResult(await application.call(name, input, undefined, async () => 'decline'), 'APPROVAL_DENIED');
+            assert.ok((await run(name, input)).rows.length);
             await run(name, { sourceId, sql: 'SELECT id FROM native_sql_private_entries' }, 'SOURCE_UNAVAILABLE', 'query_rejected');
           }
           const [unchanged] = await mysqlAdmin!.query('SELECT id, label FROM test.native_sql_groups ORDER BY id');
           assert.deepEqual(unchanged, [{ id: 1, label: 'first' }, { id: 2, label: 'second' }]);
-          const sensitiveAuditValues = [secret, privateValue, privateParameter, sql, groupedApprovalSql, ...mixedAccounts.map(account => account.grant)];
+          assert.equal(approvals, 0);
+          const sensitiveAuditValues = [secret, privateValue, privateParameter, sql, expandedSql, ...mixedAccounts.map(account => account.grant)];
           assert.ok(audit.every(event => sensitiveAuditValues.every(value => !event.includes(value))));
         } finally { await target.close(); }
       });
@@ -1053,18 +1006,11 @@ test('isolated real databases: TLS, native read-only grants, scopes, bounded dat
           const client = new Client({ name: 'db-mcp-native-ro-test', version: '1.0.0' }, { capabilities: sourceSelectionCapabilities });
           let sourceId: string;
           const approvals: string[] = [];
-          const analysisPrompts: string[] = [];
-          let approveAnalysis: boolean | undefined;
           client.setRequestHandler(ElicitRequestSchema, async ({ params }) => {
             assert.equal(params.mode, 'form');
             const properties = params.requestedSchema.properties;
             if (properties.sourceId) return { action: 'accept', content: { sourceId } };
             assert.ok(properties.approved);
-            if (params.message.includes('EXPLAIN ANALYZE')) {
-              assert.match(properties.approved.title!, /仅允许本次 EXPLAIN ANALYZE/);
-              analysisPrompts.push(JSON.parse(params.message.slice(params.message.indexOf('\n') + 1)).sql);
-              return { action: 'accept', content: approveAnalysis === undefined ? {} : { approved: approveAnalysis } };
-            }
             approvals.push(sourceId);
             return { action: 'accept', content: { approved: true } };
           });
@@ -1080,7 +1026,7 @@ test('isolated real databases: TLS, native read-only grants, scopes, bounded dat
             };
             assert.equal((await call('server_runtime_status', {})).tier, 'read_only');
             const deny = async (tool: string, operation: string, args: Record<string, unknown>) => {
-              await t.test(`${tool} rejects ${operation} after read approval`, async () => {
+              await t.test(`${tool} rejects ${operation} after a native read`, async () => {
                 await call(tool, { sourceId, ...args }, true);
               });
             };
@@ -1104,26 +1050,18 @@ test('isolated real databases: TLS, native read-only grants, scopes, bounded dat
                 }
               };
               await read();
-              assert.equal(approvals.at(-1), sourceId);
               if (source.engine === 'mysql') {
                 const update = "UPDATE app_ro_reports SET name = 'changed' WHERE id = 1";
                 await deny('mysql_select_raw_sql', 'INSERT', { sql: "INSERT INTO app_ro_reports VALUES (2, 'new')" });
                 await deny('mysql_select_raw_sql', 'UPDATE', { sql: update });
                 await deny('mysql_select_raw_sql', 'DELETE', { sql: 'DELETE FROM app_ro_reports WHERE id = 1' });
                 await deny('mysql_explain', 'UPDATE', { sql: update });
-                await t.test('MySQL EXPLAIN ANALYZE requires a checked box every time and returns actual timing', async () => {
+                await t.test('MySQL EXPLAIN ANALYZE returns actual timing without approval', async () => {
                   const sql = 'EXPLAIN ANALYZE SELECT id FROM app_ro_reports WHERE id >= ?';
-                  for (approveAnalysis of [undefined, false, true, true, false]) {
-                    const result = await client.callTool({ name: 'mysql_explain', arguments: { sourceId, sql, params: [1] } });
-                    const body = JSON.parse((result.content as Array<{ text: string }>)[0].text);
-                    if (approveAnalysis) {
-                      assert.ok(!result.isError);
-                      assert.match(body.rows[0].EXPLAIN, /actual time=.*rows=1 loops=1/);
-                    } else {
-                      assert.equal(body.error.code, 'APPROVAL_DENIED');
-                    }
+                  for (let i = 0; i < 2; i++) {
+                    const body = await call('mysql_explain', { sourceId, sql, params: [1] });
+                    assert.match(body.rows[0].EXPLAIN, /actual time=.*rows=1 loops=1/);
                   }
-                  assert.deepEqual(analysisPrompts, Array(5).fill(sql.replace('?', '1')));
                   await assertUnchanged();
                 });
               } else if (source.engine === 'redis') {
@@ -1140,7 +1078,7 @@ test('isolated real databases: TLS, native read-only grants, scopes, bounded dat
               }
               await read();
             }
-            assert.deepEqual(approvals, sources.map(source => source.id));
+            assert.deepEqual(approvals, []);
           } finally {
             await client.close(); await transport.close();
             await controlRedis.del(key);

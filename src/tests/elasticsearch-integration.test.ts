@@ -168,17 +168,16 @@ for (const mutual of [false, true]) test('isolated Elasticsearch: ' + (mutual ? 
       assert.deepEqual((await call('ping', {})).rows, [{ ok: true }]);
       assert.deepEqual((await call('list_indexes', {})).rows, [{ name: 'reports' }]);
       assert.deepEqual((await call('ping', {})).rows, [{ ok: true }]);
-      const approved: RequestApproval = async () => 'accept';
       const sql = await call('es_select_raw_sql', { index: 'reports',
-        sql: 'SELECT tag, amount FROM reports WHERE tag = ? LIMIT 10', params: ['second'] }, 'native', approved);
+        sql: 'SELECT tag, amount FROM reports WHERE tag = ? LIMIT 10', params: ['second'] }, 'native');
       assert.deepEqual(sql.rows, [{ tag: 'second', amount: 2 }], JSON.stringify(sql.error));
       const dsl = await call('es_query_dsl', { index: 'reports', fields: ['profile.name'],
-        query: { bool: { filter: [{ term: { tag: 'first' } }] } } }, 'native', approved);
+        query: { bool: { filter: [{ term: { tag: 'first' } }] } } }, 'native');
       assert.deepEqual(dsl.rows?.[0]._source, { profile: { name: '[REDACTED]' } }, JSON.stringify(dsl.error));
       const terms = await call('es_query_dsl', { index: 'reports', fields: ['tag'], query: { terms: { tag: ['first', 'second'] } },
-        orderBy: [{ field: 'amount', direction: 'asc' }] }, 'native', approved);
+        orderBy: [{ field: 'amount', direction: 'asc' }] }, 'native');
       assert.deepEqual(terms.rows?.map((row: { _source: { tag: string } }) => row._source.tag), ['second', 'first'], JSON.stringify(terms.error));
-      assert.equal((await call('es_query_dsl', { index: 'alias', query: { match_all: {} } }, 'native', approved)).error.code, 'SCOPE_DENIED');
+      assert.equal((await call('es_query_dsl', { index: 'alias', query: { match_all: {} } }, 'native')).error.code, 'SCOPE_DENIED');
       const first = await call('list_indexes', { limit: 1 }, 'reader');
       assert.deepEqual(first.rows, [{ name: 'logs' }]);
       assert.ok(first.nextCursor);

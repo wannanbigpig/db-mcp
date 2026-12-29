@@ -7,7 +7,7 @@ import type { SourceConfig } from '../config/v2.js';
 import { selectionFingerprint } from './config-reload.js';
 import type { SourceRegistry } from './sources.js';
 
-// Only the confirmed source is resumable. Read approvals and pending forms
+// Only the confirmed source is resumable. Write approvals and pending forms
 // belong to the live Dispatcher, even when the Codex thread is resumed.
 export class ConversationSelection {
   private readonly directory = path.join(homedir(), '.db-mcp-selections');

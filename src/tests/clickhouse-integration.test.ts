@@ -15,7 +15,7 @@ import { verifyTableDescription } from './helpers/table-description.js';
 const exec = promisify(execFile);
 const image = process.env.DB_MCP_CLICKHOUSE_TEST_IMAGE ?? 'clickhouse/clickhouse-server:25.8.33.6-alpine';
 
-test('isolated ClickHouse: metadata, precision and approved native reads',
+test('isolated ClickHouse: metadata, precision and native reads without approval',
   { skip: process.env.DB_MCP_DOCKER_TESTS !== '1', timeout: 180_000 }, async () => {
     const name = 'db-mcp-test-clickhouse-' + randomUUID().slice(0, 8);
     const password = 'test_' + randomUUID().replaceAll('-', '');
@@ -153,36 +153,22 @@ test('isolated ClickHouse: metadata, precision and approved native reads',
       assert.equal((await call('list_foreign_keys', table)).error.code, 'SCOPE_DENIED');
       assert.equal((await call('mysql_select_raw_sql', { sql: 'SELECT 1' })).error.code, 'SCOPE_DENIED');
 
-      const raw = async (sourceId: string, sql: string, params?: readonly unknown[], approve?: 'accept' | 'decline') => {
-        const reply = await dispatcher.call('mysql_select_raw_sql', { sourceId, sql, params }, undefined,
-          approve ? async message => {
-            assert.match(message, /clickhouse/i);
-            const preview = JSON.parse(message.slice(message.indexOf('\n') + 1));
-            assert.equal(preview.sourceId, sourceId);
-            assert.deepEqual(preview.params, params ?? []);
-            if (params?.length) assert.match(preview.sql, /\{p1:String\}/);
-            return approve;
-          } : undefined);
+      const raw = async (sourceId: string, sql: string, params?: readonly unknown[]) => {
+        const reply = await dispatcher.call('mysql_select_raw_sql', { sourceId, sql, params });
         return JSON.parse(reply.content[0].text);
       };
       const rawSql = 'SELECT id, amount FROM pg_reporting.native_items WHERE label = {p1:String}';
-      assert.equal((await raw('raw_reader', rawSql, ['exact-row'])).error.code, 'APPROVAL_UNAVAILABLE');
-      assert.equal((await raw('raw_reader', rawSql, ['exact-row'], 'decline')).error.code, 'APPROVAL_DENIED');
       assert.equal(registry.get('raw_reader').status, 'disconnected');
-      assert.deepEqual((await raw('raw_reader', rawSql, ['exact-row'], 'accept')).rows,
+      assert.deepEqual((await raw('raw_reader', rawSql, ['exact-row'])).rows,
         [{ id: '9007199254740993', amount: '123456789101112.1234' }]);
       const union = await dispatcher.call('mysql_select_raw_sql', {
         sourceId: 'raw_reader', sql: 'SELECT id FROM native_items UNION ALL SELECT id FROM reports LIMIT 1', limit: 1,
-      }, undefined, async message => {
-        const { sql } = JSON.parse(message.slice(message.indexOf('\n') + 1));
-        assert.match(sql, /^SELECT \* FROM \( .* UNION ALL .* LIMIT 1 \) LIMIT 1$/);
-        return 'accept';
       });
       assert.deepEqual(JSON.parse(union.content[0].text).rows, [{ id: '9007199254740993' }]);
       for (const format of ['PLAN', 'PIPELINE', 'AST', 'SYNTAX', 'ESTIMATE']) {
         const plan = await dispatcher.call('mysql_explain', {
           sourceId: 'raw_reader', sql: 'EXPLAIN ' + format + ' ' + rawSql, params: ['exact-row'],
-        }, undefined, async () => 'accept');
+        });
         assert.equal(plan.isError, undefined, format + ' ' + plan.content[0].text);
         assert.ok(JSON.parse(plan.content[0].text).rows.length, format);
       }
@@ -207,16 +193,16 @@ test('isolated ClickHouse: metadata, precision and approved native reads',
       ];
       assert.deepEqual((await call('select_rows', { table: 'measures', columns: ['reading', 'f', 'label'],
         orderBy: [{ field: 'id', direction: 'asc' }] }, 'raw_reader')).rows, values);
-      assert.deepEqual((await raw('raw_reader', 'SELECT reading, f, label FROM measures ORDER BY id', [], 'accept')).rows, values);
+      assert.deepEqual((await raw('raw_reader', 'SELECT reading, f, label FROM measures ORDER BY id', [])).rows, values);
       for (const user of ['raw_writer', 'raw_role']) {
-        assert.deepEqual((await raw(user, 'SELECT id FROM pg_reporting.native_items', [], 'accept')).rows, [{ id: '9007199254740993' }]);
+        assert.deepEqual((await raw(user, 'SELECT id FROM pg_reporting.native_items', [])).rows, [{ id: '9007199254740993' }]);
       }
-      assert.equal((await raw('raw_writer', 'INSERT INTO native_items (id) VALUES (1)', [], 'accept')).error.code, 'INVALID_ARGUMENT');
-      assert.equal((await raw('raw_column', 'SELECT id FROM pg_reporting.native_items', [], 'accept')).error.code, 'SCOPE_DENIED');
+      assert.equal((await raw('raw_writer', 'INSERT INTO native_items (id) VALUES (1)', [])).error.code, 'INVALID_ARGUMENT');
+      assert.equal((await raw('raw_column', 'SELECT id FROM pg_reporting.native_items', [])).error.code, 'SCOPE_DENIED');
       for (const object of ['delayed', 'native_alias', 'native_file', 'native_policy']) {
-        assert.equal((await raw('raw_reader', 'SELECT id FROM pg_reporting.' + object, [], 'accept')).error.code, 'SCOPE_DENIED');
+        assert.equal((await raw('raw_reader', 'SELECT id FROM pg_reporting.' + object, [])).error.code, 'SCOPE_DENIED');
       }
-      assert.equal((await raw('raw_reader', 'SELECT id, id FROM pg_reporting.native_items', [], 'accept')).error.code, 'INVALID_ARGUMENT');
+      assert.equal((await raw('raw_reader', 'SELECT id, id FROM pg_reporting.native_items', [])).error.code, 'INVALID_ARGUMENT');
 
       const controller = new AbortController();
       const pending = call('select_rows', { table: 'delayed' }, 'wide', controller.signal);

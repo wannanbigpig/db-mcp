@@ -137,7 +137,7 @@ async function seedPostgres(admin: pg.Client, secret: string): Promise<void> {
 type Input = Record<string, unknown>;
 type ReadResult = { rows: Input[]; truncated: boolean; reason?: string; nextCursor?: string; error?: { details?: { reason?: string } } };
 
-test('isolated MySQL and PostgreSQL: shared relational tools, native approvals, compatibility and cancellation',
+test('isolated MySQL and PostgreSQL: shared relational tools, native reads, compatibility and cancellation',
   { skip: process.env.DB_MCP_DOCKER_TESTS !== '1', timeout: 360000 }, async t => {
     const dir = await mkdtemp(path.join(tmpdir(), 'db-mcp-relational-'));
     const names = ['mysql', 'pg'].map(engine => 'db-mcp-test-relational-' + engine + '-' + randomUUID().slice(0, 8));
@@ -205,14 +205,13 @@ test('isolated MySQL and PostgreSQL: shared relational tools, native approvals, 
       transport = new StdioClientTransport({ command: process.execPath, args: [path.resolve('dist/index.js'), '--config', filename],
         env: { DB_MCP_RELATIONAL_TEST_PASSWORD: secret }, stderr: 'pipe' });
       let selected: unknown;
-      let approveSql = true;
-      const approvals: Array<{ sourceId: string; sql: string }> = [];
+      let approvals = 0;
       client.setRequestHandler(ElicitRequestSchema, async ({ params }) => {
         assert.equal(params.mode, 'form');
         if (params.mode !== 'form') throw new Error('Expected an elicitation form');
         if (Object.hasOwn(params.requestedSchema.properties, 'approved')) {
-          approvals.push(JSON.parse(params.message.slice(params.message.indexOf('\n') + 1)));
-          return { action: 'accept', content: { approved: approveSql } };
+          approvals++;
+          return { action: 'decline' };
         }
         assert.equal(typeof selected, 'string');
         return { action: 'accept', content: { sourceId: selected as string } };
@@ -408,16 +407,14 @@ test('isolated MySQL and PostgreSQL: shared relational tools, native approvals, 
         }
       });
 
-      await t.test('native SQL and plans share approval until switching sources and preserve native privileges', async () => {
+      await t.test('native SQL and plans skip approval across sources and preserve native privileges', async () => {
         const cte = 'WITH selected AS (SELECT id, label FROM reports WHERE id IN (SELECT id FROM reports WHERE id = $1)) ' +
           'SELECT UPPER(label) AS title FROM selected';
         const inputPg = { sourceId: 'pg_raw', schema: 'public', sql: cte, params: [1] };
         assert.deepEqual((await call('mysql_select_raw_sql', inputPg)).rows, [{ title: "O'NEIL" }]);
-        const count = approvals.length;
         const plan = await call('mysql_explain', { ...inputPg, sql: 'EXPLAIN (VERBOSE, FORMAT JSON) ' + cte });
         assert.ok(JSON.parse(String(plan.rows[0]['QUERY PLAN']))[0].Plan);
-        assert.match(approvals.at(-1)!.sql, /id = 1/);
-        assert.equal(approvals.length, count);
+        assert.equal(approvals, 0);
         for (const [format, signature] of [['TEXT', /cost=/], ['YAML', /Plan:/], ['XML', /<explain\b/]] as const) {
           const { rows } = await call('mysql_explain', { ...inputPg, format });
           assert.match(String(rows[0]['QUERY PLAN']), signature, format);
@@ -431,27 +428,19 @@ test('isolated MySQL and PostgreSQL: shared relational tools, native approvals, 
         ]) {
           const sourceArgs = sourceId === 'pg_raw' ? { sourceId, schema: 'public' } : { sourceId };
           const input = { ...sourceArgs, sql: `SELECT id, label FROM reports WHERE label = ${placeholder}`, params: ["O'Neil"] };
-          const previous = approvals.length;
-          approveSql = false;
-          await call('mysql_select_raw_sql', input, 'APPROVAL_DENIED');
-          approveSql = true;
           for (let index = 0; index < 2; index++) {
             assert.deepEqual((await call('mysql_select_raw_sql', input)).rows, [{ id: 1, label: "O'Neil" }]);
           }
-          assert.equal(approvals.length, previous + 2);
-          assert.deepEqual(approvals.slice(previous).map(item => item.sourceId), [sourceId, sourceId]);
-          for (const item of approvals.slice(previous)) assert.ok(item.sql.includes("'O''Neil'"), item.sql);
           await call('mysql_select_raw_sql', { ...sourceArgs, sql: unauthorizedSql }, 'SOURCE_UNAVAILABLE');
         }
         const mixed = { sourceId: 'pg_writer_readonly', sql: 'SELECT id FROM reports WHERE id = 1' };
         assert.deepEqual((await call('mysql_select_raw_sql', mixed)).rows, [{ id: 1 }]);
         assert.ok((await call('mysql_explain', mixed)).rows[0]['QUERY PLAN']);
-        const previous = approvals.length;
         await call('mysql_select_raw_sql', { ...mixed, sql: 'UPDATE reports SET id = 9' }, 'INVALID_ARGUMENT');
         await call('mysql_select_raw_sql', { sourceId: 'pg_raw', sql: 'SELECT id FROM restricted.reports' }, 'INVALID_ARGUMENT');
         await call('mysql_select_raw_sql', { sourceId: 'pg_raw', schema: 'restricted', sql: 'SELECT id FROM reports' }, 'SCOPE_DENIED');
         await call('mysql_select_raw_sql', { sourceId: 'pg_default', sql: 'SELECT id FROM reports' }, 'SCOPE_DENIED');
-        assert.equal(approvals.length, previous);
+        assert.equal(approvals, 0);
       });
 
       await t.test('MySQL and PostgreSQL mask structured and native results across idle health checks and reconnects', async () => {

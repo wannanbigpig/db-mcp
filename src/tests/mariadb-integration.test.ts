@@ -172,15 +172,11 @@ test('isolated MariaDB: shared tools, TLS/SSH, native grants and versioned write
         assert.equal(ssh!.authAttempts(), 0);
       });
 
-      await t.test('TLS via SSH, quoted parameters, user confirmations and direct read grants', async () => {
+      await t.test('TLS via SSH, quoted parameters, unprompted native reads and direct read grants', async () => {
         const raw = { sourceId: 'via_ssh', sql: 'SELECT payload FROM items WHERE label = ?', params: ["O'Neil"] };
-        approve = false;
-        await call('mysql_select_raw_sql', raw, 'APPROVAL_DENIED');
-        assert.equal(ssh!.authAttempts(), 0);
-        approve = true;
         assert.deepEqual((await call('mysql_select_raw_sql', raw)).rows, [{ payload: '{"id":9007199254740993}' }]);
         assert.ok(ssh!.authAttempts() > 0);
-        assert.match(String(prompts.at(-1)?.sql), /'O''Neil'/);
+        assert.equal(prompts.length, 0);
         assert.equal((await call('mysql_explain', raw)).rows[0].table, 'items');
         const plan = await call('mysql_explain', { ...raw, sql: 'EXPLAIN FORMAT=JSON ' + raw.sql });
         // MariaDB can use SQL-style escaping for apostrophes inside attached_condition.

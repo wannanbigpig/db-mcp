@@ -192,7 +192,7 @@ test('a read keeps its lease through the last permission check while another sou
   assert.deepEqual(parse(result).rows, [{ id: 42 }]);
 });
 
-test('neither a stale source selection nor an approved SQL statement authorizes a replacement', async t => {
+test('a stale selection cannot authorize a replacement and native reads recheck access', async t => {
   const sql = { ...mysql, access: { rawSql: true } };
   const { api, save, list, connected } = await fixture(t, [sql, stable]);
   const changed = { ...sql, database: 'other' };
@@ -202,8 +202,8 @@ test('neither a stale source selection nor an approved SQL statement authorizes 
   });
   assert.equal(parse(choice).error.code, 'SOURCE_SELECTION_REQUIRED');
   assert.equal((await list()).selectedSourceId, undefined);
-  const result = await api.call('mysql_select_raw_sql', { sourceId: 'sales', sql: 'SELECT id FROM items' },
-    undefined, async () => { await save([mysql, stable]); return 'accept'; }, async () => 'sales');
+  await save([mysql, stable]);
+  const result = await api.call('mysql_select_raw_sql', { sourceId: 'sales', database: 'shop', sql: 'SELECT id FROM items' });
   assert.equal(parse(result).error.code, 'SCOPE_DENIED');
   assert.equal((await list()).selectedSourceId, undefined);
   assert.deepEqual(connected, []);

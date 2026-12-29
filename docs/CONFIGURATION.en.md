@@ -18,7 +18,7 @@ A single `config.json` describes one MCP server and its data sources. Start with
 Use Node.js 22 or later and npm. [SQLite](#sqlite) has additional Node.js version requirements. In an interactive macOS or Linux terminal, run the Chinese-language wizard.
 
 ```bash
-npx --yes @wannanbigpig/db-mcp@4.7.0 --setup
+npx --yes @wannanbigpig/db-mcp@4.8.0 --setup
 ```
 
 1. Select `1` MySQL, `2` Redis, `3` MongoDB, `4` PostgreSQL, `5` Oracle, `6` ClickHouse, `7` SQLite, `8` MariaDB or `9` Elasticsearch.
@@ -75,12 +75,12 @@ The file must be a regular file of at most 1 MiB. Unknown properties on supporte
 Run the check in the same environment as the MCP server, with all referenced variables available.
 
 ```bash
-npx --yes @wannanbigpig/db-mcp@4.7.0 --config /absolute/path/db-mcp/config.json --check
+npx --yes @wannanbigpig/db-mcp@4.8.0 --config /absolute/path/db-mcp/config.json --check
 ```
 
 `CONFIG_VALID` on stderr means that configuration, references, connection URI syntax and certificate/key pairing passed offline checks. The summary reports the effective tools, access and connection mode for each source. The check opens no database or SSH connection. It cannot confirm native grants, server TLS handshakes, the existence of a working SQLite database or the availability of a write journal.
 
-For editor completion, run `npx --yes @wannanbigpig/db-mcp@4.7.0 --print-config-schema`. The generated schema describes the input shape. Use `--check` for policies involving multiple fields and credential validation.
+For editor completion, run `npx --yes @wannanbigpig/db-mcp@4.8.0 --print-config-schema`. The generated schema describes the input shape. Use `--check` for policies involving multiple fields and credential validation.
 
 ## Connect an MCP client
 
@@ -93,7 +93,7 @@ The default transport is stdio. Merge only the `db-mcp` entry into the client's 
   "mcpServers": {
     "db-mcp": {
       "command": "npx",
-      "args": ["--yes", "@wannanbigpig/db-mcp@4.7.0", "--config", "/absolute/path/db-mcp/config.json"]
+      "args": ["--yes", "@wannanbigpig/db-mcp@4.8.0", "--config", "/absolute/path/db-mcp/config.json"]
     }
   }
 }
@@ -108,15 +108,17 @@ In `~/.codex/config.toml`, use the same executable and arguments. Include `env_v
 ```toml
 [mcp_servers.db-mcp]
 command = "npx"
-args = ["--yes", "@wannanbigpig/db-mcp@4.7.0", "--config", "/absolute/path/db-mcp/config.json"]
+args = ["--yes", "@wannanbigpig/db-mcp@4.8.0", "--config", "/absolute/path/db-mcp/config.json"]
 env_vars = ["DB_MCP_REPORTS_PASSWORD"]
 ```
 
 If a GUI cannot find the launcher, use the path returned by `command -v npx` or `command -v node`. Restart the MCP client after changing the launcher or environment. See [Codex MCP documentation](https://learn.chatgpt.com/docs/extend/mcp?surface=cli).
 
-Call `list_sources` and reuse `selectedSourceId` when available. With multiple sources, confirm the first choice through `select_source`. Accessing another source prompts again. To switch explicitly, pass `{"switchSource":true}`. An incomplete form pauses automatic prompts and preserves the previous selection. Then [test the connection](#connectivity-checks-and-idle-connections).
+Pass the chosen `sourceId` and `database` directly, including on first use and when switching. For the default database or tools without a database argument, call `select_source` with `{"sourceId":"orders"}` to select a known source without a form. Only the source is remembered. Supply any non-default database on each applicable call.
 
-When Codex supplies `_meta.threadId` over stdio, a resumed thread can reuse its confirmed source. On systems with file ownership checks, `~/.db-mcp-selections/` stores the source ID and a fingerprint per configuration path and thread. A new conversation, changed connection settings or rotated credentials require confirmation. Native read and write approvals are never restored. If private storage is unavailable, the selection stays in memory. HTTP and clients without a thread ID still use MCP sessions and can reopen the form with `select_source {}`.
+If the target is unclear, reuse `list_sources.selectedSourceId` or the only available source. If multiple choices remain, call `select_source {}` to ask the user. An incomplete form pauses automatic prompts and preserves the previous selection. Pass `{"switchSource":true}` to reopen it on request. Then [test the connection](#connectivity-checks-and-idle-connections).
+
+When Codex supplies `_meta.threadId` over stdio, a resumed thread can reuse its confirmed source. On systems with file ownership checks, `~/.db-mcp-selections/` stores the source ID and a fingerprint per configuration path and thread. A new conversation, changed connection settings or rotated credentials require a new selection. Write approvals are never restored. If private storage is unavailable, the selection stays in memory. HTTP and clients without a thread ID still use MCP sessions and can reopen the form with `select_source {}`.
 
 ## Source examples
 
@@ -333,7 +335,7 @@ SQL table, schema, MongoDB collection and Elasticsearch index lists accept up to
 
 ## Native Redis, MongoDB and Elasticsearch reads
 
-Use a read-only MCP source. Set `"access": {"rawQuery": true, "readScope": "database"}` and omit `writes` and object allowlists. Keep existing scoped sources separate. If `allowedTools` is set, add the desired [native tools](TOOLS.en.md#native-reads-for-redis-mongodb-and-elasticsearch). The first request uses the [session approval rules](#native-sql). Structured tools retain their previous behavior.
+Use a read-only MCP source. Set `"access": {"rawQuery": true, "readScope": "database"}` and omit `writes` and object allowlists. Keep existing scoped sources separate. If `allowedTools` is set, add the desired [native tools](TOOLS.en.md#native-reads-for-redis-mongodb-and-elasticsearch). Structured tools retain their previous behavior.
 
 ## Native SQL
 
@@ -353,9 +355,9 @@ For [native estimated plans](TOOLS.en.md#native-sql-estimated-plans) on MySQL, M
 
 The MCP source controls which operations are available. An account with write permissions or additional roles can use native reads and estimated plans. Its write permissions never enable writes on a read-only source. The database still enforces access to the requested objects. Use narrow grants because database scope can expose all readable tables.
 
-The first native read or estimated plan asks for approval in an MCP form. This covers subsequent native reads and estimated plans in the same MCP session, source and database, including different queries, parameters and targets. Concurrent first requests share a prompt. Changing source, database or configuration ends the grant and cancels queued requests that rely on it. Calling `ping` or `list_databases` on the same source keeps the current database grant. Cross-database SQL always requires separate approval. The prompt summarizes oversized requests. Execution uses the full request. An unchecked box, refusal, cancellation, missing form or 60-second timeout stops the request without granting access.
+Authorized reads run without confirmation, including native queries, cross-database SQL and execution plans. The server checks tool permissions, parameters and data scope on each call. A change of source, database or configuration cancels queued native reads. Calls to `ping` and `list_databases` on the same source do not switch databases.
 
-MySQL [`EXPLAIN ANALYZE`](TOOLS.en.md#mysql-actual-execution-plans) requires the same tool permissions as a native estimate. It runs a non-locking read-only query. The form shows the full SQL and requires explicit user approval within 60 seconds for every call. Approval neither uses nor creates a session grant.
+MySQL [`EXPLAIN ANALYZE`](TOOLS.en.md#mysql-actual-execution-plans) requires the same tool permissions as a native estimate. It executes a non-locking read-only query and may consume significant resources.
 
 | Database | Parameter example | Account and object requirements |
 | --- | --- | --- |
@@ -367,7 +369,7 @@ MySQL [`EXPLAIN ANALYZE`](TOOLS.en.md#mysql-actual-execution-plans) requires the
 
 ## Optional source settings
 
-These settings are available in 4.3.0 and later. Validate with `npx --yes @wannanbigpig/db-mcp@4.7.0 --config /absolute/path/config.json --check`. Existing v4 configurations keep their original behavior when these settings are omitted.
+These settings are available in 4.3.0 and later. Validate with `npx --yes @wannanbigpig/db-mcp@4.8.0 --config /absolute/path/config.json --check`. Existing v4 configurations keep their original behavior when these settings are omitted.
 
 Merge the settings you need into a single `sources[]` entry alongside `engine`. Omit `schemaCache` for Redis.
 
@@ -500,7 +502,7 @@ For several sessions belonging to one local user, configure a single read-only S
 ```bash
 umask 077
 node -p "require('node:crypto').randomBytes(32).toString('base64url')" > /absolute/private/db-mcp.token
-npx --yes @wannanbigpig/db-mcp@4.7.0 --config /absolute/private/config.json \
+npx --yes @wannanbigpig/db-mcp@4.8.0 --config /absolute/private/config.json \
   --http-port 8765 --http-token-ref file:/absolute/private/db-mcp.token
 ```
 

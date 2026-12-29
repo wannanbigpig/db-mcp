@@ -13,12 +13,12 @@ Table and document reads, aggregations and Redis scans default to **100** result
 | Tool | When to use it | Contacts the database |
 | --- | --- | --- |
 | `list_sources` | Inspect IDs, purposes, status, default databases, `readScope`, `enabledTools` and `maxRows`. Defaults to 50 sources per page | No |
-| `select_source` | Send `{}` to confirm the source or reuse the choice in an identified Codex thread. Send `{"switchSource":true}` to switch | No |
+| `select_source` | Send `{"sourceId":"orders"}` to choose or switch directly. Send `{}` to reuse the choice in an identified Codex thread or `{"switchSource":true}` to reopen the picker | No |
 | `server_runtime_status` | Send `{}` to check connection budgets, concurrency, queues and configuration reload status | No |
 | `ping` | Send only `sourceId` for a live, read-only check on any driver | Yes |
 | `list_databases` | Page through permitted database names or Redis database numbers on a multi-database source | Yes |
 
-- If the target is unclear, check `list_sources.selectedSourceId` first. If there is no selection, show the candidate IDs in chat before calling `select_source`. Multi-source sessions require MCP forms for first use and source changes. Choosing a different source stops the original request. For one source, pass its `sourceId` directly.
+- Pass the chosen `sourceId` and `database` directly. For the default database or tools without a database argument, select the source by ID with `select_source`. Repeat a non-default database on each applicable call. If the target is unclear, reuse `list_sources.selectedSourceId` or the only available source. When several candidates remain, ask once with `select_source {}`.
 - Stop the batch if the form times out, is declined or cancelled, or returns no valid ID. The previous selection remains available. When the user requests a retry, call `select_source` with `{"switchSource":true}` to reopen the form.
 - Multi-database MySQL, MariaDB, MongoDB and Redis sources accept `database`. Omit it to use the default. Other SQL sources use the configured database. Elasticsearch uses `index`.
 - Writable entries in `list_sources` include `writeActions` and `approvalMode`. If the form does not complete, check the error for candidate IDs and use `list_sources` to page through longer lists.
@@ -47,7 +47,7 @@ MySQL, MariaDB, SQLite, PostgreSQL, Oracle and ClickHouse share the tools below,
 | `list_foreign_keys` | Complete relationships with all columns authorized on both ends. Unavailable on ClickHouse |
 | `select_rows` | Pass `table` and optionally `columns`, `where`, `orderBy` and `limit`. A `null` equality filter means `IS NULL` |
 | `mysql_explain` | Structured and native plans for MySQL, MariaDB, SQLite and PostgreSQL. Native plans only for ClickHouse |
-| `mysql_select_raw_sql` | One read-only `SELECT` on any of the six SQL engines. Disabled by default. Uses session approval |
+| `mysql_select_raw_sql` | One read-only `SELECT` on any of the six SQL engines. Disabled by default. No read confirmation required |
 
 ### Read structure and comments together
 
@@ -114,7 +114,7 @@ Structured MySQL queries use [`EXPLAIN FORMAT=TRADITIONAL`](https://dev.mysql.co
 
 ### Native SQL estimated plans
 
-Use a [read-only MCP source](CONFIGURATION.en.md#native-sql) with both `mysql_explain` and `mysql_select_raw_sql` in `enabledTools`. Supply one supported `SELECT` with or without an `EXPLAIN` prefix. Estimated plans share approval with native SQL. The tool rejects writes and multiple statements. Oracle [EXPLAIN PLAN](https://docs.oracle.com/en/database/oracle/oracle-database/19/sqlrf/EXPLAIN-PLAN.html) stores plan rows in a table, so this tool excludes Oracle.
+Use a [read-only MCP source](CONFIGURATION.en.md#native-sql) with both `mysql_explain` and `mysql_select_raw_sql` in `enabledTools`. Supply one supported `SELECT` with or without an `EXPLAIN` prefix. The tool rejects writes and multiple statements. Oracle [EXPLAIN PLAN](https://docs.oracle.com/en/database/oracle/oracle-database/19/sqlrf/EXPLAIN-PLAN.html) stores plan rows in a table, so this tool excludes Oracle.
 
 | Engine | `format` values, default first | Example prefix |
 | --- | --- | --- |
@@ -151,9 +151,7 @@ Only MySQL supports [`EXPLAIN ANALYZE`](https://dev.mysql.com/doc/refman/8.0/en/
 }
 ```
 
-**The user must check the box for each call**, including repeated and concurrent requests. The form shows the source, database and full SQL with parameter values. An unchecked box, refusal, cancellation, 60-second timeout or missing form support prevents execution. Approval grants no access to later requests.
-
-After approval, MySQL runs one non-locking `SELECT` in a read-only transaction. The tool preserves the original `LIMIT` or its absence. Large queries can consume significant resources. Inspect `rows[0].EXPLAIN` for actual timing and row counts. Use plain `EXPLAIN` for estimates.
+MySQL runs one non-locking `SELECT` in a read-only transaction without confirmation. The tool preserves the original `LIMIT` or its absence. Large queries can consume significant resources. Inspect `rows[0].EXPLAIN` for actual timing and row counts. Use plain `EXPLAIN` for estimates.
 
 ### Native read-only SQL
 
@@ -182,11 +180,11 @@ This `mysql_select_raw_sql` example joins and aggregates across MySQL databases.
 
 All six SQL engines accept a single read-only query with subqueries, `UNION`, `CASE` and selected built-in functions. MySQL, MariaDB, SQLite and PostgreSQL also support `WITH`. MySQL supports `EXISTS`, derived tables, JSON extraction, date arithmetic, window ordering and index selection. Nested references undergo the same authorization checks. The parser rejects writes, multiple statements, comments, optimizer hints, unknown functions, locking reads and `INTO`.
 
-Approve the first request within 60 seconds. The grant covers native reads and estimated plans within the same MCP session, source and database. Changing source, database or configuration ends the grant. Cross-database SQL needs approval each time. Long requests show a summary. See [session approval](CONFIGURATION.en.md#native-sql).
+[Authorized native queries](CONFIGURATION.en.md#native-sql), including cross-database SQL, run without confirmation. Write approvals remain separate.
 
 ## Native reads for Redis, MongoDB and Elasticsearch
 
-Enable `access.rawQuery` on a dedicated database-scope reader without `writes`. Native reads use the same [session approval rules](CONFIGURATION.en.md#native-sql). Source row, byte, timeout and masking settings still apply. Examples below follow the order of the table.
+Enable `access.rawQuery` on a dedicated database-scope reader without `writes`. Authorized reads run without confirmation. Source row, byte, timeout and masking settings still apply. Examples below follow the order of the table.
 
 | Tool | Accepted input |
 | --- | --- |

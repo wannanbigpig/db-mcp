@@ -1,5 +1,3 @@
-import type { ReadPlan } from './policy.js';
-import { formatRedisReadKey } from './redis-key.js';
 import type { WritePlan } from './write-policy.js';
 
 function escapeControls(text: string): string {
@@ -7,38 +5,9 @@ function escapeControls(text: string): string {
 }
 
 function format(details: object): string {
-  // Keep top-level fields and individual batch items / pipeline stages on separate lines.
+  // Keep top-level fields and individual batch items on separate lines.
   // JSON.stringify escapes newlines in values, so only indentation is folded.
   return escapeControls(JSON.stringify(details, null, 2).replace(/\n {4}(?!\{) */g, ' '));
-}
-
-// MCP clients choose their own wrapping and button layout. Reserve space for the controls.
-export function approvalPreview(details: object, summarize?: () => object): string {
-  const text = format(details);
-  if (!summarize) return text;
-  const lines = text.split('\n').reduce((total, line) =>
-    total + Math.ceil(line.replace(/[^\x00-\x7f]/g, 'xx').length / 64), 0);
-  return lines <= 24 ? text : format({ notice: '内容较长，仅展示摘要，执行范围不变。', ...summarize() });
-}
-
-function label(text: string): string {
-  const visible = text.replace(/[\p{Cc}\p{Bidi_Control}\u2028\u2029]/gu, char => '\\u' + char.charCodeAt(0).toString(16).padStart(4, '0'));
-  return visible.length > 96 ? visible.slice(0, 96) + '…' : visible;
-}
-
-export function readSummary(plan: ReadPlan) {
-  const query = plan.nativeQuery;
-  const tables = plan.mysqlSql?.tables ?? (plan.postgresSql ?? plan.relationalSql)?.relations.map(r => r.schema + '.' + r.table);
-  const pipeline = query?.engine === 'mongodb' ? query.pipeline : undefined;
-  const key = plan.redisKey && formatRedisReadKey(plan.redisKey);
-  const action = plan.tool === 'mysql_explain' ? '查看预估执行计划' : pipeline ? '只读聚合' :
-    query?.engine === 'redis' ? '只读命令 ' + query.command : '只读查询';
-  return { action, tool: plan.tool, schema: plan.schema, target: plan.target && label(plan.target),
-    ...(tables?.length ? { tables: label(tables.join(', ')) } : {}),
-    ...(plan.mysqlSql?.databases.length ? { referencedDatabases: label(plan.mysqlSql.databases.join(', ')) } : {}),
-    ...(pipeline && { stages: pipeline.map(stage => Object.keys(stage)[0]).join(' → ') }),
-    ...(key !== undefined ? { key: label(typeof key === 'string' ? key : 'base64 ' + key.base64),
-      ...(query?.engine === 'redis' && query.command === 'GET' && { bytes: plan.bytes }) } : { maxRows: plan.limit }) };
 }
 
 const actions = { insert: '新增', create: '创建', update: '更新', replace: '替换', delete: '删除' };

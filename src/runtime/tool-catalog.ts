@@ -8,7 +8,7 @@ import { maxRedisReadKeyBase64Length, maxRedisReadKeyBytes } from './redis-key.j
 import { maxRedisDatabaseIndex, mongoDatabasePattern, mysqlDatabasePattern, mysqlIdentifierPattern, oracleServiceNamePattern, postgresIdentifierPattern } from './database-scope.js';
 
 const sourceId = z.string().regex(/^[A-Za-z][A-Za-z0-9_-]{0,63}$/)
-  .describe('使用已明确的数据源 ID。目标不明确时先复用 list_sources.selectedSourceId，尚未选择时列出候选并调用 select_source 确认。');
+  .describe('使用对话明确的 sourceId 和 database，无需再询问。工具不接收 database 时可先用 select_source({sourceId}) 指定来源。目标不明确时优先复用 list_sources.selectedSourceId。');
 const name = z.string().regex(/^[A-Za-z0-9_$]+$/).max(128);
 export { mysqlIdentifierPattern };
 export const mongoCollectionPattern = /^[A-Za-z0-9_.-]{1,128}$/;
@@ -100,8 +100,9 @@ export const definitions: ToolDefinition[] = [
   { name: 'list_sources', description: '分页查找数据源 ID、用途、默认库、状态、已启用工具、读写权限、行数上限和 Redis 扫描前缀。',
     schema: z.object({ limit: limit.describe('本页最多返回的数据源数，默认 50。'),
       cursor: cursor.describe('首页省略，续页原样传入上一页的 nextCursor。') }).strict() },
-  { name: 'select_source', description: '确认数据源并返回 sourceId。Codex 对话已有选择时直接复用。用户要求切换时传 switchSource: true。未完成选源时停止批量请求，用 list_sources 列出候选。选择期间不连接数据库。',
-    schema: z.object({ switchSource: z.boolean().optional().describe('用户明确要求切换数据源时重新打开表单。') }).strict() },
+  { name: 'select_source', description: '对话已明确数据源时传 sourceId 直接选择或切换，无需再询问。传空对象时 Codex 对话会复用已有选择，目标不明确时打开选源表单。选源不连接数据库。',
+    schema: z.object({ sourceId: sourceId.optional().describe('仅传对话已明确的数据源 ID，不猜测。'),
+      switchSource: z.boolean().optional().describe('用户要求重新打开表单时传 true，并省略 sourceId。') }).strict() },
   { name: 'list_databases', description: '分页列出多库数据源允许选择的数据库。MySQL、MariaDB 和 MongoDB 返回库名，Redis 返回库编号。',
     schema: z.object({ sourceId, limit, cursor }).strict() },
   { name: 'server_runtime_status', description: '只读服务的实例级资源额度与队列状态。', schema: z.object({}).strict() },
@@ -132,14 +133,14 @@ export const definitions: ToolDefinition[] = [
     schema: z.object({ ...mysqlReadSource, limit, cursor, refresh }).strict() },
   { name: 'mysql_select', engine: mysqlEngines, description: '在目标数据库的授权表/视图上进行参数化等值查询。不得传 SQL；JSON 列返回保留数字精度的原始 JSON 文本字符串。结果可能因预算截断。',
     schema: mysqlSelect },
-  { name: 'mysql_select_raw_sql', engine: relationalEngines, description: '在启用原生 SQL 的关系型数据源执行单条只读 SELECT。同一会话内复用同源同库的只读授权，跨库单独确认。同名结果列用 AS 区分，返回行数受预算限制。',
+  { name: 'mysql_select_raw_sql', engine: relationalEngines, description: '在启用原生 SQL 的关系型数据源执行单条只读 SELECT。已授权的只读请求无需确认。同名结果列用 AS 区分，返回行数受预算限制。',
     schema: z.object({ ...relationalSource,
       sql: z.string().min(1).max(8192).describe('单条 SELECT。MySQL、MariaDB 和 SQLite 使用 ?，PostgreSQL 使用 $1，Oracle 使用 :1，ClickHouse 使用 {p1:String} 等类型参数。只允许访问授权对象，禁用注释、执行提示、锁定读和写出。'),
       params: z.array(scalar).max(128).optional().describe('按位置提供占位符绑定的 JSON 标量值。'), limit }).strict() },
   { name: 'mysql_describe_table', engine: mysqlEngines, description: '分页读取授权表/视图的授权列元数据。', schema: z.object({ ...mysqlReadSource, table: name, limit, cursor, refresh }).strict() },
   { name: 'mysql_list_indexes', engine: mysqlEngines, description: '分页读取授权表的索引列、顺序、唯一性和索引类型。设有列名单时，仅返回所有列均获授权的索引。',
     schema: z.object({ ...mysqlTable, limit, cursor, refresh }).strict() },
-  { name: 'mysql_explain', engine: [...writableSqlEngines, 'postgres', 'clickhouse'], description: 'table 和 sql 二选一。MySQL、MariaDB、SQLite、PostgreSQL 支持结构化预估计划。上述引擎及 ClickHouse 开放原生 SQL 后可传 SELECT 或 EXPLAIN 查看预估计划，与原生查询共用会话授权。仅 MySQL 支持 EXPLAIN ANALYZE SELECT，每次都须用户确认后才实际执行只读查询。',
+  { name: 'mysql_explain', engine: [...writableSqlEngines, 'postgres', 'clickhouse'], description: 'table 和 sql 二选一。MySQL、MariaDB、SQLite、PostgreSQL 支持结构化预估计划。上述引擎及 ClickHouse 开放原生 SQL 后可传 SELECT 或 EXPLAIN 查看预估计划。仅 MySQL 支持 EXPLAIN ANALYZE SELECT，会实际执行只读查询，可能消耗较多资源。',
     schema: mysqlSelect.extend({ schema, table: name.optional().describe('结构化查询从 list_tables 选择 BASE TABLE。'),
       columns: z.array(name).min(1).max(128).optional().describe('被分析查询的授权列，可先调用 describe_table。'),
       limit: limit.describe('结构化查询的 LIMIT，受数据源 maxRows 限制。'),
@@ -171,16 +172,16 @@ export const definitions: ToolDefinition[] = [
   { name: 'redis_memory_usage', engine: 'redis', description: '返回精确授权 key 的内存估算；不遍历其他 key。', schema: z.object({ ...redisReadSource, key: redisReadKey }).strict() },
   { name: 'redis_keys', engine: 'redis', description: '分页扫描明确允许扫描的数据源。白名单模式使用配置的字面量前缀，全库模式使用空 prefix。',
     schema: z.object({ ...redisReadSource, prefix: scanPrefix, limit, cursor }).strict() },
-  { name: 'redis_read_command', engine: ['redis'], description: '单 key 只读命令。同一会话内复用同源同库的只读授权。GET 用有界 GETRANGE 返回 Base64 片段。需要字段或成员时传 argument。',
+  { name: 'redis_read_command', engine: ['redis'], description: '单 key 只读命令。GET 用有界 GETRANGE 返回 Base64 片段。需要字段或成员时传 argument。',
     schema: z.object({ ...redisReadSource, key: redisReadKey,
       command: z.enum(['GET', 'TYPE', 'TTL', 'PTTL', 'EXISTS', 'STRLEN', 'LLEN', 'HLEN', 'SCARD', 'ZCARD',
         'XLEN', 'EXPIRETIME', 'PEXPIRETIME', 'HEXISTS', 'HSTRLEN', 'SISMEMBER', 'ZRANK', 'ZREVRANK']),
       argument: z.string().max(4096).optional().describe('HEXISTS、HSTRLEN 的字段或 SISMEMBER、ZRANK、ZREVRANK 的成员。'),
     }).strict().refine(args => ['HEXISTS', 'HSTRLEN', 'SISMEMBER', 'ZRANK', 'ZREVRANK'].includes(args.command) === (args.argument !== undefined)) },
-  { name: 'mongodb_find_raw', engine: ['mongodb'], description: 'MongoDB find。同一会话内复用同源同库的只读授权。支持字段比较、$in、$nin、$exists、$all、$size、$type、$and、$or、$nor、投影和排序。',
+  { name: 'mongodb_find_raw', engine: ['mongodb'], description: 'MongoDB find。支持字段比较、$in、$nin、$exists、$all、$size、$type、$and、$or、$nor、投影和排序。',
     schema: z.object({ ...mongoReadSource, collection: mongoCollection, filter: nativeFilter.optional(),
       projection: nativeProjection.optional(), sort: nativeSort.optional(), limit }).strict() },
-  { name: 'mongodb_aggregate', engine: ['mongodb'], description: '单集合只读管道。同一会话内复用同源同库的只读授权。支持 $match、$project、$group、$unwind、$sortByCount、$sort、$skip、$limit 和 $count。',
+  { name: 'mongodb_aggregate', engine: ['mongodb'], description: '单集合只读管道。支持 $match、$project、$group、$unwind、$sortByCount、$sort、$skip、$limit 和 $count。',
     schema: z.object({ ...mongoReadSource, collection: mongoCollection, pipeline: z.array(stage).min(1).max(16), limit }).strict() },
   { name: 'mongodb_find', engine: 'mongodb', description: '查询目标数据库的集合；白名单模式限制集合及字段。filter 仅支持等值标量或 {$oid: "24位十六进制"}，不接受操作符/JavaScript。结果为保留 BSON 类型的 canonical Extended JSON。',
     schema: z.object({ ...mongoReadSource, collection: mongoCollection, filter: mongoFilter, fields: mongoFields, orderBy: sort(mongoField), limit }).strict() },

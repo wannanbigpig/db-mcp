@@ -18,7 +18,7 @@
 使用 Node.js 22 或更高版本及 npm。在 macOS 或 Linux 的交互终端运行以下命令。Windows 请使用[手写配置](#配置文件)和环境变量引用。
 
 ```bash
-npx --yes @wannanbigpig/db-mcp@4.7.0 --setup
+npx --yes @wannanbigpig/db-mcp@4.8.0 --setup
 ```
 
 1. 选择[数据库类型](#按数据库选配置)。SQLite 只需提供已有文件的绝对路径和读取范围。网络数据库还需填写主机、端口、账号等信息。
@@ -69,14 +69,14 @@ npx --yes @wannanbigpig/db-mcp@4.7.0 --setup
 在保存 `config.json` 的目录运行以下命令。macOS/Linux 上若配置内含密码或完整 URI，先执行 `chmod 600 config.json`。
 
 ```bash
-npx --yes @wannanbigpig/db-mcp@4.7.0 --config "$PWD/config.json" --check
+npx --yes @wannanbigpig/db-mcp@4.8.0 --config "$PWD/config.json" --check
 ```
 
 配置路径必须是绝对路径。也可用 `DB_MCP_CONFIG` 指定，同时设置时两者必须一致。使用 `env:` 引用时，检查命令和客户端启动的 MCP 进程都需要能读取对应变量。
 
 - 成功时，stderr 输出 `CONFIG_VALID` 及各源的有效工具、读写模式、读取范围和连接方式。失败时，按脱敏字段路径、数据源下标或原因码[定位问题](#预算和故障提示)。
 - `--check` 校验配置、凭据引用、MongoDB URI 和证书材料，不创建 SSH 或数据库连接，也不验证 SQLite 文件可用性、实际握手、数据库权限或日志目录可写性。请继续执行[连接检查](#选源和连接检查)。
-- 运行 `npx --yes @wannanbigpig/db-mcp@4.7.0 --print-config-schema` 可导出 JSON Schema。编辑器提示不能覆盖所有跨字段条件，保存后仍需检查。
+- 运行 `npx --yes @wannanbigpig/db-mcp@4.8.0 --print-config-schema` 可导出 JSON Schema。编辑器提示不能覆盖所有跨字段条件，保存后仍需检查。
 
 ## 接入客户端
 
@@ -89,7 +89,7 @@ npx --yes @wannanbigpig/db-mcp@4.7.0 --config "$PWD/config.json" --check
   "mcpServers": {
     "db-mcp": {
       "command": "npx",
-      "args": ["--yes", "@wannanbigpig/db-mcp@4.7.0", "--config", "/absolute/path/db-mcp/config.json"]
+      "args": ["--yes", "@wannanbigpig/db-mcp@4.8.0", "--config", "/absolute/path/db-mcp/config.json"]
     }
   }
 }
@@ -100,18 +100,18 @@ npx --yes @wannanbigpig/db-mcp@4.7.0 --config "$PWD/config.json" --check
 ```toml
 [mcp_servers.db-mcp]
 command = "npx"
-args = ["--yes", "@wannanbigpig/db-mcp@4.7.0", "--config", "/absolute/path/db-mcp/config.json"]
+args = ["--yes", "@wannanbigpig/db-mcp@4.8.0", "--config", "/absolute/path/db-mcp/config.json"]
 ```
 
 在图形界面配置 stdio 时，命令填 `npx`，四个参数逐项添加。找不到命令时使用 `command -v npx` 返回的绝对路径。[从源码运行](DEVELOPMENT.md)时，命令改为 `node`，参数改为 `["/absolute/path/db-mcp/dist/index.js", "--config", "/absolute/path/db-mcp/config.json"]`。从 npm 升级时更新客户端固定的包版本并重启 MCP。
 
 ## 选源和连接检查
 
-1. 调用 `list_sources` 查看可用 ID、用途、默认库和 `enabledTools`。若有 `nextCursor`，继续翻页。目标不明确时，先在对话中列出候选 ID。
-2. 多源首次访问时调用 `select_source`，后续复用 `list_sources` 返回的 `selectedSourceId`。访问其他源会重新确认，也可传 `{"switchSource":true}` 主动切换。表单未完成时保留之前的选择，暂停自动弹窗，等用户要求重试后再打开表单。单源会话直接进入下一步。
+1. 对话已明确数据源和库时，在工具调用中直接传入 `sourceId` 和 `database`，首次访问和切换都无需再选。使用默认库或工具不接收 `database` 时，可先调用 `select_source` 并传 `{"sourceId":"orders"}`。选源只记录数据源，非默认库需在每次操作中指定。
+2. 目标不明确时，调用 `list_sources` 查看 ID、用途、默认库和 `enabledTools`，按 `nextCursor` 翻页。优先复用 `selectedSourceId` 或唯一可用源。仍有多个候选时，调用 `select_source {}` 让用户选择。表单未完成时保留之前的选择，暂停自动弹窗。用户要求重试时传 `{"switchSource":true}`。
 3. 对[手写配置](#配置文件)示例，调用 `ping` 并传入 `{"sourceId":"orders"}`。其他源换成实际 ID。九种驱动都只接受这一个参数。成功结果为 `{"rows":[{"ok":true}],"truncated":false}`，说明连接可用。再运行一次[只读查询](TOOLS.md)验证目标数据的访问权限。SQL 数据库可用 `list_tables`，MongoDB 可用 `mongodb_list_collections`，Elasticsearch 可用 `list_indexes`，Redis 可对已知键调用 `redis_type`。
 
-Codex 通过 stdio 提供 `_meta.threadId` 时，同一对话恢复后可沿用已确认的源。在支持属主权限检查的系统上，`~/.db-mcp-selections/` 按配置路径和对话 ID 分开保存源 ID 与校验摘要。换对话、修改所选源的连接配置或轮换凭据后需重新确认。原生查询和写入审批不会随选择恢复。无法使用私有目录时仅保留内存中的选择。HTTP 和没有对话标识的客户端仍按 MCP 会话选源，显式调用 `select_source {}` 仍打开表单。
+Codex 通过 stdio 提供 `_meta.threadId` 时，同一对话恢复后可沿用已确认的源。在支持属主权限检查的系统上，`~/.db-mcp-selections/` 按配置路径和对话 ID 分开保存源 ID 与校验摘要。换对话、修改所选源的连接配置或轮换凭据后需重新选源。写入审批不会随选择恢复。无法使用私有目录时仅保留内存中的选择。HTTP 和没有对话标识的客户端仍按 MCP 会话选源，显式调用 `select_source {}` 仍打开表单。
 
 加载 MCP、刷新工具、列出或选择源、调用 `server_runtime_status` 都不会建连。首次获准探测、查询元数据、读数据或预览写入时才打开目标源及其 SSH 通道。`ping` 首次使用建连探测结果，复用连接时会再次访问数据库。若设置了工具白名单，须显式加入 `"ping"`。
 
@@ -163,7 +163,7 @@ Codex 通过 stdio 提供 `_meta.threadId` 时，同一对话恢复后可沿用�
 
 ## 可选的数据源设置
 
-本节设置从 4.3.0 开始支持。使用 `npx --yes @wannanbigpig/db-mcp@4.7.0 --config /absolute/path/config.json --check` 校验配置。现有 v4 配置无需改动，省略以下选项时保持原行为。
+本节设置从 4.3.0 开始支持。使用 `npx --yes @wannanbigpig/db-mcp@4.8.0 --config /absolute/path/config.json --check` 校验配置。现有 v4 配置无需改动，省略以下选项时保持原行为。
 
 下面的片段可以合并到单个 `sources[]` 对象中，与 `engine` 同级。按需保留选项。Redis 请去掉 `schemaCache`。
 
@@ -483,25 +483,23 @@ MongoDB 调用同一个 `list_indexes`，例如 `{"sourceId":"orders-mongo","col
 
 Oracle 的 `describe_table` 返回字符长度单位、RAW 长度和数值精度，例如 `VARCHAR2(10 BYTE)`、`VARCHAR2(10 CHAR)`、`RAW(16)` 和 `NUMBER(*,2)`。查询原生 JSON 列时，`select_rows` 返回保留数值精度的 JSON 文本。JSON 空值返回字符串 `"null"`，SQL 空值返回 `null`。
 
-Oracle 的 `select_rows` 和 `mysql_select_raw_sql` 保留 `DATE` 和 `TIMESTAMP` 的本地日期和时间。时间戳用 9 位小数表示秒的小数部分，`WITH TIME ZONE` 带时区偏移，`WITH LOCAL TIME ZONE` 转为 UTC 并带 `Z`。可将时间值原样传入 `select_rows.where`，工具按列类型显式转换。服务在结果外层格式化时间或序列化 JSON，原生 SQL 的审批内容仍为查询及绑定值。
+Oracle 的 `select_rows` 和 `mysql_select_raw_sql` 保留 `DATE` 和 `TIMESTAMP` 的本地日期和时间。时间戳用 9 位小数表示秒的小数部分，`WITH TIME ZONE` 带时区偏移，`WITH LOCAL TIME ZONE` 转为 UTC 并带 `Z`。可将时间值原样传入 `select_rows.where`，工具按列类型显式转换。服务在结果外层格式化时间或序列化 JSON。
 
 ClickHouse 对 Decimal 列执行等值过滤时保留参数精度。对于 `Decimal(10,2)` 的值 `1.23`，传 `"1.2300"` 可以命中，传 `"1.239"` 不会命中。高精度参数请用字符串。ClickHouse 和 Oracle 的非有限浮点列值返回字符串 `NaN`、`Infinity` 或 `-Infinity`，数据库空值仍返回 `null`。
 
 ### Redis、MongoDB 和 Elasticsearch 原生查询
 
-在 MCP 只读数据源上设置 `"access": {"rawQuery": true, "readScope": "database"}`，同时省略 `writes` 和读取名单。保留原有受限源，按需另建只读源。首次调用须确认，适用下方的会话授权规则。若配置 `allowedTools`，还需加入相应的[原生查询工具](TOOLS.md#原生只读查询)。已有结构化查询不受该开关影响。
+在 MCP 只读数据源上设置 `"access": {"rawQuery": true, "readScope": "database"}`，同时省略 `writes` 和读取名单。保留原有受限源，按需另建只读源。若配置 `allowedTools`，还需加入相应的[原生查询工具](TOOLS.md#原生只读查询)。已有结构化查询不受该开关影响。
 
 ### 共用原生只读查询
 
 六种 SQL 数据库均使用已有的 `mysql_select_raw_sql`。给未配置 `writes` 的 MCP 只读源设置 `access.rawSql: true` 和 `access.readScope: "database"`。若配置了 `access.allowedTools`，加入 `mysql_select_raw_sql`。工具仅接受受限的单条 SELECT，支持 JOIN、分组和指定的内置聚合。
 
-**会话授权**适用于原生 SQL、原生预估计划以及 Redis、MongoDB 和 Elasticsearch 原生只读工具。首次确认后，同一 MCP 会话中同一数据源、同一库的不同查询、参数和目标共用授权。并发首次请求共用一次确认。切换数据源、切换库、配置变更或会话结束后授权失效。依赖旧授权且仍在排队的请求会取消。同源的 `ping` 和 `list_databases` 不算换库。SQL 显式引用其他库时每次单独确认。结构化查询、选源和写入的规则不变。
-
-普通读取确认时展示查询和参数。内容过长时只展示操作摘要，实际执行仍使用完整请求。未勾选、拒绝、取消、超时或客户端不支持表单时不会建立授权，也不会执行该请求。
+**授权范围内的只读请求无需用户确认。** 这包括原生 SQL、跨库查询、执行计划及 Redis、MongoDB 和 Elasticsearch 的原生读取。每次请求仍检查工具、参数和数据范围。切换源、切换库或配置变更会取消仍在排队的原生读取。同源的 `ping` 和 `list_databases` 不算换库。
 
 MCP 的只读限制与数据库账号的权限独立生效。即使账号有增删改权限，未配置 `writes` 的数据源也只开放读取操作。原生查询和预估计划不会因账号另有写权限或角色而被拒绝。数据库仍会检查实际读取权限。建议使用最小权限账号，因为 `readScope: "database"` 可能开放账号可读的全部业务表。
 
-MySQL [`EXPLAIN ANALYZE`](TOOLS.md#mysql-实际执行计划) 使用与原生预估计划相同的工具权限。它会实际执行非锁定只读查询，表单会展示完整 SQL。每次都需用户在 60 秒内单独勾选确认，不复用或创建会话授权。
+MySQL [`EXPLAIN ANALYZE`](TOOLS.md#mysql-实际执行计划) 使用与原生预估计划相同的工具权限。它会直接执行非锁定只读查询，大查询可能消耗较多资源。
 
 MySQL、MariaDB、SQLite、PostgreSQL 和 ClickHouse 的[原生预估计划](TOOLS.md#原生-sql-预估计划)需要同一源同时允许 `mysql_explain` 和 `mysql_select_raw_sql`。仅用结构化参数时无需启用 `rawSql`。
 
@@ -514,7 +512,7 @@ MySQL、MariaDB、SQLite、PostgreSQL 和 ClickHouse 的[原生预估计划](TOO
 | Oracle | `WHERE status = :1` | 需要登录及读取权限。服务在只读事务中检查表类型和行安全策略，锁定所引用的表。[Oracle 不支持 SYS 的只读事务](https://docs.oracle.com/en/database/oracle/oracle-database/19/sqlrf/SET-TRANSACTION.html)，原生查询拒绝 SYS 会话。服务名可为 `reports.example.com`，业务 schema 由 `access.schemas` 指定 |
 | ClickHouse | `WHERE status = {p1:String}` | 按表核对有效的表级 SELECT 权限。支持经过核验的本地表，检查引擎、列定义及行策略。需能读取 `system.row_policies` 的 `database` 和 `table` 列 |
 
-六个示例都传 `params: ["paid"]`。SQLite、Oracle 和 ClickHouse 的确认表单显示将执行的语句和单独的参数列表。Oracle 按出现顺序绑定，重复使用占位符时会在确认表单中显示展开后的绑定顺序。Oracle 布尔参数按 `1` 和 `0` 绑定，表单展示相同的值。
+六个示例都传 `params: ["paid"]`。Oracle 按出现顺序绑定参数，重复的占位符会展开为多个绑定值，布尔值按 `1` 和 `0` 绑定。
 
 ClickHouse 账号须允许请求设置 `readonly=2` 和查询预算。ClickHouse 在查询前检查对象，部署时应由管理员控制这些对象的 DDL。其索引元数据包括主键与数据跳过索引，主键允许重复值。
 
@@ -561,8 +559,6 @@ MySQL 和 MariaDB 在独立的只读事务中执行校验后的单条查询或�
 ```
 
 把数据源放进 `sources`，运行 `--check` 验证配置，然后刷新客户端工具列表。调用 `list_sources` 确认该源的 `enabledTools` 包含 `mysql_select_raw_sql`，然后试跑一次查询核对实际授权。 [查询示例](TOOLS.md)
-
-MySQL 的原生查询和预估计划遵循[会话授权规则](#共用原生只读查询)。首次确认需在 60 秒内勾选并提交。完整预览会将参数显示在占位符位置并包含生效的 `LIMIT`，执行仍使用 `?` 绑定。选源确认与只读授权相互独立，`mysql_select` 仍走普通读取流程。
 
 ## 凭据、TLS 和 SSH
 
@@ -646,7 +642,7 @@ MySQL 的原生查询和预估计划遵循[会话授权规则](#共用原生只�
 ```bash
 umask 077
 node -p "require('node:crypto').randomBytes(32).toString('base64url')" > /absolute/private/db-mcp.token
-npx --yes @wannanbigpig/db-mcp@4.7.0 --config /absolute/private/config.json \
+npx --yes @wannanbigpig/db-mcp@4.8.0 --config /absolute/private/config.json \
   --http-port 8765 --http-token-ref file:/absolute/private/db-mcp.token
 ```
 
@@ -670,7 +666,7 @@ bearer_token_env_var = "DB_MCP_HTTP_TOKEN"
 
 - 只调整 `idleTimeoutMs` 或 `healthCheckIntervalMs` 时，服务重算定时计划，保留原选源、查询游标和写入预览。即使空闲超时设为 `0`，仍会记录已空闲时长。重新启用时，已超时的空闲源立即释放。
 - 改动 `masking`、`schemaCache` 或 `access.discoverSchemas` 会替换该源并使原缓存、旧游标和未提交的写入预览失效。已发出的写入按原流程确认结果。
-- 同一 ID 改地址、库名、权限、其他单源预算或凭据会关闭原连接和 SSH 通道，旧预览与审批结果失效。多源会话需重新确认变更源，旧游标要从首页重新开始。未变源保留连接、选源状态和有效写入预览。可将 `sources` 设为 `[]` 撤掉全部源。
+- 同一 ID 改地址、库名、权限、其他单源预算或凭据会关闭原连接和 SSH 通道，旧预览与审批结果失效。多源会话需重新指定变更源，旧游标要从首页重新开始。未变源保留连接、选源状态和有效写入预览。可将 `sources` 设为 `[]` 撤掉全部源。
 - stdio 开发和测试实例第一次启用写入需准备有效的 `instance.journal`。停用全部写源后保留此配置也不会授权写入。已经打开的日志锁保留到进程退出，不能在运行时换用另一份日志。
 - `INVALID_CONFIG` 表示配置不可读或未通过校验，`RESTART_REQUIRED` 表示修改了需要重启的实例参数或已打开日志的选项，`HTTP_READ_ONLY` 表示共享服务拒绝了可写配置，`JOURNAL_UNAVAILABLE` 表示首次启用写入时日志打开失败。以上情况保留旧配置。修正后再次调用并核实权限，紧急撤权时也应在数据库侧终止旧会话。
 - 已使用的源会检测同路径文件替换，共用该文件的源一起更新。配置有效但新证书或密码不可用时，仅受影响的源在访问时报错。不会回退到旧凭据。修复引用文件后再次访问即可。

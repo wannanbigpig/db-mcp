@@ -53,6 +53,26 @@ test('source discovery paginates beyond legacy count limits without opening conn
   } finally { await registry.close(); }
 });
 
+test('explicit targets skip the picker, remember the source and still enforce database scope', async t => {
+  const registry = new SourceRegistry(parseV2Config({ version: 4, instance, sources: ['a', 'b'].map(cache) }),
+    async source => ({ async connect() {}, async close() {}, async *read() { yield { source: source.id }; } }));
+  t.after(() => registry.close());
+  const api = new Dispatcher(registry);
+  let prompts = 0;
+  const call = async (tool: string, args = {}) => parse(await api.call(tool, args, undefined,
+    async () => { prompts++; return 'decline'; }, async () => { prompts++; return 'a'; }));
+  const parallel = await Promise.all(['a', 'b'].map(sourceId => call('select_source', { sourceId })));
+  assert.deepEqual(parallel, [{ sourceId: 'a' }, { sourceId: 'b' }]);
+  assert.equal(registry.connectionStatus().reserved, 0);
+  assert.deepEqual((await call('redis_type', { sourceId: 'b', key: 'k' })).rows, [{ source: 'b' }]);
+  assert.equal((await call('select_source', { sourceId: 'unknown' })).error.code, 'SCOPE_DENIED');
+  assert.equal((await call('redis_type', { sourceId: 'a', database: 1, key: 'k' })).error.code, 'INVALID_ARGUMENT');
+  assert.equal((await call('list_sources')).selectedSourceId, 'b');
+  assert.deepEqual((await call('redis_type', { sourceId: 'a', database: 0, key: 'k' })).rows, [{ source: 'a' }]);
+  assert.equal((await call('list_sources')).selectedSourceId, 'a');
+  assert.equal(prompts, 0);
+});
+
 test('queries share a cold connection and evict idle sources only after their adapters close', { timeout: 4000 }, async () => {
   const config = parseV2Config({ version: 4, instance: { ...instance, budgets: { maxConnections: 1 } },
     sources: ['a', 'b'].map(id => ({ ...cache(id), budgets: { queueTimeoutMs: 80 } })) });
@@ -372,8 +392,8 @@ for (const failure of [new SafeError('SOURCE_SELECTION_UNAVAILABLE'), new SafeEr
 test('Codex stdio remembers only this thread’s confirmed source across restarts', { skip: !process.getuid }, async t => {
   const dir = await mkdtemp(path.join(tmpdir(), 'db-mcp-thread-'));
   const filename = path.join(dir, 'config.json');
-  const save = (port = 6379) => writeFile(filename, JSON.stringify({ version: 4, instance,
-    sources: [cache('a'), { ...cache('b'), port, access: { rawQuery: true } }] }));
+  const save = (port = 1) => writeFile(filename, JSON.stringify({ version: 4, instance,
+    sources: [cache('a'), { ...cache('b'), port, access: { rawQuery: true }, budgets: { connectTimeoutMs: 100 } }] }));
   await save();
   const first = '01000000-0000-7000-8000-000000000001', other = '01000000-0000-7000-8000-000000000002';
   let client: Client | undefined, forms = 0, choice = 'a';
@@ -391,7 +411,7 @@ test('Codex stdio remembers only this thread’s confirmed source across restart
   };
   const call = async (threadId: string, name = 'list_sources', args = {}) =>
     parse(await client!.callTool({ name, arguments: args, _meta: { threadId } }));
-  const readB = () => call(first, 'redis_read_command', { sourceId: 'b', command: 'TYPE', key: 'fixture' });
+  const readB = () => call(first, 'redis_read_command', { sourceId: 'b', database: 0, command: 'TYPE', key: 'fixture' });
   await start();
   assert.equal((await call(first, 'select_source')).sourceId, 'a');
   assert.equal((await call(first, 'select_source')).sourceId, 'a');
@@ -400,20 +420,20 @@ test('Codex stdio remembers only this thread’s confirmed source across restart
   assert.equal((await call(other, 'select_source')).sourceId, 'a');
   assert.equal(forms, 2);
   choice = 'b';
-  assert.equal((await readB()).error.code, 'APPROVAL_DENIED');
-  assert.equal(forms, 3);
+  assert.equal((await readB()).error.code, 'SOURCE_UNAVAILABLE');
+  assert.equal(forms, 2);
   await start();
-  assert.equal((await readB()).error.code, 'APPROVAL_DENIED');
   assert.equal((await call(first)).selectedSourceId, 'b');
+  assert.equal((await readB()).error.code, 'SOURCE_UNAVAILABLE');
   assert.equal((await call(first, 'select_source')).sourceId, 'b');
   assert.equal((await call(other)).selectedSourceId, 'a');
-  assert.equal(forms, 3);
+  assert.equal(forms, 2);
   assert.equal((await call(other, 'select_source', { switchSource: true })).sourceId, 'b');
-  assert.equal(forms, 4);
+  assert.equal(forms, 3);
   choice = 'a';
   assert.equal((await call(other, 'select_source', { switchSource: true })).sourceId, 'a');
-  assert.equal(forms, 5);
-  await save(6380);
+  assert.equal(forms, 4);
+  await save(2);
   await start();
   assert.equal((await call(first)).selectedSourceId, undefined);
   assert.equal((await call(other)).selectedSourceId, 'a');
@@ -424,7 +444,7 @@ test('Codex stdio remembers only this thread’s confirmed source across restart
   assert.equal((await call(other)).selectedSourceId, undefined);
   assert.equal((await call(other, 'select_source')).sourceId, 'a');
   assert.equal((await call(other, 'select_source')).sourceId, 'a');
-  assert.equal(forms, 6);
+  assert.equal(forms, 5);
 });
 
 test('stdio startup, tool refresh and source selection open no database or SSH sockets', { timeout: 10000 }, async () => {

@@ -116,7 +116,7 @@ test('new native reads are opt-in, scoped to dedicated readers and preserve exis
   assert.throws(() => config([{ ...es, access: { rawQuery: true, indices: ['sales'] } }]), /INVALID_CONFIG/);
 });
 
-test('new reads reject unsupported syntax and require a fresh approval before connecting', async () => {
+test('new reads reject unsupported syntax and execute authorized queries without approval', async () => {
   let opened = 0;
   const registry = new SourceRegistry(config(raw), async () => {
     opened++;
@@ -125,11 +125,9 @@ test('new reads reject unsupported syntax and require a fresh approval before co
   const dispatcher = new Dispatcher(registry);
   const collection = { sourceId: 'docs', collection: 'reports' };
   const index = { sourceId: 'search', index: 'reports' };
-  const call = async (name: string, args: object, accept?: boolean) =>
-    JSON.parse((await dispatcher.call(name, args, undefined, accept === undefined ? undefined : async message => {
-      assert.ok(message.includes(name));
-      return accept ? 'accept' : 'decline';
-    })).content[0].text);
+  let prompts = 0;
+  const call = async (name: string, args: object) =>
+    JSON.parse((await dispatcher.call(name, args, undefined, async () => { prompts++; return 'decline'; })).content[0].text);
   try {
     const invalid: [string, object][] = [
       ['redis_read_command', { sourceId: 'cache', command: 'SET', key: 'k' }],
@@ -146,7 +144,7 @@ test('new reads reject unsupported syntax and require a fresh approval before co
       ...['SELECT * FROM other', 'SELECT * FROM reports JOIN other ON a=b', 'SELECT * FROM reports; SELECT 1',
         'SELECT * FROM reports WHERE id=?', 'DELETE FROM reports'].map(sql => ['es_select_raw_sql', { ...index, sql }] as [string, object]),
     ];
-    for (const [name, args] of invalid) assert.equal((await call(name, args, true)).error?.code, 'INVALID_ARGUMENT', name);
+    for (const [name, args] of invalid) assert.equal((await call(name, args)).error?.code, 'INVALID_ARGUMENT', name);
     const valid: [string, object][] = [
       ['redis_read_command', { sourceId: 'cache', command: 'TTL', key: 'key' }],
       ['redis_read_command', { sourceId: 'cache', command: 'HSTRLEN', key: 'key', argument: 'label' }],
@@ -158,62 +156,9 @@ test('new reads reject unsupported syntax and require a fresh approval before co
       ['es_query_dsl', { ...index, query: { exists: { field: 'name' } } }],
       ['es_select_raw_sql', { ...index, sql: 'SELECT COUNT(*) FROM reports WHERE id=?', params: [1] }],
     ];
-    for (const [name, args] of valid) {
-      assert.equal((await call(name, args)).error?.code, 'APPROVAL_UNAVAILABLE', name);
-      assert.equal((await call(name, args, false)).error?.code, 'APPROVAL_DENIED', name);
-    }
     assert.equal(opened, 0);
-    for (const [name, args] of valid) {
-      assert.deepEqual((await call(name, args, true)).rows, [{ ok: true }]);
-      assert.equal((await call(name, args, false)).error?.code, 'APPROVAL_DENIED', name);
-    }
-  } finally { await registry.close(); }
-});
-
-test('read confirmations keep long filters and bound parameters compact and complete', async t => {
-  const registry = new SourceRegistry(config([...raw, { id: 'file', engine: 'sqlite', filename: '/tmp/unused.sqlite',
-    access: { rawSql: true } }]), async () => assert.fail('Declined query connected'));
-  t.after(() => registry.close());
-  const dispatcher = new Dispatcher(registry);
-  const ids = Array.from({ length: 48 }, (_, i) => i);
-  const filter = { id: { $in: ids } };
-  const query = { bool: { filter: [{ terms: { id: ids } }] } };
-  const sql = 'SELECT id FROM reports WHERE id IN (' + ids.map(() => '?').join(', ') + ')';
-  for (const [tool, args, field, expected] of [
-    ['mongodb_find_raw', { sourceId: 'docs', collection: 'reports', filter }, 'filter', filter],
-    ['es_query_dsl', { sourceId: 'search', index: 'reports', query }, 'query', query],
-    ['mysql_select_raw_sql', { sourceId: 'file', sql, params: ids }, 'params', ids],
-  ] as const) {
-    let preview = '';
-    const result = await dispatcher.call(tool, args, undefined, async message => { preview = message; return 'decline'; });
-    assert.equal(JSON.parse(result.content[0].text).error.code, 'APPROVAL_DENIED', tool);
-    assert.deepEqual(JSON.parse(preview.slice(preview.indexOf('\n') + 1))[field], expected);
-    assert.ok(preview.split('\n').length <= 15, tool + ' lines: ' + preview.split('\n').length);
-  }
-});
-
-test('MongoDB approval keeps each aggregation stage on one line without losing query details', async () => {
-  const registry = new SourceRegistry(config(raw), async () => { throw new Error('Unexpected connection'); });
-  const dispatcher = new Dispatcher(registry);
-  const pipeline = [
-    { $match: { _id: { $gte: { $oid: '6b24e03a0000000000000000' }, $lt: { $oid: '6b24e2240000000000000000' } },
-      start_time: { $gte: '2026-12-18 15:27:00', $lt: '2026-12-18 15:30:00' }, label: 'a\n    b\u2028\u202e' } },
-    { $group: { _id: '$route', n: { $sum: 1 }, s: { $sum: '$duration' }, avg: { $avg: '$duration' }, max: { $max: '$duration' } } },
-    { $sort: { n: -1, _id: 1 } },
-    { $group: { _id: null, requests: { $sum: '$n' }, seconds: { $sum: '$s' }, topRoute: { $first: '$_id' }, topMax: { $first: '$max' } } },
-  ];
-  let preview = '';
-  try {
-    const result = await dispatcher.call('mongodb_aggregate', { sourceId: 'docs', collection: 'reports', limit: 200, pipeline },
-      undefined, async message => { preview = message; return 'decline'; });
-    assert.equal(JSON.parse(result.content[0].text).error.code, 'APPROVAL_DENIED');
-    assert.doesNotMatch(preview, /[\u2028\u202e]/u);
-    assert.deepEqual(JSON.parse(preview.slice(preview.indexOf('\n') + 1)), {
-      sourceId: 'docs', database: 'sales', tool: 'mongodb_aggregate', target: 'reports', limit: 200, engine: 'mongodb', pipeline,
-    });
-    const lines = preview.split('\n');
-    assert.ok(lines.length <= 12 + pipeline.length, 'Preview lines: ' + lines.length);
-    assert.equal(lines.filter(line => /"\$(match|group|sort)"/.test(line)).length, pipeline.length);
+    for (const [name, args] of valid) assert.deepEqual((await call(name, args)).rows, [{ ok: true }], name);
+    assert.equal(prompts, 0);
   } finally { await registry.close(); }
 });
 

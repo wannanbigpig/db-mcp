@@ -84,26 +84,15 @@ test('a SQL write plan retains engine identity and cannot cross table, field, da
   }
 });
 
-test('new SQL dialects require approval before any connection and preserve the existing SQL tool name', async () => {
-  for (const [base, title] of [[file, 'SQLite'], [maria, 'MariaDB']] as const) {
+test('SQLite and MariaDB execute bound native SQL without approval', async () => {
+  for (const base of [file, maria]) {
     const registry = new SourceRegistry(parseV2Config(config({ ...base, access: { rawSql: true } })),
-      async () => assert.fail('declined or disabled SQL must not open the source'));
+      async () => ({ async connect() {}, async close() {}, async *read(plan) { yield { params: plan.mysqlSql?.params }; } }));
     const dispatcher = new Dispatcher(registry);
     try {
-      let approvals = 0;
       const raw = { sourceId: base.id, sql: 'SELECT id FROM items WHERE id = ?', params: [7] };
-      const reply = await dispatcher.call('mysql_select_raw_sql', raw, undefined, async message => {
-        approvals++;
-        assert.ok(message.includes(title));
-        if (base.engine === 'sqlite') {
-          assert.match(message, /WHERE id = \?/);
-          assert.match(message, /"params": \[\s*7\s*\]/);
-        } else assert.match(message, /= 7/);
-        return 'decline';
-      });
-      assert.equal(approvals, 1);
-      assert.ok(reply.isError);
-      assert.equal(registry.get(base.id).status, 'disconnected');
+      const reply = await dispatcher.call('mysql_select_raw_sql', raw);
+      assert.deepEqual(JSON.parse(reply.content[0].text).rows, [{ params: [7] }]);
     } finally { await registry.close(); }
   }
 });

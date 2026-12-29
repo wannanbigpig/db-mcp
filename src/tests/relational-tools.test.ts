@@ -153,7 +153,7 @@ test('describe_table checks every requested section before connecting and binds 
   } finally { await registry.close(); }
 });
 
-test('PostgreSQL uses the existing SQL tool with a dialect preview before connecting', async () => {
+test('PostgreSQL uses the existing SQL tool without prompting and preserves bound parameters', async () => {
   const raw = { ...postgres, access: { schemas: ['reporting'], rawSql: true } };
   const parsed = parseV2Config(config(raw));
   let connected = 0;
@@ -168,16 +168,7 @@ test('PostgreSQL uses the existing SQL tool with a dialect preview before connec
   const dispatcher = new Dispatcher(registry);
   const input = { sourceId: 'pg', sql: 'SELECT id FROM entries WHERE id = $1', params: [7] };
   try {
-    assert.equal(parse(await dispatcher.call('mysql_select_raw_sql', input)).error.code, 'APPROVAL_UNAVAILABLE');
-    assert.equal(connected, 0);
-    const reply = await dispatcher.call('mysql_select_raw_sql', input, undefined, async message => {
-      assert.equal(connected, 0);
-      assert.match(message, /PostgreSQL/);
-      assert.match(message, /"schema": "reporting"/);
-      assert.match(message, /= 7/);
-      assert.doesNotMatch(message, /\$1/);
-      return 'accept';
-    });
+    const reply = await dispatcher.call('mysql_select_raw_sql', input);
     assert.deepEqual(parse(reply).rows, [{ id: 7 }]);
     assert.equal(connected, 1);
     assert.ok(!dispatcher.tools().some(tool => tool.name === 'select_raw_sql'));
